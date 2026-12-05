@@ -7,6 +7,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 find_package(Qt6 6.4 REQUIRED COMPONENTS Core Gui Quick Qml Network DBus)
 find_package(Qt6 QUIET COMPONENTS GuiPrivate)
+find_package(ZLIB REQUIRED)
 qt_standard_project_setup(REQUIRES 6.4)
 
 option(SETTINGSCORE_BUILD_TESTS "Build the SettingsCore QtTest suites" ON)
@@ -75,12 +76,36 @@ qt_add_qml_module(settingscore
 target_link_libraries(settingscore PRIVATE settings_core Qt6::Qml)
 lerp_stage_qml_backing(settingscore)
 
+add_library(lerpfiles_common OBJECT
+    src/FileUtils.cpp
+    src/FileUtils.h
+    src/ThemeIconCache.cpp
+    src/ThemeIconCache.h
+)
+target_include_directories(lerpfiles_common PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(lerpfiles_common PUBLIC Qt6::Core Qt6::Gui)
+
+add_library(lerp_clear_icon OBJECT
+    src/ClearIconBuilder.cpp
+    src/ClearIconBuilder.h
+    src/clear/ClearIconRenderer.cpp
+    src/clear/ClearIconRenderer.h
+    src/clear/ClearThemeDiscovery.cpp
+    src/clear/ClearThemeDiscovery.h
+    src/clear/IconLayerSplitter.cpp
+    src/clear/IconLayerSplitter.h
+    src/clear/IconMaskOps.cpp
+    src/clear/IconMaskOps.h
+    src/clear/SvgLayerTree.cpp
+    src/clear/SvgLayerTree.h
+)
+target_include_directories(lerp_clear_icon PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(lerp_clear_icon PUBLIC Qt6::Core Qt6::Gui)
+
 qt_add_qml_module(lerpfiles
     URI LerpFiles
     VERSION 1.0
     SOURCES
-        src/FileUtils.cpp
-        src/FileUtils.h
         src/PathInfo.cpp
         src/PathInfo.h
         src/Thumbnails.cpp
@@ -93,28 +118,20 @@ qt_add_qml_module(lerpfiles
         src/Trash.h
         src/AtomicFile.cpp
         src/AtomicFile.h
-        src/ThemeIconCache.cpp
-        src/ThemeIconCache.h
         src/IconCache.cpp
         src/IconCache.h
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/qml/LerpFiles"
 )
 target_include_directories(lerpfiles PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(lerpfiles PRIVATE Qt6::Core Qt6::Gui Qt6::Qml)
+target_link_libraries(lerpfiles PRIVATE lerpfiles_common Qt6::Core Qt6::Gui Qt6::Qml ZLIB::ZLIB)
 lerp_stage_qml_backing(lerpfiles)
 
 # Staged beside LerpFiles so module installation copies it without a second step.
 qt_add_executable(lerp-icon-cache
     src/iconcache_main.cpp
-    src/ClearIconBuilder.cpp
-    src/ClearIconBuilder.h
-    src/FileUtils.cpp
-    src/FileUtils.h
-    src/ThemeIconCache.cpp
-    src/ThemeIconCache.h
 )
 target_include_directories(lerp-icon-cache PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(lerp-icon-cache PRIVATE Qt6::Core Qt6::Gui)
+target_link_libraries(lerp-icon-cache PRIVATE lerpfiles_common lerp_clear_icon Qt6::Core Qt6::Gui)
 set_target_properties(lerp-icon-cache PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/qml/LerpFiles"
 )
@@ -172,6 +189,8 @@ qt_add_qml_module(lerpsystem
         src/SystemInhibitor.h
         src/HyprlandRequest.cpp
         src/HyprlandRequest.h
+        src/ProcessInfo.cpp
+        src/ProcessInfo.h
         src/BackdropShape.cpp
         src/BackdropShape.h
         ${LERP_BLUR_PROTO_SOURCES}
@@ -274,10 +293,8 @@ if(SETTINGSCORE_BUILD_TESTS)
 
     add_executable(tst_iconcache
         tests/tst_iconcache.cpp
-        src/ClearIconBuilder.cpp
-        src/ClearIconBuilder.h
     )
-    target_link_libraries(tst_iconcache PRIVATE lerpfiles Qt6::Gui Qt6::Qml Qt6::Test)
+    target_link_libraries(tst_iconcache PRIVATE lerpfiles lerp_clear_icon Qt6::Gui Qt6::Qml Qt6::Test)
     target_include_directories(tst_iconcache PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME tst_iconcache COMMAND tst_iconcache)
     set_tests_properties(tst_iconcache PROPERTIES

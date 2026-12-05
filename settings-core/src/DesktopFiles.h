@@ -29,7 +29,13 @@ public:
     Q_INVOKABLE bool rename(const QString &oldPath, const QString &name);
     Q_INVOKABLE bool combine(const QString &first, const QString &second);
     Q_INVOKABLE bool moveInto(const QStringList &paths, const QString &folder);
+    Q_INVOKABLE bool duplicate(const QStringList &paths);
+    Q_INVOKABLE bool makeAliases(const QStringList &paths);
+    Q_INVOKABLE bool linkFolder(const QString &srcPath);
     Q_INVOKABLE QString desktopIcon(const QString &path) const;
+    Q_INVOKABLE bool launchDesktopFile(const QString &path) const;
+
+    static QStringList parseExec(const QString &exec);
 
 signals:
     void pathChanged();
@@ -39,6 +45,7 @@ private:
     void scan();
     void watch();
     QString uniqueName(const QString &base) const;
+    bool isContained(const QString &candidate) const;
 
     QFileSystemWatcher *m_watcher = nullptr;
     QTimer *m_debounce = nullptr;

@@ -3,6 +3,7 @@
 #include "CapsLock.h"
 #include "HyprlandRequest.h"
 #include "PortalSettings.h"
+#include "ProcessInfo.h"
 #include "SystemInhibitor.h"
 
 #include <QDBusConnection>
@@ -123,6 +124,8 @@ private slots:
     void logindInhibitorFailure();
     void hyprlandRequest();
     void hyprlandRequestMissingSocket();
+    void hyprlandRequestAsync();
+    void processInfoRssKiB();
     void capsLockOffscreenAndMask();
     void backdropShapeOffscreenAndProperties();
 };
@@ -894,6 +897,81 @@ void TestSystem::hyprlandRequestMissingSocket()
     const QString reply = request.request(QStringLiteral("/tmp/lerp-no-such-hypr-socket"),
                                           QStringLiteral("j/activewindow"));
     QVERIFY(reply.isEmpty());
+}
+
+void TestSystem::hyprlandRequestAsync()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+
+    FakeHyprSocket server;
+    server.path = temp.filePath(QStringLiteral("hypr-async.sock"));
+    server.reply = QStringLiteral("{\"clients\":[]}\n");
+    server.start();
+    QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(server.path), 2000);
+
+    HyprlandRequest request;
+    QSignalSpy spy(&request, &HyprlandRequest::finished);
+
+    const int okId = request.requestAsync(server.path, QStringLiteral("j/clients"));
+    QVERIFY(okId > 0);
+    QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 2000);
+    QCOMPARE(spy.at(0).at(0).toInt(), okId);
+    QCOMPARE(spy.at(0).at(1).toString(), QStringLiteral("{\"clients\":[]}"));
+    QCOMPARE(spy.at(0).at(2).toBool(), true);
+
+    spy.clear();
+    const int emptyId = request.requestAsync(QString(), QStringLiteral("j/clients"));
+    QVERIFY(emptyId > okId);
+    QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 2000);
+    QCOMPARE(spy.at(0).at(0).toInt(), emptyId);
+    QCOMPARE(spy.at(0).at(1).toString(), QString());
+    QCOMPARE(spy.at(0).at(2).toBool(), false);
+
+    spy.clear();
+    const int missingId = request.requestAsync(temp.filePath(QStringLiteral("missing.sock")),
+                                               QStringLiteral("j/clients"));
+    QVERIFY(missingId > emptyId);
+    QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 2000);
+    QCOMPARE(spy.at(0).at(0).toInt(), missingId);
+    QCOMPARE(spy.at(0).at(2).toBool(), false);
+
+    spy.clear();
+    const int cancelId = request.requestAsync(server.path, QStringLiteral("j/clients"));
+    request.cancel(cancelId);
+    QTest::qWait(150);
+    QCOMPARE(spy.count(), 0);
+
+    server.quit();
+    QVERIFY(server.wait(2000));
+}
+
+void TestSystem::processInfoRssKiB()
+{
+    ProcessInfo procInfo;
+    const qint64 selfPid = QCoreApplication::applicationPid();
+    const QVariantMap live = procInfo.rssKiB({selfPid, -5, 0, QStringLiteral("bad")});
+    const QString selfKey = QString::number(selfPid);
+    QVERIFY(live.contains(selfKey));
+    QVERIFY(live.value(selfKey).toLongLong() > 0);
+    QCOMPARE(live.size(), 1);
+
+    QTemporaryDir fakeProc;
+    QVERIFY(fakeProc.isValid());
+    QVERIFY(QDir().mkpath(fakeProc.filePath(QStringLiteral("101"))));
+    QVERIFY(QDir().mkpath(fakeProc.filePath(QStringLiteral("102"))));
+    QVERIFY(QDir().mkpath(fakeProc.filePath(QStringLiteral("103"))));
+    writeFile(fakeProc.filePath(QStringLiteral("101/statm")), "5000 256 128 10 0 200 0\n");
+    writeFile(fakeProc.filePath(QStringLiteral("102/statm")), "malformed\n");
+    writeFile(fakeProc.filePath(QStringLiteral("103/statm")), "");
+
+    const long pageSize = ::sysconf(_SC_PAGESIZE) > 0 ? ::sysconf(_SC_PAGESIZE) : 4096;
+    const qint64 expectedKiB = (256LL * pageSize) / 1024LL;
+
+    const QVariantMap synthetic = ProcessInfo::rssKiBFromRoot(
+        {101, 101, QStringLiteral("102"), 103, 99999, 101.5}, fakeProc.path());
+    QCOMPARE(synthetic.size(), 1);
+    QCOMPARE(synthetic.value(QStringLiteral("101")).toLongLong(), expectedKiB);
 }
 
 void TestSystem::capsLockOffscreenAndMask()

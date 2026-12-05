@@ -32,6 +32,8 @@ private slots:
     void malformedSectionIsNotOverwritten();
     void resetReportsUnreadableOverlay();
     void externalOverlayChangesNotifyReaders();
+    void resetDoesNotDoubleBumpGeneration();
+    void forScreenCacheStaysFresh();
 };
 
 void TestOverlays::resetRemovesOverlay()
@@ -313,6 +315,88 @@ void TestOverlays::overlayKeepsOtherSections()
                  .value(QStringLiteral("barHeight"))
                  .toInt(),
              38);
+}
+
+void TestOverlays::resetDoesNotDoubleBumpGeneration()
+{
+    StoreFixture fixture;
+    QVERIFY(fixture.isValid());
+
+    SettingsStore store;
+    QVERIFY(store.setForScreen(QStringLiteral("bar"), QStringLiteral("DP-1"),
+                               QStringLiteral("barHeight"), 36));
+    QCOMPARE(store.forScreen(QStringLiteral("bar"), QStringLiteral("DP-1"))
+                 .value(QStringLiteral("barHeight")).toInt(),
+             36);
+
+    QSignalSpy genSpy(&store, &SettingsStore::generationChanged);
+    QVERIFY(store.reset(QStringLiteral("bar")));
+    QTest::qWait(250);
+    QCOMPARE(genSpy.count(), 1);
+    QCOMPARE(store.forScreen(QStringLiteral("bar"), QStringLiteral("DP-1"))
+                 .value(QStringLiteral("barHeight")).toInt(),
+             28);
+
+    QVERIFY(store.setForScreen(QStringLiteral("bar"), QStringLiteral("DP-1"),
+                               QStringLiteral("barHeight"), 40));
+    QVERIFY(store.setForScreen(QStringLiteral("dock"), QStringLiteral("DP-1"),
+                               QStringLiteral("iconSize"), 64));
+    QTest::qWait(150);
+    genSpy.clear();
+
+    QVERIFY(store.reset(QStringLiteral("bar")));
+    QTest::qWait(250);
+    QCOMPARE(genSpy.count(), 1);
+    QCOMPARE(store.forScreen(QStringLiteral("bar"), QStringLiteral("DP-1"))
+                 .value(QStringLiteral("barHeight")).toInt(),
+             28);
+    QCOMPARE(store.forScreen(QStringLiteral("dock"), QStringLiteral("DP-1"))
+                 .value(QStringLiteral("iconSize")).toInt(),
+             64);
+
+    genSpy.clear();
+    QVERIFY(StoreFixture::writeJson(fixture.monitorPath(QStringLiteral("DP-1")),
+                                    {{QStringLiteral("dock"),
+                                      QJsonObject{{QStringLiteral("iconSize"), 72}}}}));
+    QTRY_VERIFY_WITH_TIMEOUT(genSpy.count() >= 1, 3000);
+    QCOMPARE(store.forScreen(QStringLiteral("dock"), QStringLiteral("DP-1"))
+                 .value(QStringLiteral("iconSize")).toInt(),
+             72);
+}
+
+void TestOverlays::forScreenCacheStaysFresh()
+{
+    StoreFixture fixture;
+    QVERIFY(fixture.isValid());
+
+    SettingsStore store;
+    const QVariantMap first = store.forScreen(QStringLiteral("bar"), QStringLiteral("DP-1"));
+    const QVariantMap cached = store.forScreen(QStringLiteral("bar"), QStringLiteral("DP-1"));
+    QCOMPARE(cached, first);
+    QCOMPARE(cached.value(QStringLiteral("barHeight")).toInt(), 28);
+
+    QVERIFY(store.set(QStringLiteral("bar"), QStringLiteral("barHeight"), 32));
+    QCOMPARE(store.forScreen(QStringLiteral("bar"), QStringLiteral("DP-1"))
+                 .value(QStringLiteral("barHeight")).toInt(),
+             32);
+
+    QVERIFY(store.setForScreen(QStringLiteral("bar"), QStringLiteral("DP-1"),
+                               QStringLiteral("barHeight"), 42));
+    QCOMPARE(store.forScreen(QStringLiteral("bar"), QStringLiteral("DP-1"))
+                 .value(QStringLiteral("barHeight")).toInt(),
+             42);
+    QCOMPARE(store.forScreen(QStringLiteral("bar"), QStringLiteral("DP-1"))
+                 .value(QStringLiteral("_overlay")).toBool(),
+             true);
+
+    QSignalSpy genSpy(&store, &SettingsStore::generationChanged);
+    QVERIFY(StoreFixture::writeJson(fixture.monitorPath(QStringLiteral("DP-1")),
+                                    {{QStringLiteral("bar"),
+                                      QJsonObject{{QStringLiteral("barHeight"), 48}}}}));
+    QTRY_VERIFY_WITH_TIMEOUT(genSpy.count() >= 1, 3000);
+    QCOMPARE(store.forScreen(QStringLiteral("bar"), QStringLiteral("DP-1"))
+                 .value(QStringLiteral("barHeight")).toInt(),
+             48);
 }
 
 QTEST_GUILESS_MAIN(TestOverlays)

@@ -146,6 +146,7 @@ bool SettingsStore::reset(const QString &section)
     const QString monitorsRoot = m_configHome + QStringLiteral("/lerp/monitors");
     const QStringList screens = QDir(monitorsRoot).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
     bool overlaysOk = true;
+    bool watchesDirty = false;
     for (const QString &screen : screens) {
         const QString path = monitorsRoot + QLatin1Char('/') + screen
             + QStringLiteral("/config.json");
@@ -165,14 +166,24 @@ bool SettingsStore::reset(const QString &section)
                 addDiagnostic(QStringLiteral("monitor.reset"), path,
                               QStringLiteral("could not remove overlay file"));
                 overlaysOk = false;
+                continue;
             }
+            m_overlayCache.remove(path);
+            if (updateOverlayFingerprintForPath(path, QByteArrayLiteral("missing")))
+                watchesDirty = true;
             continue;
         }
         if (!writeJsonObject(path, overlay, &error)) {
             addDiagnostic(QStringLiteral("monitor.reset"), path, error);
             overlaysOk = false;
+            continue;
         }
+        m_overlayCache.insert(path, OverlayCacheEntry{true, overlay, {}});
+        if (updateOverlayFingerprintForPath(path, overlayFingerprint(path)))
+            watchesDirty = true;
     }
+    if (watchesDirty)
+        refreshOverlayWatches();
 
     scheduleSave();
     bumpGeneration();
@@ -208,6 +219,12 @@ QVariantMap SettingsStore::forScreen(const QString &section,
         return {};
     }
 
+    const QString cacheKey = section + QLatin1Char('\0') + screenName;
+    if (const auto cached = m_forScreenCache.constFind(cacheKey);
+        cached != m_forScreenCache.cend()) {
+        return cached.value();
+    }
+
     QVariantMap result = m_values.value(section);
     QVariantList globalKeys;
     for (const QString &key : Schema::instance().globalOnlyKeys(section))
@@ -216,8 +233,10 @@ QVariantMap SettingsStore::forScreen(const QString &section,
     result.insert(QStringLiteral("_screen"), screenName);
     result.insert(QStringLiteral("_overlay"), false);
 
-    if (screenName.trimmed().isEmpty())
+    if (screenName.trimmed().isEmpty()) {
+        m_forScreenCache.insert(cacheKey, result);
         return result;
+    }
 
     const QString overlayPath = monitorPath(screenName);
     if (overlayPath.isEmpty()) {
@@ -227,16 +246,17 @@ QVariantMap SettingsStore::forScreen(const QString &section,
     }
     watchOverlay(screenName, overlayPath);
 
-    QJsonObject root;
-    QString error;
-    const bool exists = readJsonObject(overlayPath, &root, &error);
-    if (!error.isEmpty()) {
-        addDiagnostic(QStringLiteral("monitor.parse"), overlayPath, error);
+    const OverlayCacheEntry &entry = cachedOverlay(overlayPath);
+    if (!entry.error.isEmpty()) {
+        addDiagnostic(QStringLiteral("monitor.parse"), overlayPath, entry.error);
+        m_forScreenCache.insert(cacheKey, result);
         return result;
     }
-    const QJsonValue sectionValue = root.value(section);
-    if (!exists || !sectionValue.isObject())
+    const QJsonValue sectionValue = entry.root.value(section);
+    if (!entry.exists || !sectionValue.isObject()) {
+        m_forScreenCache.insert(cacheKey, result);
         return result;
+    }
 
     const QJsonObject overlay = sectionValue.toObject();
     bool applied = false;
@@ -265,6 +285,7 @@ QVariantMap SettingsStore::forScreen(const QString &section,
     }
 
     result.insert(QStringLiteral("_overlay"), applied);
+    m_forScreenCache.insert(cacheKey, result);
     return result;
 }
 
@@ -333,11 +354,34 @@ bool SettingsStore::setForScreen(const QString &section,
         return false;
     }
 
-    if (m_overlayFingerprints.contains(screenName))
-        m_overlayFingerprints[screenName] = overlayFingerprint(overlayPath);
+    m_overlayCache.insert(overlayPath, OverlayCacheEntry{true, root, {}});
+    if (updateOverlayFingerprintForPath(overlayPath, overlayFingerprint(overlayPath)))
+        refreshOverlayWatches();
 
     bumpGeneration();
     return true;
+}
+
+const SettingsStore::OverlayCacheEntry &SettingsStore::cachedOverlay(const QString &path)
+{
+    if (const auto it = m_overlayCache.constFind(path); it != m_overlayCache.cend())
+        return it.value();
+    OverlayCacheEntry entry;
+    entry.exists = readJsonObject(path, &entry.root, &entry.error);
+    return m_overlayCache.insert(path, std::move(entry)).value();
+}
+
+bool SettingsStore::updateOverlayFingerprintForPath(const QString &path,
+                                                    const QByteArray &fingerprint)
+{
+    bool matched = false;
+    for (auto it = m_overlayFingerprints.begin(); it != m_overlayFingerprints.end(); ++it) {
+        if (monitorPath(it.key()) == path) {
+            it.value() = fingerprint;
+            matched = true;
+        }
+    }
+    return matched;
 }
 
 QByteArray SettingsStore::overlayFingerprint(const QString &path) const
@@ -383,10 +427,12 @@ void SettingsStore::overlayChanged()
     refreshOverlayWatches();
     bool anyChanged = false;
     for (auto it = m_overlayFingerprints.begin(); it != m_overlayFingerprints.end(); ++it) {
-        const QByteArray next = overlayFingerprint(monitorPath(it.key()));
+        const QString path = monitorPath(it.key());
+        const QByteArray next = overlayFingerprint(path);
         if (next == it.value())
             continue;
         it.value() = next;
+        m_overlayCache.remove(path);
         anyChanged = true;
     }
     if (anyChanged)
@@ -418,6 +464,7 @@ QString SettingsStore::monitorPath(const QString &screenName) const
 void SettingsStore::loadFromDisk(bool initial)
 {
     clearDiagnostics();
+    m_overlayCache.clear();
 
     auto finish = [&]() {
         if (!m_ready) {
@@ -733,6 +780,7 @@ void SettingsStore::scheduleSave()
 
 void SettingsStore::bumpGeneration()
 {
+    m_forScreenCache.clear();
     ++m_generation;
     // Emit changed() before generationChanged() so QML section bindings update
     // before generation listeners read them.

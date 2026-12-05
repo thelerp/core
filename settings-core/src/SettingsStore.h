@@ -110,6 +110,12 @@ private:
                             QString *message) const;
     QJsonObject buildObject() const;
 
+    struct OverlayCacheEntry {
+        bool exists = false;
+        QJsonObject root;
+        QString error;
+    };
+
     bool knownSection(const QString &section) const;
     void scheduleSave();
     void bumpGeneration();
@@ -118,6 +124,8 @@ private:
     void refreshOverlayWatches();
     void overlayChanged();
     QByteArray overlayFingerprint(const QString &path) const;
+    const OverlayCacheEntry &cachedOverlay(const QString &path);
+    bool updateOverlayFingerprintForPath(const QString &path, const QByteArray &fingerprint);
 
     void clearDiagnostics();
     void addDiagnostic(const QString &code, const QString &path,
@@ -136,6 +144,8 @@ private:
     SettingsFile *m_file = nullptr;
     QFileSystemWatcher m_overlayWatcher;
     QHash<QString, QByteArray> m_overlayFingerprints;
+    QHash<QString, OverlayCacheEntry> m_overlayCache;
+    QHash<QString, QVariantMap> m_forScreenCache;
     QTimer m_retryTimer;
     int m_retryAttempts = 0;
     bool m_ready = false;

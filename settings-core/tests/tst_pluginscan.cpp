@@ -32,6 +32,7 @@ private slots:
     void newerScanSupersedesOlder();
     void destroyingScannerDuringScanIsSafe();
     void deletingScannerFromFirstEntryStopsDelivery();
+    void watcherDetectsPluginsAndIgnoresConfigJson();
 
 private:
     QString makePlugin(const QString &root, const QString &name, const QByteArray &manifest);
@@ -412,6 +413,68 @@ void TestPluginScanner::deletingScannerFromFirstEntryStopsDelivery()
 
     QCOMPARE(entries, 1);
     QCOMPARE(finished, 0);
+}
+
+void TestPluginScanner::watcherDetectsPluginsAndIgnoresConfigJson()
+{
+    const QString user = m_home.filePath(QStringLiteral("share/lerp/plugins"));
+    const QString builtin = m_home.filePath(QStringLiteral("builtin"));
+    QVERIFY(QDir().mkpath(builtin));
+
+    PluginScanner scanner;
+    QSignalSpy changed(&scanner, &PluginScanner::changed);
+    scanner.watch(user, builtin);
+
+    {
+        QFile unrelated(m_home.filePath(QStringLiteral("unrelated.txt")));
+        QVERIFY(unrelated.open(QIODevice::WriteOnly));
+        unrelated.write("x");
+    }
+    QTest::qWait(300);
+    QCOMPARE(changed.count(), 0);
+
+    const QString pluginDir = makePlugin(user, QStringLiteral("org.example.demo"),
+                                         R"({"id":"org.example.demo","version":"1.0"})");
+    QVERIFY(!pluginDir.isEmpty());
+    QTRY_VERIFY_WITH_TIMEOUT(changed.count() >= 1, 3000);
+
+    changed.clear();
+    {
+        QFile manifest(pluginDir + QStringLiteral("/manifest.json"));
+        QVERIFY(manifest.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        manifest.write(R"({"id":"org.example.demo","version":"2.0"})");
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(changed.count() >= 1, 3000);
+
+    changed.clear();
+    {
+        QFile cfg(pluginDir + QStringLiteral("/config.json"));
+        QVERIFY(cfg.open(QIODevice::WriteOnly));
+        cfg.write(R"({"k":1})");
+    }
+    QVERIFY(QDir().mkpath(user + QStringLiteral("/lerp.clock")));
+    {
+        QFile builtinCfg(user + QStringLiteral("/lerp.clock/config.json"));
+        QVERIFY(builtinCfg.open(QIODevice::WriteOnly));
+        builtinCfg.write(R"({"format":"24h"})");
+    }
+    QVERIFY(QDir().mkpath(pluginDir + QStringLiteral("/.git")));
+    {
+        QFile head(pluginDir + QStringLiteral("/.git/HEAD"));
+        QVERIFY(head.open(QIODevice::WriteOnly));
+        head.write("ref: refs/heads/main\n");
+    }
+    QTest::qWait(350);
+    QCOMPARE(changed.count(), 0);
+
+    QVERIFY(QDir(pluginDir).removeRecursively());
+    QTRY_VERIFY_WITH_TIMEOUT(changed.count() >= 1, 3000);
+
+    scanner.unwatch();
+    changed.clear();
+    QVERIFY(!makePlugin(user, QStringLiteral("org.example.after"), R"({"id":"org.example.after"})").isEmpty());
+    QTest::qWait(300);
+    QCOMPARE(changed.count(), 0);
 }
 
 QTEST_GUILESS_MAIN(TestPluginScanner)
