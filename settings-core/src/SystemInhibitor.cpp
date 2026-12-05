@@ -27,9 +27,13 @@ void SystemInhibitor::setActive(bool active)
         return;
 
     if (active) {
+        if (!m_error.isEmpty()) {
+            m_error.clear();
+            emit errorChanged();
+        }
+        if (!acquire())
+            return;
         m_active = true;
-        m_error.clear();
-        acquire();
     } else {
         drop();
         m_active = false;
@@ -38,35 +42,59 @@ void SystemInhibitor::setActive(bool active)
     emit activeChanged();
 }
 
-void SystemInhibitor::acquire()
-{
-    drop();
+namespace {
 
+QDBusMessage requestInhibit(QDBusConnection &bus, const QString &whatLocks)
+{
     QDBusMessage message = QDBusMessage::createMethodCall(
         QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1"),
         QStringLiteral("org.freedesktop.login1.Manager"), QStringLiteral("Inhibit"));
-    message << what() << who() << why() << QStringLiteral("block");
+    message << whatLocks << SystemInhibitor::who() << SystemInhibitor::why() << QStringLiteral("block");
+    return bus.call(message, QDBus::Block, 3000);
+}
+
+bool isAccessDeniedError(const QDBusMessage &reply)
+{
+    const QString name = reply.errorName();
+    return name == QLatin1String("org.freedesktop.DBus.Error.AccessDenied")
+        || name == QLatin1String("org.freedesktop.DBus.Error.InteractiveAuthorizationRequired");
+}
+
+} // namespace
+
+bool SystemInhibitor::acquire()
+{
+    drop();
 
     QDBusConnection bus = qEnvironmentVariable("LERP_LOGIND_BUS") == QLatin1String("session")
         ? QDBusConnection::sessionBus()
         : QDBusConnection::systemBus();
-    const QDBusMessage reply = bus.call(message, QDBus::Block, 3000);
+
+    QString heldLocks = what();
+    QDBusMessage reply = requestInhibit(bus, heldLocks);
+    // Sleep block requires an active local seat in polkit; fall back to idle if denied.
+    if (reply.type() != QDBusMessage::ReplyMessage && isAccessDeniedError(reply)) {
+        heldLocks = QStringLiteral("idle");
+        reply = requestInhibit(bus, heldLocks);
+    }
+
     if (reply.type() != QDBusMessage::ReplyMessage) {
         fail(reply.errorMessage().isEmpty() ? reply.errorName() : reply.errorMessage());
-        return;
+        return false;
     }
 
     const QVariant value = reply.arguments().value(0);
     if (!value.canConvert<QDBusUnixFileDescriptor>()) {
         fail(QStringLiteral("logind returned no inhibitor file descriptor"));
-        return;
+        return false;
     }
     m_fd = value.value<QDBusUnixFileDescriptor>();
     if (!m_fd.isValid()) {
         fail(QStringLiteral("logind returned an invalid inhibitor file descriptor"));
-        return;
+        return false;
     }
-    qCInfo(lcSystemInhibitor) << "holding logind inhibitor" << what();
+    qCInfo(lcSystemInhibitor) << "holding logind inhibitor" << heldLocks;
+    return true;
 }
 
 void SystemInhibitor::drop()
@@ -80,10 +108,12 @@ void SystemInhibitor::fail(const QString &message)
 {
     qCInfo(lcSystemInhibitor) << "logind inhibitor failed:" << message;
     drop();
+    const bool wasActive = m_active;
     m_active = false;
     if (m_error != message) {
         m_error = message;
         emit errorChanged();
     }
-    emit activeChanged();
+    if (wasActive)
+        emit activeChanged();
 }

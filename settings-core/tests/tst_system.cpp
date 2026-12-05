@@ -40,6 +40,7 @@ public:
     QString why;
     QString mode;
     bool failNext = false;
+    bool denySleep = false;
 
 public slots:
     QDBusUnixFileDescriptor Inhibit(const QString &what, const QString &who,
@@ -49,6 +50,11 @@ public slots:
         this->who = who;
         this->why = why;
         this->mode = mode;
+        if (denySleep && what.contains(QLatin1String("sleep"))) {
+            sendErrorReply(QStringLiteral("org.freedesktop.DBus.Error.AccessDenied"),
+                           QStringLiteral("Permission denied"));
+            return {};
+        }
         if (failNext) {
             sendErrorReply(QStringLiteral("org.freedesktop.login1.TestFailure"),
                            QStringLiteral("inhibit refused"));
@@ -122,6 +128,7 @@ private slots:
     void backlightEmptyOverrideUsesDefaultRoot();
     void logindInhibitor();
     void logindInhibitorFailure();
+    void logindInhibitorAccessDeniedFallback();
     void hyprlandRequest();
     void hyprlandRequestMissingSocket();
     void hyprlandRequestAsync();
@@ -867,6 +874,26 @@ void TestSystem::logindInhibitorFailure()
     QCOMPARE(inhibitor.isActive(), false);
     QCOMPARE(inhibitor.fileDescriptor(), -1);
     QVERIFY(!inhibitor.error().isEmpty());
+}
+
+void TestSystem::logindInhibitorAccessDeniedFallback()
+{
+    LogindFixture fixture;
+    if (!fixture.ready())
+        QSKIP("session bus or fake login1 service is unavailable");
+
+    fixture.fake.denySleep = true;
+    SystemInhibitor inhibitor;
+    inhibitor.setActive(true);
+    QCOMPARE(inhibitor.isActive(), true);
+    QCOMPARE(inhibitor.error(), QString());
+    QVERIFY(inhibitor.fileDescriptor() >= 0);
+    QCOMPARE(fixture.fake.what, QStringLiteral("idle"));
+    QCOMPARE(fixture.fake.mode, QStringLiteral("block"));
+
+    inhibitor.setActive(false);
+    QCOMPARE(inhibitor.isActive(), false);
+    QCOMPARE(inhibitor.fileDescriptor(), -1);
 }
 
 void TestSystem::hyprlandRequest()

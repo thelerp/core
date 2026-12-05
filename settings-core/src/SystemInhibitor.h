@@ -36,7 +36,7 @@ signals:
     void errorChanged();
 
 private:
-    void acquire();
+    bool acquire();
     void drop();
     void fail(const QString &message);
 
