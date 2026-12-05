@@ -342,7 +342,7 @@ Scope {
             'rm -f "$cfg/lerp/wallpaper-video" "$cfg/lerp/wallpaper-video-play" "$cfg/lerp/wallpaper-video-glass"',
             'if [ -f "${XDG_CACHE_HOME:-$HOME/.cache}/lerp/wallsup.pid" ]; then',
             '  g=$(cat "${XDG_CACHE_HOME:-$HOME/.cache}/lerp/wallsup.pid" 2>/dev/null)',
-            '  [ -n "$g" ] && kill -TERM -- "-$g" 2>/dev/null',
+            '  case "$g" in ""|*[!0-9]*) ;; *) [ "$g" -gt 1 ] && kill -TERM -- "-$g" 2>/dev/null ;; esac',
             '  rm -f "${XDG_CACHE_HOME:-$HOME/.cache}/lerp/wallsup.pid"',
             'fi',
             'pkill -CONT -x mpvpaper 2>/dev/null',

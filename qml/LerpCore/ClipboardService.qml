@@ -148,11 +148,25 @@ find /usr/share /usr/local/share -maxdepth 7 -type f \\( -path '*/annotations/en
     Process {
         id: clipListProc
         command: ["sh", "-c", root.clipListCmd, "sh", root.clipDir]
+        property bool exitReceived: false
+        property bool streamDone: false
+        property int lastExitCode: -1
         stdout: StdioCollector {
             id: listOut
-            onStreamFinished: root.readList()
+            onStreamFinished: {
+                clipListProc.streamDone = true;
+                root.finishListIfReady();
+            }
         }
-        onExited: root.clipLoading = false
+        onExited: (code, status) => {
+            clipListProc.lastExitCode = code;
+            clipListProc.exitReceived = true;
+            if (code !== 0) {
+                root.clipLoading = false;
+                return;
+            }
+            root.finishListIfReady();
+        }
     }
 
     Process {
@@ -203,7 +217,17 @@ find /usr/share /usr/local/share -maxdepth 7 -type f \\( -path '*/annotations/en
     function refresh() {
         if (clipLoading) return;
         clipLoading = true;
+        clipListProc.exitReceived = false;
+        clipListProc.streamDone = false;
+        clipListProc.lastExitCode = -1;
         clipListProc.running = true;
+    }
+
+    function finishListIfReady() {
+        if (!clipListProc.exitReceived || !clipListProc.streamDone) return;
+        clipLoading = false;
+        if (clipListProc.lastExitCode !== 0) return;
+        readList();
     }
 
     function readList() {
@@ -352,7 +376,11 @@ find /usr/share /usr/local/share -maxdepth 7 -type f \\( -path '*/annotations/en
                 }
             }
         }
-        var script = 'd="${XDG_RUNTIME_DIR:-/tmp}/lerp-clip"; mkdir -p "$d" || exit 1; '
+        var script = 'umask 077; '
+            + 'base="${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}"; '
+            + '[ -n "$base" ] || exit 1; '
+            + 'd="$base/lerp-clip"; '
+            + 'mkdir -p -m 0700 "$d" && chmod 0700 "$d" || exit 1; '
             + 'f="$d/clip-$1.$2"; timeout 10 cliphist decode "$1" > "$f" '
             + '&& exec xdg-open "$f"';
         Quickshell.execDetached(["sh", "-c", script, "sh", String(id), ext]);

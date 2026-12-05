@@ -206,12 +206,16 @@ Scope {
         var command = Array.prototype.map.call(entry.command || [], function(part) { return String(part) })
         if (entry.runInTerminal === true && command.length > 0) {
             var working = entry.workingDirectory ? String(entry.workingDirectory) : ""
-            var first = terminal.trim().split(/\s+/)[0]
-            var script = working !== "" ? "cd \"$LERP_WD\" 2>/dev/null; " : ""
-            script += "if command -v " + first + " >/dev/null 2>&1; then exec " + terminal + " -e \"$@\"; fi; "
-            script += "for tm in kitty alacritty foot wezterm ghostty konsole xterm; "
-                + "do if command -v \"$tm\" >/dev/null 2>&1; then exec \"$tm\" -e \"$@\"; fi; done"
-            Quickshell.execDetached(["env", "LERP_WD=" + working, "sh", "-c", script, "sh"].concat(command))
+            var termParts = terminal.trim().split(/\s+/).filter(function(part) { return part !== "" })
+            var script = 'wd=$1; n=$2; shift 2; '
+                + '[ -n "$wd" ] && cd -- "$wd" 2>/dev/null || true; '
+                + 'if [ "$n" -gt 0 ] && command -v "$1" >/dev/null 2>&1; then exec "$@"; fi; '
+                + 'shift $((n + 1)); '
+                + 'for tm in kitty alacritty foot wezterm ghostty konsole xterm; '
+                + 'do if command -v "$tm" >/dev/null 2>&1; then exec "$tm" -e "$@"; fi; done'
+            Quickshell.execDetached(
+                ["sh", "-c", script, "sh", working, String(termParts.length)]
+                    .concat(termParts, ["-e"], command))
             return
         }
         entry.execute()
@@ -288,7 +292,7 @@ Scope {
 
     function copyRow(title, sub, glyph, text) {
         return { title: title, sub: sub, icon: "", glyph: glyph,
-                 run: function() { Quickshell.execDetached(["wl-copy", text]) } }
+                 run: function() { Quickshell.execDetached(["wl-copy", "--", text]) } }
     }
 
     function conversion(query) {

@@ -4,7 +4,6 @@ pragma Singleton
 // for its host to bind to.
 import QtQuick
 import Quickshell
-import Quickshell.Io
 import LerpPlugins
 import "plugins/Manifest.js" as Manifest
 import "plugins/Placement.js" as Placement
@@ -47,20 +46,36 @@ Scope {
         return st && typeof st.theme === "string" ? st.theme : "";
     }
 
+    readonly property var entryKinds: [
+        { kind: "bar-widget", entryKey: "barWidget", field: "entryUrl" },
+        { kind: "settings-page", entryKey: "settingsPage", field: "settingsEntryUrl" },
+        { kind: "command", entryKey: "command", field: "commandEntryUrl" },
+        { kind: "panel", entryKey: "panel", field: "panelEntryUrl" },
+        { kind: "dock-item", entryKey: "dockItem", field: "dockEntryUrl" },
+        { kind: "desktop-widget", entryKey: "desktopWidget", field: "desktopEntryUrl" },
+        { kind: "overlay", entryKey: "overlay", field: "overlayEntryUrl" },
+        { kind: "menu", entryKey: "menu", field: "menuEntryUrl" },
+        { kind: "service", entryKey: "service", field: "serviceEntryUrl" },
+        { kind: "ipc", entryKey: "ipc", field: "ipcEntryUrl" },
+        { kind: "theme", entryKey: "theme", field: "themeEntryUrl" },
+        { kind: "control-tile", entryKey: "controlTile", field: "controlTileEntryUrl" },
+        { kind: "search-provider", entryKey: "searchProvider", field: "searchProviderEntryUrl" }
+    ]
+
     // Each list holds the valid, enabled plugins that declare the kind and an entry for it.
-    readonly property var barWidgets: { root.generation; return root.collect("bar-widget", "barWidget"); }
-    readonly property var settingsPages: { root.generation; return root.collect("settings-page", "settingsPage"); }
-    readonly property var commands: { root.generation; return root.collect("command", "command"); }
-    readonly property var panels: { root.generation; return root.collect("panel", "panel"); }
-    readonly property var dockItems: { root.generation; return root.collect("dock-item", "dockItem"); }
-    readonly property var desktopWidgets: { root.generation; return root.collect("desktop-widget", "desktopWidget"); }
-    readonly property var overlays: { root.generation; return root.collect("overlay", "overlay"); }
-    readonly property var menus: { root.generation; return root.collect("menu", "menu"); }
-    readonly property var services: { root.generation; return root.collect("service", "service"); }
-    readonly property var ipcPlugins: { root.generation; return root.collect("ipc", "ipc"); }
-    readonly property var themes: { root.generation; return root.collect("theme", "theme"); }
-    readonly property var controlTiles: { root.generation; return root.collect("control-tile", "controlTile"); }
-    readonly property var searchProviders: { root.generation; return root.collect("search-provider", "searchProvider"); }
+    readonly property var barWidgets: { root.generation; return root.collect("bar-widget"); }
+    readonly property var settingsPages: { root.generation; return root.collect("settings-page"); }
+    readonly property var commands: { root.generation; return root.collect("command"); }
+    readonly property var panels: { root.generation; return root.collect("panel"); }
+    readonly property var dockItems: { root.generation; return root.collect("dock-item"); }
+    readonly property var desktopWidgets: { root.generation; return root.collect("desktop-widget"); }
+    readonly property var overlays: { root.generation; return root.collect("overlay"); }
+    readonly property var menus: { root.generation; return root.collect("menu"); }
+    readonly property var services: { root.generation; return root.collect("service"); }
+    readonly property var ipcPlugins: { root.generation; return root.collect("ipc"); }
+    readonly property var themes: { root.generation; return root.collect("theme"); }
+    readonly property var controlTiles: { root.generation; return root.collect("control-tile"); }
+    readonly property var searchProviders: { root.generation; return root.collect("search-provider"); }
 
     readonly property var barWidgetPlacements: {
         root.generation;
@@ -97,14 +112,13 @@ Scope {
         try {
             root.pendingRaw.push(root.makeDescriptor(row));
         } catch (e) {
-            root.pendingRaw.push({
+            var fallback = {
                 id: row.dir, name: row.dir, version: "", dir: row.dir, builtin: row.builtin === true,
                 required: false, trusted: false, manifest: ({}), error: "descriptor: " + e,
-                warnings: [], enabled: false, entryUrl: "", settingsEntryUrl: "", panelEntryUrl: "",
-                dockEntryUrl: "", desktopEntryUrl: "", commandEntryUrl: "", overlayEntryUrl: "",
-                menuEntryUrl: "", serviceEntryUrl: "", ipcEntryUrl: "", themeEntryUrl: "",
-                controlTileEntryUrl: "", searchProviderEntryUrl: "", desktopWidget: ({})
-            });
+                warnings: [], enabled: false, desktopWidget: ({})
+            };
+            root.populateEntryUrls(fallback, row.dir, null);
+            root.pendingRaw.push(fallback);
         }
     }
 
@@ -155,19 +169,7 @@ Scope {
         }
 
         var ep = isObject(manifest.entryPoints) ? manifest.entryPoints : ({});
-        d.entryUrl = ep.barWidget ? root.entryUrlFor(d.dir, ep.barWidget) : "";
-        d.settingsEntryUrl = ep.settingsPage ? root.entryUrlFor(d.dir, ep.settingsPage) : "";
-        d.panelEntryUrl = ep.panel ? root.entryUrlFor(d.dir, ep.panel) : "";
-        d.dockEntryUrl = ep.dockItem ? root.entryUrlFor(d.dir, ep.dockItem) : "";
-        d.desktopEntryUrl = ep.desktopWidget ? root.entryUrlFor(d.dir, ep.desktopWidget) : "";
-        d.commandEntryUrl = ep.command ? root.entryUrlFor(d.dir, ep.command) : "";
-        d.overlayEntryUrl = ep.overlay ? root.entryUrlFor(d.dir, ep.overlay) : "";
-        d.menuEntryUrl = ep.menu ? root.entryUrlFor(d.dir, ep.menu) : "";
-        d.serviceEntryUrl = ep.service ? root.entryUrlFor(d.dir, ep.service) : "";
-        d.ipcEntryUrl = ep.ipc ? root.entryUrlFor(d.dir, ep.ipc) : "";
-        d.themeEntryUrl = ep.theme ? root.entryUrlFor(d.dir, ep.theme) : "";
-        d.controlTileEntryUrl = ep.controlTile ? root.entryUrlFor(d.dir, ep.controlTile) : "";
-        d.searchProviderEntryUrl = ep.searchProvider ? root.entryUrlFor(d.dir, ep.searchProvider) : "";
+        root.populateEntryUrls(d, d.dir, ep);
         var dw = isObject(manifest.desktopWidget) ? manifest.desktopWidget : null;
         if (dw) {
             var desktopMeta = ({});
@@ -296,23 +298,29 @@ Scope {
         return true;
     }
 
+    function entrySpecFor(prop, value) {
+        var list = root.entryKinds;
+        for (var i = 0; i < list.length; i++) {
+            if (list[i][prop] === value)
+                return list[i];
+        }
+        return null;
+    }
+
+    function populateEntryUrls(d, dir, ep) {
+        var list = root.entryKinds;
+        for (var i = 0; i < list.length; i++) {
+            var spec = list[i];
+            var rel = ep ? ep[spec.entryKey] : "";
+            d[spec.field] = rel ? root.entryUrlFor(dir, rel) : "";
+        }
+    }
+
     function entryUrlForDescriptor(d, entryKey) {
         if (!d)
             return "";
-        if (entryKey === "barWidget") return d.entryUrl;
-        if (entryKey === "settingsPage") return d.settingsEntryUrl;
-        if (entryKey === "panel") return d.panelEntryUrl;
-        if (entryKey === "dockItem") return d.dockEntryUrl;
-        if (entryKey === "desktopWidget") return d.desktopEntryUrl;
-        if (entryKey === "command") return d.commandEntryUrl;
-        if (entryKey === "overlay") return d.overlayEntryUrl;
-        if (entryKey === "menu") return d.menuEntryUrl;
-        if (entryKey === "service") return d.serviceEntryUrl;
-        if (entryKey === "ipc") return d.ipcEntryUrl;
-        if (entryKey === "theme") return d.themeEntryUrl;
-        if (entryKey === "controlTile") return d.controlTileEntryUrl;
-        if (entryKey === "searchProvider") return d.searchProviderEntryUrl;
-        return "";
+        var spec = root.entrySpecFor("entryKey", entryKey);
+        return spec ? (d[spec.field] || "") : "";
     }
 
     function requestOsd(icon, label, value) {
@@ -325,6 +333,11 @@ Scope {
     }
 
     function collect(kind, entryKey) {
+        var resolvedKey = entryKey;
+        if (!resolvedKey) {
+            var spec = root.entrySpecFor("kind", kind);
+            resolvedKey = spec ? spec.entryKey : "";
+        }
         var result = [];
         for (var i = 0; i < root.plugins.length; i++) {
             var d = root.plugins[i];
@@ -333,11 +346,11 @@ Scope {
             var kinds = Array.isArray(d.manifest.kinds) ? d.manifest.kinds : [];
             if (kinds.indexOf(kind) < 0)
                 continue;
-            if (root.entryUrlForDescriptor(d, entryKey) === "")
+            if (root.entryUrlForDescriptor(d, resolvedKey) === "")
                 continue;
             result.push(d);
         }
-        var key = kind + "/" + entryKey;
+        var key = kind + "/" + resolvedKey;
         var cached = root.collectCache[key];
         if (cached && root.sameDescriptors(cached, result))
             return cached;
@@ -419,72 +432,36 @@ Scope {
         return next;
     }
 
-    function registerPanel(id, item) {
+    function registerSurface(mapName, id, item) {
         if (!id || !item)
             return;
-        root.panelMap = root.mapWith(root.panelMap, id, item);
+        root[mapName] = root.mapWith(root[mapName], id, item);
     }
 
-    function unregisterPanel(id, item) {
+    function unregisterSurface(mapName, id, item, requireItem) {
         var pid = String(id || "");
-        var current = root.panelMap[pid];
+        if (!pid || (requireItem && !item))
+            return;
+        var current = root[mapName][pid];
         if (!current || (item && current !== item))
             return;
-        root.panelMap = root.mapWithout(root.panelMap, pid);
+        root[mapName] = root.mapWithout(root[mapName], pid);
     }
 
-    function panelFor(id) {
-        return root.panelMap[id] || null;
-    }
+    function registerPanel(id, item) { root.registerSurface("panelMap", id, item); }
+    function unregisterPanel(id, item) { root.unregisterSurface("panelMap", id, item, false); }
+    function panelFor(id) { return root.panelMap[id] || null; }
 
-    function registerOverlay(id, item) {
-        if (!id || !item)
-            return;
-        root.overlayMap = root.mapWith(root.overlayMap, id, item);
-    }
+    function registerOverlay(id, item) { root.registerSurface("overlayMap", id, item); }
+    function unregisterOverlay(id, item) { root.unregisterSurface("overlayMap", id, item, false); }
+    function overlayFor(id) { return root.overlayMap[id] || null; }
 
-    function unregisterOverlay(id, item) {
-        var pid = String(id || "");
-        var current = root.overlayMap[pid];
-        if (!current || (item && current !== item))
-            return;
-        root.overlayMap = root.mapWithout(root.overlayMap, pid);
-    }
+    function registerMenu(id, item) { root.registerSurface("menuMap", id, item); }
+    function unregisterMenu(id, item) { root.unregisterSurface("menuMap", id, item, false); }
+    function menuFor(id) { return root.menuMap[id] || null; }
 
-    function overlayFor(id) {
-        return root.overlayMap[id] || null;
-    }
-
-    function registerMenu(id, item) {
-        if (!id || !item)
-            return;
-        root.menuMap = root.mapWith(root.menuMap, id, item);
-    }
-
-    function unregisterMenu(id, item) {
-        var pid = String(id || "");
-        var current = root.menuMap[pid];
-        if (!current || (item && current !== item))
-            return;
-        root.menuMap = root.mapWithout(root.menuMap, pid);
-    }
-
-    function menuFor(id) {
-        return root.menuMap[id] || null;
-    }
-
-    function registerService(id, item) {
-        if (!id || !item)
-            return;
-        root.serviceMap = root.mapWith(root.serviceMap, id, item);
-    }
-
-    function unregisterService(id, item) {
-        if (!id || !item || root.serviceMap[id] !== item)
-            return;
-        root.serviceMap = root.mapWithout(root.serviceMap, id);
-    }
-
+    function registerService(id, item) { root.registerSurface("serviceMap", id, item); }
+    function unregisterService(id, item) { root.unregisterSurface("serviceMap", id, item, true); }
     function serviceFor(id) { return root.serviceMap[id]; }
 
     // Shared by the panel, overlay and menu hosts.
@@ -536,42 +513,11 @@ Scope {
         host.closing = false;
     }
 
-    // Ignore transient writes such as */config.json plus VCS/staging folders.
-    // inotify-tools is optional; the IPC reload command is the fallback.
-    function watchLine(line) {
-        var path = line.trim();
-        if (path === "")
-            return;
-        if (path.endsWith("/config.json") || path.indexOf("/.git/") >= 0 || path.indexOf("/.staging/") >= 0)
-            return;
-        watchTimer.restart();
-    }
-
-    Timer {
-        id: watchTimer
-        interval: 250
-        onTriggered: root.reload()
-    }
-
-    Process {
-        command: ["sh", "-c",
-            "command -v inotifywait >/dev/null 2>&1 || exit 0; " +
-            "u=\"$1\"; b=\"$2\"; set --; " +
-            "[ -d \"$u\" ] && set -- \"$@\" \"$u\"; " +
-            "[ -d \"$b\" ] && set -- \"$@\" \"$b\"; " +
-            "[ \"$#\" -gt 0 ] || exit 0; " +
-            "exec inotifywait -m -r -e close_write,moved_to,create,delete --format '%w%f' \"$@\"",
-            "sh", root.userDir, root.builtinDir]
-        stdout: SplitParser {
-            onRead: (line) => root.watchLine(line)
-        }
-        running: true
-    }
-
     Connections {
         target: PluginScanner
         function onEntry(json) { root.onEntry(json); }
         function onFinished() { root.finishScan(); }
+        function onChanged() { root.reload(); }
     }
 
     Connections {
@@ -584,5 +530,8 @@ Scope {
     onLastErrorChanged: if (root.lastError !== "") console.warn("[plugins] " + root.lastError)
     onScanningChanged: console.log("[plugins] scanning " + (root.scanning ? "started" : "finished"))
 
-    Component.onCompleted: root.reload()
+    Component.onCompleted: {
+        PluginScanner.watch(root.userDir, root.builtinDir);
+        root.reload();
+    }
 }

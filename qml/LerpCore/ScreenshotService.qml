@@ -3,6 +3,7 @@ pragma Singleton
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import LerpFiles
 import "lib/I18n.js" as I18n
 
 Scope {
@@ -24,7 +25,6 @@ Scope {
         "[ -s \"$tmp\" ] || { echo 'grim wrote no image' >&2; exit 1; }",
         "f=\"$tmp\"",
         "if [ \"$sv\" = 1 ]; then",
-        "  [ -z \"$d\" ] && d=\"$(xdg-user-dir DESKTOP 2>/dev/null)\"",
         "  { [ -z \"$d\" ] || [ \"$d\" = \"$HOME\" ]; } && d=\"$HOME/Desktop\"",
         "  case \"$d\" in '~') d=\"$HOME\";; '~/'*) d=\"$HOME/${d#'~/'}\";; esac",
         "  n=\"$d/Screenshot-$(date +%F_%H-%M-%S).png\"",
@@ -65,7 +65,12 @@ Scope {
         AppHelpers.playSound("shutter", 0.8);
         var tmp = tmpPath || (shotTmp + "/lerp-screenshot-out-" + Date.now() + ".png");
         var bar = Settings.bar || ({});
-        var dir = bar.screenshotDir ? String(bar.screenshotDir) : "";
+        var dir = bar.screenshotDir ? String(bar.screenshotDir).trim() : "";
+        if (dir === "") {
+            var desktop = XdgDirs.desktopDir;
+            var home = Quickshell.env("HOME") || "";
+            dir = (!desktop || desktop === home) ? (home + "/Desktop") : desktop;
+        }
         var clip = bar.screenshotClipboard !== false;
         var save = bar.screenshotSave !== false || !clip;
         var notify = bar.screenshotNotify !== false;

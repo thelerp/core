@@ -101,39 +101,44 @@ QtObject {
     }
 
     function keysCommand(mods, k, targetAddr) {
+        var key = (k === undefined || k === null) ? "" : String(k).trim();
+        if (!/^[A-Za-z0-9_-]+$/.test(key))
+            return ["true"];
+
+        var modList = Array.isArray(mods) ? mods : [];
+        var validMods = [];
         var wtypeMods = [];
         var hyprMods = [];
-        for (var i = 0; i < mods.length; i++) {
-            var original = String(mods[i]);
+        for (var i = 0; i < modList.length; i++) {
+            var original = String(modList[i] || "").trim();
+            if (!/^[A-Za-z0-9_]+$/.test(original))
+                continue;
+            validMods.push(original);
             wtypeMods.push(wtypeModifier(original.toLowerCase()));
             hyprMods.push(original.toUpperCase());
         }
 
-        var wtypeCommand = "wtype";
+        var wtypeArgs = [];
         for (i = 0; i < wtypeMods.length; i++)
-            wtypeCommand += " -M " + wtypeMods[i];
-        wtypeCommand += " -k " + k;
+            wtypeArgs.push("-M", wtypeMods[i]);
+        wtypeArgs.push("-k", key);
         for (i = wtypeMods.length - 1; i >= 0; i--)
-            wtypeCommand += " -m " + wtypeMods[i];
+            wtypeArgs.push("-m", wtypeMods[i]);
 
-        var ydotoolKey = mods.length > 0 ? mods.join("+") + "+" + k : String(k);
-
+        var ydotoolKey = validMods.length > 0 ? validMods.join("+") + "+" + key : key;
         var hyprJoined = hyprMods.join(" ");
         var prefix = hyprJoined ? hyprJoined + ", " : "";
-        var targeted = targetAddr !== "";
-        var sendArg = prefix + k + ", " + (targeted ? "address:" + targetAddr : "activewindow");
-        var activeArg = prefix + k + ", activewindow";
-        var focus = targeted
-            ? "hyprctl dispatch focuswindow address:" + targetAddr + " >/dev/null 2>&1; sleep 0.04; "
-            : "sleep 0.03; ";
+        var rawAddr = (targetAddr === undefined || targetAddr === null) ? "" : String(targetAddr).trim();
+        var addr = /^0x[0-9a-fA-F]+$/.test(rawAddr) ? rawAddr : "";
+        var sendArg = prefix + key + ", " + (addr !== "" ? "address:" + addr : "activewindow");
+        var activeArg = prefix + key + ", activewindow";
 
         // Without wtype or ydotool, hyprctl sends the chord to the target, then to the active window.
-        var script = focus
-            + "if command -v wtype >/dev/null 2>&1; then " + wtypeCommand
-            + "; elif command -v ydotool >/dev/null 2>&1; then ydotool key " + ydotoolKey
-            + "; else hyprctl dispatch sendshortcut \"" + sendArg
-            + "\" 2>/dev/null || hyprctl dispatch sendshortcut \"" + activeArg
-            + "\" 2>/dev/null || true; fi";
-        return ["sh", "-c", script];
+        var script = 'addr=$1; ykey=$2; sarg=$3; aarg=$4; shift 4; '
+            + 'if [ -n "$addr" ]; then hyprctl dispatch focuswindow "address:$addr" >/dev/null 2>&1; sleep 0.04; else sleep 0.03; fi; '
+            + 'if command -v wtype >/dev/null 2>&1; then wtype "$@"; '
+            + 'elif command -v ydotool >/dev/null 2>&1; then ydotool key "$ykey"; '
+            + 'else hyprctl dispatch sendshortcut "$sarg" 2>/dev/null || hyprctl dispatch sendshortcut "$aarg" 2>/dev/null || true; fi';
+        return ["sh", "-c", script, "sh", addr, ydotoolKey, sendArg, activeArg].concat(wtypeArgs);
     }
 }

@@ -4,6 +4,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import Quickshell.Hyprland
+import LerpSystem
 
 Scope {
     id: root
@@ -14,6 +15,7 @@ Scope {
     property var hungPids: ({})
     property var alertTarget: ({ appClass: "", title: "", pid: 0, address: "" })
     property var signaledPids: ({})
+    property int pendingScanId: 0
 
     function openManager() {
         mode = "manager";
@@ -61,6 +63,13 @@ Scope {
     }
 
     function refresh() {
+        var sock = Hyprland.requestSocketPath || "";
+        if (sock !== "" && typeof HyprlandRequest !== "undefined" && typeof HyprlandRequest.requestAsync === "function") {
+            if (pendingScanId > 0)
+                return;
+            pendingScanId = HyprlandRequest.requestAsync(sock, "j/clients");
+            return;
+        }
         if (!scanProc.running) {
             scanProc.buf = "";
             scanProc.running = true;
@@ -81,35 +90,40 @@ Scope {
             refreshSoon.restart();
     }
 
-    readonly property string scanScript: [
-        'hyprctl clients -j 2>/dev/null | jq -c \'[.[] | select(.pid > 1) | {pid:.pid, cls:(.class // .initialClass // "App"), title:(.title // ""), addr:(.address // "")}]\' | while IFS= read -r line; do',
-        '  printf "%s\\n" "$line"',
-        'done'
-    ].join("\n")
-
     function parseClients(raw) {
         var list = [];
         try { list = JSON.parse(raw || "[]"); } catch (e) { return; }
         if (!Array.isArray(list)) return;
 
         var byPid = {};
+        var pids = [];
         var out = [];
         for (var i = 0; i < list.length; i++) {
             var c = list[i];
             if (!c || !(c.pid > 1)) continue;
             var key = String(c.pid);
             if (!byPid[key]) {
+                var appClass = String(c["class"] || c.initialClass || c.cls || "Application");
                 byPid[key] = {
                     pid: c.pid,
-                    appClass: String(c.cls || "Application"),
-                    title: String(c.title || c.cls || "Application"),
+                    appClass: appClass,
+                    title: String(c.title || appClass),
                     windowCount: 1,
                     rssMb: parseInt(c.rssMb, 10) || 0,
                     hung: !!hungPids[c.pid]
                 };
+                pids.push(c.pid);
                 out.push(byPid[key]);
             } else {
                 byPid[key].windowCount += 1;
+            }
+        }
+        if (pids.length > 0 && typeof ProcessInfo !== "undefined" && typeof ProcessInfo.rssKiB === "function") {
+            var rssMap = ProcessInfo.rssKiB(pids);
+            for (var j = 0; j < out.length; j++) {
+                var kib = rssMap[String(out[j].pid)];
+                if (kib !== undefined)
+                    out[j].rssMb = Math.floor(Number(kib) / 1024);
             }
         }
         out.sort(function (a, b) {
@@ -119,17 +133,22 @@ Scope {
         apps = out;
     }
 
+    Connections {
+        target: HyprlandRequest
+        ignoreUnknownSignals: true
+        function onFinished(requestId, reply, ok) {
+            if (requestId !== root.pendingScanId)
+                return;
+            root.pendingScanId = 0;
+            if (ok)
+                root.parseClients(reply);
+        }
+    }
+
     Process {
         id: scanProc
         property string buf: ""
-        command: [
-            "sh", "-c",
-            'hyprctl clients -j 2>/dev/null | jq -c \'.[] | select(.pid > 1) | {pid:.pid, cls:(.class // .initialClass // "App"), title:(.title // ""), addr:(.address // "")}\' | while IFS= read -r row; do '
-            + 'pid=$(printf "%s" "$row" | jq -r .pid); '
-            + 'rss=0; if [ -r "/proc/$pid/statm" ]; then pages=$(awk \'{print $2}\' "/proc/$pid/statm" 2>/dev/null || echo 0); rss=$((pages * 4 / 1024)); fi; '
-            + 'printf "%s" "$row" | jq -c --argjson rss "$rss" \'. + {rssMb:$rss}\'; '
-            + 'done | jq -s .'
-        ]
+        command: ["hyprctl", "clients", "-j"]
         stdout: SplitParser { splitMarker: ""; onRead: data => scanProc.buf += data }
         onExited: {
             root.parseClients(scanProc.buf);
