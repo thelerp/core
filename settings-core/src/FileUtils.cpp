@@ -8,6 +8,36 @@
 #include <QSaveFile>
 #include <QSet>
 
+#include <cerrno>
+#include <cstdio>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace {
+
+bool isSameOrDescendant(const QString &srcCanon, const QString &targetPath)
+{
+    if (srcCanon.isEmpty())
+        return false;
+    QString probe = QFileInfo(targetPath).absoluteFilePath();
+    while (!probe.isEmpty()) {
+        const QString canon = QFileInfo(probe).canonicalFilePath();
+        if (!canon.isEmpty()) {
+            if (canon == srcCanon || srcCanon == QLatin1String("/"))
+                return true;
+            return canon.startsWith(srcCanon + QLatin1Char('/'));
+        }
+        const QString parent = QFileInfo(probe).path();
+        if (parent == probe)
+            break;
+        probe = parent;
+    }
+    return false;
+}
+
+} // namespace
+
 namespace FileUtils {
 
 bool isImageSuffix(const QString &suffix)
@@ -23,27 +53,113 @@ bool isImageSuffix(const QString &suffix)
 
 bool movePath(const QString &source, const QString &target)
 {
-    const QFileInfo info(source);
+    if (source.isEmpty() || target.isEmpty())
+        return false;
+    const QString cleanSource = QDir::cleanPath(source);
+    const QString cleanTarget = QDir::cleanPath(target);
+    const QFileInfo info(cleanSource);
     if (!info.exists() && !info.isSymLink())
         return false;
-    if (QFile::rename(source, target))
+
+    const QByteArray srcNative = QFile::encodeName(cleanSource);
+    const QByteArray dstNative = QFile::encodeName(cleanTarget);
+
+    struct stat dstStat{};
+    if (::lstat(dstNative.constData(), &dstStat) == 0 || errno != ENOENT)
+        return false;
+
+    if (!info.isSymLink() && info.isDir()) {
+        if (isSameOrDescendant(info.canonicalFilePath(), cleanTarget))
+            return false;
+    }
+
+#ifdef RENAME_NOREPLACE
+    if (::renameat2(AT_FDCWD, srcNative.constData(), AT_FDCWD, dstNative.constData(),
+                    RENAME_NOREPLACE) == 0) {
         return true;
+    }
+    if (errno == ENOSYS || errno == EINVAL) {
+        if (::lstat(dstNative.constData(), &dstStat) == 0 || errno != ENOENT)
+            return false;
+        if (::rename(srcNative.constData(), dstNative.constData()) == 0)
+            return true;
+    }
+#else
+    if (::rename(srcNative.constData(), dstNative.constData()) == 0)
+        return true;
+#endif
+    if (errno != EXDEV)
+        return false;
+
     // Check symlink before directory: a symlink to a directory must move as a link.
     if (info.isSymLink())
-        return QFile::link(info.symLinkTarget(), target) && QFile::remove(source);
+        return QFile::link(info.symLinkTarget(), cleanTarget) && QFile::remove(cleanSource);
     if (info.isDir()) {
-        if (!QDir().mkpath(target))
+        if (!QDir().mkdir(cleanTarget))
             return false;
-        const QDir dir(source);
+        const QDir dir(cleanSource);
         const QStringList entries = dir.entryList(QDir::AllEntries | QDir::Hidden
                                                   | QDir::System | QDir::NoDotAndDotDot);
         for (const QString &entry : entries) {
-            if (!movePath(dir.filePath(entry), target + QLatin1Char('/') + entry))
+            if (!movePath(dir.filePath(entry), cleanTarget + QLatin1Char('/') + entry))
                 return false;
         }
-        return QDir(source).removeRecursively();
+        return QDir(cleanSource).removeRecursively();
     }
-    return QFile::copy(source, target) && QFile::remove(source);
+    return QFile::copy(cleanSource, cleanTarget) && QFile::remove(cleanSource);
+}
+
+bool copyPath(const QString &source, const QString &target)
+{
+    if (source.isEmpty() || target.isEmpty())
+        return false;
+    const QString cleanSource = QDir::cleanPath(source);
+    const QString cleanTarget = QDir::cleanPath(target);
+    const QByteArray srcNative = QFile::encodeName(cleanSource);
+    const QByteArray dstNative = QFile::encodeName(cleanTarget);
+
+    struct stat srcStat{};
+    if (::lstat(srcNative.constData(), &srcStat) != 0)
+        return false;
+
+    struct stat dstStat{};
+    if (::lstat(dstNative.constData(), &dstStat) == 0 || errno != ENOENT)
+        return false;
+
+    if (S_ISLNK(srcStat.st_mode)) {
+        qsizetype cap = srcStat.st_size > 0 ? static_cast<qsizetype>(srcStat.st_size) + 1 : 256;
+        QByteArray linkBuf(cap, '\0');
+        for (;;) {
+            const ssize_t len = ::readlink(srcNative.constData(), linkBuf.data(),
+                                           static_cast<size_t>(linkBuf.size()));
+            if (len < 0)
+                return false;
+            if (len < linkBuf.size()) {
+                linkBuf.truncate(static_cast<qsizetype>(len));
+                break;
+            }
+            linkBuf.resize(linkBuf.size() * 2);
+        }
+        return ::symlink(linkBuf.constData(), dstNative.constData()) == 0;
+    }
+
+    if (S_ISDIR(srcStat.st_mode)) {
+        if (isSameOrDescendant(QFileInfo(cleanSource).canonicalFilePath(), cleanTarget))
+            return false;
+        if (!QDir().mkdir(cleanTarget))
+            return false;
+        ::chmod(dstNative.constData(), srcStat.st_mode & 07777);
+        const QDir dir(cleanSource);
+        const QStringList entries = dir.entryList(QDir::AllEntries | QDir::Hidden
+                                                  | QDir::System | QDir::NoDotAndDotDot);
+        for (const QString &entry : entries) {
+            if (!copyPath(dir.filePath(entry), cleanTarget + QLatin1Char('/') + entry))
+                return false;
+        }
+        return true;
+    }
+
+    return QFile::copy(cleanSource, cleanTarget);
 }
 
 bool savePngAtomic(const QImage &image, const QString &targetPath, QString *error)

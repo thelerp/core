@@ -31,6 +31,7 @@ private slots:
     void resolvesDarkAndLightThemeVariants();
     void resolvesIconStyleVariants();
     void buildsNativeClearAppIconsOnly();
+    void themeIndexHandlesSymlinkCycle();
 
 private:
     QString makeTheme(const QString &name, const QString &icon);
@@ -295,6 +296,17 @@ void TestIconCache::buildsNativeClearAppIconsOnly()
     QVERIFY(qAlpha(ld.pixel(32, 32)) > 10 && qAlpha(ld.pixel(32, 32)) < 110);
     QVERIFY(qAlpha(ld.pixel(96, 86)) > 170);
     QVERIFY(qAlpha(dd.pixel(96, 86)) > 170);
+}
+
+void TestIconCache::themeIndexHandlesSymlinkCycle()
+{
+    const QString svg = makeTheme(QStringLiteral("CycleTheme"), QStringLiteral("cycle-icon"));
+    QVERIFY(!svg.isEmpty());
+    const QString loop = m_root + QStringLiteral("/CycleTheme/apps/scalable/loop");
+    QVERIFY(QFile::link(QStringLiteral("../.."), loop));
+
+    const ThemeIconCache::ThemeIndex index(QStringLiteral("CycleTheme"));
+    QCOMPARE(index.source(QStringLiteral("cycle-icon")).path, svg);
 }
 
 QTEST_MAIN(TestIconCache)

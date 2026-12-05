@@ -45,9 +45,16 @@ struct SampledShape {
     }
 };
 
+struct SampledFrame {
+    std::vector<SampledShape> shapes;
+    quint32 variant = 0;
+    double strength = 1.0;
+};
+
 #if defined(LERP_HAVE_WAYLAND_CLIENT) && defined(LERP_HAVE_BLUR_PROTOCOL)
 
 struct BlurGlobal {
+    QMutex mutex;
     wl_display *display = nullptr;
     lerp_blur_manager_v1 *manager = nullptr;
     bool initialized = false;
@@ -58,6 +65,8 @@ BlurGlobal &blurGlobal()
     static BlurGlobal g;
     return g;
 }
+
+void tearDownAllBackdropHostsLocked();
 
 void onRegistryGlobal(void *data, wl_registry *registry, uint32_t name, const char *interface, uint32_t version)
 {
@@ -73,6 +82,7 @@ void onRegistryGlobalRemove(void *, wl_registry *, uint32_t) {}
 bool ensureBlurManager()
 {
     auto &g = blurGlobal();
+    QMutexLocker locker(&g.mutex);
     if (g.initialized)
         return g.manager != nullptr;
     g.initialized = true;
@@ -98,6 +108,8 @@ bool ensureBlurManager()
 
     QObject::connect(qGuiApp, &QCoreApplication::aboutToQuit, qGuiApp, []() {
         auto &bg = blurGlobal();
+        QMutexLocker quitLock(&bg.mutex);
+        tearDownAllBackdropHostsLocked();
         if (bg.manager) {
             lerp_blur_manager_v1_destroy(bg.manager);
             bg.manager = nullptr;
@@ -200,7 +212,7 @@ public:
 
     bool eventFilter(QObject *watched, QEvent *event) override
     {
-        if (watched == m_window && event->type() == QEvent::PlatformSurface) {
+        if (watched == m_window.data() && event->type() == QEvent::PlatformSurface) {
             auto *pe = static_cast<QPlatformSurfaceEvent *>(event);
             if (pe->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed) {
                 destroyBlurSurface();
@@ -213,7 +225,7 @@ public:
 
     ~WindowBackdropHost() override
     {
-        hosts().remove(m_window);
+        hosts().remove(m_windowKey);
         if (m_window) {
             m_window->removeEventFilter(this);
             disconnect(m_window, nullptr, this, nullptr);
@@ -221,10 +233,20 @@ public:
         destroyBlurSurface();
     }
 
+    static void tearDownAllLocked()
+    {
+        const auto list = hosts().values();
+        for (WindowBackdropHost *host : list) {
+            if (host)
+                host->destroyBlurSurfaceLocked();
+        }
+    }
+
 private:
     explicit WindowBackdropHost(QQuickWindow *win)
         : QObject(win)
         , m_window(win)
+        , m_windowKey(win)
     {
         m_window->installEventFilter(this);
         // DirectConnection runs during sync after polishItems() and before swap.
@@ -244,17 +266,20 @@ private:
             m_window->update();
     }
 
-    std::vector<SampledShape> sampleLocked() const
+    SampledFrame sampleLocked() const
     {
-        std::vector<SampledShape> out;
+        SampledFrame out;
+#if defined(LERP_HAVE_WAYLAND_CLIENT) && defined(LERP_HAVE_BLUR_PROTOCOL)
+        out.variant = LERP_BLUR_SURFACE_V1_VARIANT_DEFAULT;
+#endif
         if (!m_window)
             return out;
 
         const QRectF winRect(0.0, 0.0, m_window->width(), m_window->height());
-        out.reserve(std::min<size_t>(static_cast<size_t>(m_shapes.size()), kMaxShapes));
+        out.shapes.reserve(std::min<size_t>(static_cast<size_t>(m_shapes.size()), kMaxShapes));
 
         for (BackdropShape *shape : m_shapes) {
-            if (out.size() >= kMaxShapes)
+            if (out.shapes.size() >= kMaxShapes)
                 break;
             if (!shape || !shape->active())
                 continue;
@@ -317,7 +342,19 @@ private:
             sh.height = sceneRect.height();
             sh.radius = effRadius;
             sh.alpha = std::clamp(effOpacity, 0.0, 1.0);
-            out.push_back(sh);
+            out.shapes.push_back(sh);
+
+#if defined(LERP_HAVE_WAYLAND_CLIENT) && defined(LERP_HAVE_BLUR_PROTOCOL)
+            if (out.variant == LERP_BLUR_SURFACE_V1_VARIANT_DEFAULT
+                && shape->variantCode() != LERP_BLUR_SURFACE_V1_VARIANT_DEFAULT) {
+                out.variant = shape->variantCode();
+            }
+#else
+            if (out.variant == 0 && shape->variantCode() != 0)
+                out.variant = shape->variantCode();
+#endif
+            if (shape->strength() < out.strength)
+                out.strength = shape->strength();
         }
 
         return out;
@@ -327,6 +364,7 @@ private:
     {
 #if defined(LERP_HAVE_WAYLAND_CLIENT) && defined(LERP_HAVE_BLUR_PROTOCOL)
         auto &g = blurGlobal();
+        QMutexLocker globalLock(&g.mutex);
         if (!g.manager || !m_window)
             return;
 
@@ -335,8 +373,8 @@ private:
         if (!surf)
             return;
 
-        const std::vector<SampledShape> current = sampleLocked();
-        if (!m_hasSent && current.empty())
+        const SampledFrame frame = sampleLocked();
+        if (!m_hasSent && frame.shapes.empty())
             return;
 
         if (surf != m_boundSurface) {
@@ -352,25 +390,19 @@ private:
         if (!m_blurSurface)
             return;
 
-        quint32 resolvedVariant = LERP_BLUR_SURFACE_V1_VARIANT_DEFAULT;
-        double resolvedStrength = 1.0;
-        for (BackdropShape *shape : m_shapes) {
-            if (!shape || !shape->active())
-                continue;
-            if (resolvedVariant == LERP_BLUR_SURFACE_V1_VARIANT_DEFAULT && shape->variantCode() != LERP_BLUR_SURFACE_V1_VARIANT_DEFAULT)
-                resolvedVariant = shape->variantCode();
-            if (shape->strength() < resolvedStrength)
-                resolvedStrength = shape->strength();
-        }
+        const quint32 resolvedVariant = frame.variant;
+        const double resolvedStrength = frame.strength;
 
-        if (m_hasSent && current == m_lastSent && resolvedVariant == m_lastVariant && approxEq(resolvedStrength, m_lastStrength))
+        if (m_hasSent && frame.shapes == m_lastSent && resolvedVariant == m_lastVariant
+            && approxEq(resolvedStrength, m_lastStrength)) {
             return;
+        }
 
         lerp_blur_surface_v1_set_variant(m_blurSurface, resolvedVariant);
         lerp_blur_surface_v1_set_mode(m_blurSurface, LERP_BLUR_SURFACE_V1_MODE_SHAPES);
         lerp_blur_surface_v1_set_strength(m_blurSurface, wl_fixed_from_double(resolvedStrength));
         lerp_blur_surface_v1_clear_shapes(m_blurSurface);
-        for (const SampledShape &sh : current) {
+        for (const SampledShape &sh : frame.shapes) {
             lerp_blur_surface_v1_add_shape(
                 m_blurSurface,
                 wl_fixed_from_double(sh.x),
@@ -382,14 +414,14 @@ private:
         }
 
         // Let eglSwapBuffers commit both the frame and pending blur state together.
-        m_lastSent = current;
+        m_lastSent = frame.shapes;
         m_lastVariant = resolvedVariant;
         m_lastStrength = resolvedStrength;
         m_hasSent = true;
 #endif
     }
 
-    void destroyBlurSurface()
+    void destroyBlurSurfaceLocked()
     {
 #if defined(LERP_HAVE_WAYLAND_CLIENT) && defined(LERP_HAVE_BLUR_PROTOCOL)
         QMutexLocker locker(&m_mutex);
@@ -403,7 +435,16 @@ private:
 #endif
     }
 
-    QQuickWindow *m_window = nullptr;
+    void destroyBlurSurface()
+    {
+#if defined(LERP_HAVE_WAYLAND_CLIENT) && defined(LERP_HAVE_BLUR_PROTOCOL)
+        QMutexLocker globalLock(&blurGlobal().mutex);
+        destroyBlurSurfaceLocked();
+#endif
+    }
+
+    QPointer<QQuickWindow> m_window;
+    QQuickWindow *m_windowKey = nullptr;
     QMutex m_mutex;
     QList<BackdropShape *> m_shapes;
 #if defined(LERP_HAVE_WAYLAND_CLIENT) && defined(LERP_HAVE_BLUR_PROTOCOL)
@@ -415,6 +456,13 @@ private:
     bool m_hasSent = false;
 #endif
 };
+
+#if defined(LERP_HAVE_WAYLAND_CLIENT) && defined(LERP_HAVE_BLUR_PROTOCOL)
+void tearDownAllBackdropHostsLocked()
+{
+    WindowBackdropHost::tearDownAllLocked();
+}
+#endif
 
 } // namespace
 

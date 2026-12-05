@@ -7,10 +7,13 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFileSystemWatcher>
-#include <QSaveFile>
 #include <QStandardPaths>
 #include <QTimer>
 #include <QUrl>
+
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
 
 Trash::Trash(QObject *parent)
     : QObject(parent)
@@ -50,29 +53,50 @@ void Trash::update()
     emit changed();
 }
 
-QString Trash::uniqueName(const QString &base) const
+QString Trash::reserveInfo(const QString &base, const QString &source)
 {
-    const QDir dir(m_files);
-    QString name = base;
-    int number = 1;
-    while (dir.exists(name) || QFile::exists(m_info + QLatin1Char('/') + name
-                                               + QStringLiteral(".trashinfo"))) {
-        name = base + QLatin1Char('.') + QString::number(number++);
-    }
-    return name;
-}
-
-bool Trash::writeInfo(const QString &name, const QString &source)
-{
-    QSaveFile file(m_info + QLatin1Char('/') + name + QStringLiteral(".trashinfo"));
-    if (!file.open(QIODevice::WriteOnly))
-        return false;
     const QByteArray encoded = QUrl::toPercentEncoding(source, "/");
     const QString date = QDateTime::currentDateTime().toString(
         QStringLiteral("yyyy-MM-ddTHH:mm:ss"));
     const QByteArray contents = "[Trash Info]\nPath=" + encoded
         + "\nDeletionDate=" + date.toUtf8() + "\n";
-    return file.write(contents) == contents.size() && file.commit();
+
+    QString name = base;
+    for (int number = 1; number <= 100000; ++number) {
+        const QString dest = m_files + QLatin1Char('/') + name;
+        const QFileInfo destInfo(dest);
+        if (!destInfo.exists() && !destInfo.isSymLink()) {
+            const QString infoPath = m_info + QLatin1Char('/') + name
+                + QStringLiteral(".trashinfo");
+            const QByteArray native = QFile::encodeName(infoPath);
+            const int fd = ::open(native.constData(),
+                                  O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                qsizetype written = 0;
+                bool writeOk = true;
+                while (written < contents.size()) {
+                    const ssize_t n = ::write(fd, contents.constData() + written,
+                                              static_cast<size_t>(contents.size() - written));
+                    if (n < 0) {
+                        if (errno == EINTR)
+                            continue;
+                        writeOk = false;
+                        break;
+                    }
+                    written += n;
+                }
+                const bool closeOk = (::close(fd) == 0);
+                if (writeOk && closeOk)
+                    return name;
+                ::unlink(native.constData());
+                return {};
+            }
+            if (errno != EEXIST)
+                return {};
+        }
+        name = base + QLatin1Char('.') + QString::number(number);
+    }
+    return {};
 }
 
 bool Trash::trash(const QStringList &paths)
@@ -82,19 +106,26 @@ bool Trash::trash(const QStringList &paths)
     QDir().mkpath(m_files);
     QDir().mkpath(m_info);
     for (const QString &path : paths) {
-        const QFileInfo info(path);
+        QString cleaned = path;
+        while (cleaned.size() > 1 && cleaned.endsWith(QLatin1Char('/')))
+            cleaned.chop(1);
+        if (cleaned.isEmpty() || cleaned == QLatin1String("/"))
+            return false;
+        const QFileInfo info(cleaned);
         if (!info.exists() && !info.isSymLink())
             return false;
         const QString src = info.absoluteFilePath();
-        const QString name = uniqueName(info.fileName());
-        const QString dest = m_files + QLatin1Char('/') + name;
-        if (!FileUtils::movePath(src, dest)) {
+        const QString base = info.fileName();
+        if (base.isEmpty() || base == QLatin1String(".") || base == QLatin1String(".."))
+            return false;
+        const QString name = reserveInfo(base, src);
+        if (name.isEmpty()) {
             update();
             return false;
         }
-        if (!writeInfo(name, src)) {
-            // Roll back so no orphan stays in files/ without a .trashinfo record.
-            FileUtils::movePath(dest, src);
+        const QString dest = m_files + QLatin1Char('/') + name;
+        if (!FileUtils::movePath(src, dest)) {
+            QFile::remove(m_info + QLatin1Char('/') + name + QStringLiteral(".trashinfo"));
             update();
             return false;
         }
@@ -105,16 +136,17 @@ bool Trash::trash(const QStringList &paths)
 
 bool Trash::empty()
 {
+    m_watcher->removePath(m_files);
     QDir files(m_files);
     QDir info(m_info);
+    bool ok = true;
     if (files.exists() && !files.removeRecursively())
-        return false;
+        ok = false;
     if (info.exists() && !info.removeRecursively())
-        return false;
+        ok = false;
     QDir().mkpath(m_files);
     QDir().mkpath(m_info);
-    if (!m_watcher->directories().contains(m_files))
-        m_watcher->addPath(m_files);
+    m_watcher->addPath(m_files);
     update();
-    return true;
+    return ok;
 }

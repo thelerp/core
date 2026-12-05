@@ -9,8 +9,12 @@ AtomicFile::AtomicFile(QObject *parent)
 
 bool AtomicFile::write(const QString &path, const QString &contents)
 {
-    QDir().mkpath(QFileInfo(path).absolutePath());
+    if (path.isEmpty())
+        return false;
+    if (!QDir().mkpath(QFileInfo(path).absolutePath()))
+        return false;
     QSaveFile file(path);
+    file.setDirectWriteFallback(false);
     const QByteArray data = contents.toUtf8();
     return file.open(QIODevice::WriteOnly)
         && file.write(data) == data.size()

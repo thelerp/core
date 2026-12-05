@@ -4,9 +4,9 @@
 
 #include <QDateTime>
 #include <QDir>
-#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QHashFunctions>
 #include <QIcon>
 #include <QImage>
 #include <QJsonDocument>
@@ -19,10 +19,26 @@
 #include <QUrl>
 
 #include <memory>
+#include <sys/stat.h>
 
 namespace {
 
 constexpr int kMetaVersion = 1;
+
+struct DirId {
+    dev_t dev = 0;
+    ino_t ino = 0;
+
+    bool operator==(const DirId &other) const
+    {
+        return dev == other.dev && ino == other.ino;
+    }
+};
+
+size_t qHash(const DirId &id, size_t seed = 0) noexcept
+{
+    return qHashMulti(seed, static_cast<quint64>(id.dev), static_cast<quint64>(id.ino));
+}
 
 QString cleanName(const QString &name)
 {
@@ -228,27 +244,50 @@ ThemeIconCache::ThemeIndex::ThemeIndex(const QString &theme)
             break;
     }
 
+    QSet<DirId> visitedDirs;
+    auto visitDir = [&](const QString &dirPath) -> bool {
+        struct stat st{};
+        if (::stat(QFile::encodeName(dirPath).constData(), &st) != 0 || !S_ISDIR(st.st_mode))
+            return false;
+        const DirId id{st.st_dev, st.st_ino};
+        if (visitedDirs.contains(id))
+            return false;
+        visitedDirs.insert(id);
+        return true;
+    };
+
     for (const QString &root : roots) {
         for (const QString &t : chain) {
-            const QString dir = root + QLatin1Char('/') + t;
-            if (!QFileInfo(dir).isDir())
+            const QString startDir = root + QLatin1Char('/') + t;
+            if (!visitDir(startDir))
                 continue;
-            QDirIterator it(dir, QDir::Files | QDir::NoDotAndDotDot,
-                            QDirIterator::Subdirectories | QDirIterator::FollowSymlinks);
-            while (it.hasNext()) {
-                const QFileInfo info(it.next());
-                if (info.fileName() == QLatin1String("index.theme") ||
-                    info.fileName() == QLatin1String(".icon-theme.cache") || !validSuffix(info.suffix())) {
-                    continue;
-                }
-                const QString key = stripVariant(info.completeBaseName());
-                if (key.isEmpty())
-                    continue;
-                const qint64 mtime = info.lastModified().toMSecsSinceEpoch();
-                auto &slot = m_sources[key];
-                if (slot.first.isEmpty() || mtime > slot.second) {
-                    slot.first = info.absoluteFilePath();
-                    slot.second = mtime;
+            QStringList stack{startDir};
+            while (!stack.isEmpty()) {
+                const QString current = stack.takeLast();
+                const QFileInfoList entries = QDir(current).entryInfoList(
+                    QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot, QDir::NoSort);
+                for (const QFileInfo &info : entries) {
+                    if (info.isDir()) {
+                        const QString sub = info.absoluteFilePath();
+                        if (visitDir(sub))
+                            stack.append(sub);
+                        continue;
+                    }
+                    if (!info.isFile())
+                        continue;
+                    if (info.fileName() == QLatin1String("index.theme") ||
+                        info.fileName() == QLatin1String(".icon-theme.cache") || !validSuffix(info.suffix())) {
+                        continue;
+                    }
+                    const QString key = stripVariant(info.completeBaseName());
+                    if (key.isEmpty())
+                        continue;
+                    const qint64 mtime = info.lastModified().toMSecsSinceEpoch();
+                    auto &slot = m_sources[key];
+                    if (slot.first.isEmpty() || mtime > slot.second) {
+                        slot.first = info.absoluteFilePath();
+                        slot.second = mtime;
+                    }
                 }
             }
         }

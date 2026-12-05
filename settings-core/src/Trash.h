@@ -29,8 +29,7 @@ signals:
 
 private:
     void update();
-    QString uniqueName(const QString &base) const;
-    bool writeInfo(const QString &name, const QString &source);
+    QString reserveInfo(const QString &base, const QString &source);
 
     QFileSystemWatcher *m_watcher = nullptr;
     QTimer *m_debounce = nullptr;
