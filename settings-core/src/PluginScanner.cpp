@@ -163,6 +163,44 @@ QVariantMap readManifestRow(const QString &dirPath, const QString &manifestPath,
     if (!doc.isObject() && !doc.isArray())
         return fail({}, QStringLiteral("manifest must be a JSON object or array"));
 
+    if (doc.isObject()) {
+        const QString canonicalRoot = QFileInfo(dirPath).canonicalFilePath();
+        const QJsonObject obj = doc.object();
+        const QJsonValue epsVal = obj.value(QStringLiteral("entryPoints"));
+        if (!canonicalRoot.isEmpty() && epsVal.isObject()) {
+            const QJsonObject eps = epsVal.toObject();
+            for (auto it = eps.constBegin(); it != eps.constEnd(); ++it) {
+                if (!it.value().isString())
+                    continue;
+                const QString rel = it.value().toString();
+                if (rel.isEmpty() || rel.startsWith(QLatin1Char('/'))
+                    || rel.split(QLatin1Char('/')).contains(QStringLiteral("..")))
+                    continue;
+                const QString target = dirPath + QLatin1Char('/') + rel;
+                const QFileInfo targetInfo(target);
+                if (!targetInfo.exists() && !targetInfo.isSymLink())
+                    continue;
+                // Check every path component inside the plugin for symlinks escaping canonicalRoot.
+                QString walk = dirPath;
+                bool hasInternalSymlink = false;
+                for (const QString &part : rel.split(QLatin1Char('/'))) {
+                    walk += QLatin1Char('/') + part;
+                    if (QFileInfo(walk).isSymLink()) {
+                        hasInternalSymlink = true;
+                        break;
+                    }
+                }
+                const QString canonicalTarget = targetInfo.canonicalFilePath();
+                if (hasInternalSymlink || canonicalTarget.isEmpty()
+                    || (canonicalTarget != canonicalRoot
+                        && !canonicalTarget.startsWith(canonicalRoot + QLatin1Char('/')))) {
+                    return fail(QStringLiteral("entry point escapes plugin directory: ") + rel,
+                                QStringLiteral("unsafe entry point"));
+                }
+            }
+        }
+    }
+
     row.insert(QStringLiteral("manifest"), doc.toVariant());
     return row;
 }
