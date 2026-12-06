@@ -71,7 +71,7 @@ void TestQmlModule::singletonIsImportable()
 
     QCOMPARE(object->property("barHeight").toInt(), 28);
     QCOMPARE(object->property("appearanceVariant").toString(),
-             QStringLiteral("classic"));
+             QStringLiteral("mac"));
     QCOMPARE(object->property("schemaVersion").toInt(), 4);
     QCOMPARE(object->property("path").toString(), fixture.configPath());
     QCOMPARE(object->property("configHome").toString(), fixture.root());

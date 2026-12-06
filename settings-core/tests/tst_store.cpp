@@ -81,7 +81,7 @@ void TestStore::appearanceDefaultsAndNotification()
 
     SettingsStore store;
     QCOMPARE(store.appearance().value(QStringLiteral("variant")).toString(),
-             QStringLiteral("classic"));
+             QStringLiteral("mac"));
     QCOMPARE(store.appearance().value(QStringLiteral("trafficLights")).toString(),
              QStringLiteral("liquid"));
 

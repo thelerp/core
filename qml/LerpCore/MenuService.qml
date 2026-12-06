@@ -549,7 +549,7 @@ Scope {
         Quickshell.execDetached(["sh", "-c", 'sh "$1" --wait && systemctl suspend', "sh", lockHelper])
     }
     function logOut() {
-        AppHelpers.sh('if command -v uwsm >/dev/null 2>&1 && uwsm check is-active >/dev/null 2>&1; then uwsm stop; else hyprctl dispatch "hl.dsp.exit()" || hyprctl dispatch exit; fi')
+        AppHelpers.sh('if command -v uwsm >/dev/null 2>&1 && uwsm check is-active >/dev/null 2>&1; then uwsm stop; else hyprctl dispatch "hl.dsp.exit()"; fi')
     }
     function openSettings() { settingsRequested("") }
     function wifiJoin(ssid) {

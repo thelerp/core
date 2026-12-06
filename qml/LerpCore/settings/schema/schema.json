@@ -7,7 +7,7 @@
         "variant": {
           "type": "string",
           "enum": [
-            "classic",
+            "mac",
             "lerp"
           ]
         },

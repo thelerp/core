@@ -5,8 +5,6 @@ set -u
 
 NAME=lerp-window
 POP_TAG=lerp-pop
-MIN_TAG_PREFIX=lerp-minimized-from-
-MIN_WORKSPACE=special:minimized
 
 usage() {
 	cat <<'EOF'
@@ -55,12 +53,6 @@ need_address() {
 is_integer() {
 	case "${1#-}" in
 	'' | *[!0-9]*) return 1 ;;
-	esac
-}
-
-positive_id() {
-	case "$1" in
-	'' | 0* | *[!0-9]*) return 1 ;;
 	esac
 }
 
@@ -146,33 +138,11 @@ cmd_minimize() {
 		'first(.[] | select(type == "object" and (.address // "") == $a)) // empty' 2>/dev/null)
 	[ -n "$client" ] || exit 0
 
-	w="address:$addr"
-	if [ "$(jq_get "$client" 'has("minimized")')" = true ]; then
-		dispatch "hl.dsp.window.minimize({ action = \"set\", window = \"$w\" })"
-		exit 0
-	fi
-
-	workspace_id=$(jq_get "$client" '.workspace.id // empty')
-	positive_id "$workspace_id" || exit 0
-
-	old_tags=$(jq_get "$client" \
-		"(.tags // []) | if type == \"array\" then .[] | tostring | select(startswith(\"$MIN_TAG_PREFIX\")) else empty end")
-	if [ -n "$old_tags" ]; then
-		while IFS= read -r tag; do
-			[ -n "$tag" ] || continue
-			dispatch "hl.dsp.window.tag({ tag = \"-$tag\", window = \"$w\" })"
-		done <<EOF
-$old_tags
-EOF
-	fi
-
-	dispatch "hl.dsp.window.tag({ tag = \"+$MIN_TAG_PREFIX$workspace_id\", window = \"$w\" })"
-	dispatch "hl.dsp.window.move({ workspace = \"$MIN_WORKSPACE\", follow = false, window = \"$w\" })"
-	dispatch "hl.dsp.focus({ workspace = \"$workspace_id\" })"
+	dispatch "hl.dsp.window.minimize({ action = \"set\", window = \"address:$addr\" })"
 }
 
 # Prefix each row so empty addresses still enter the loop and trigger need_address.
-restore_native_rows() {
+restore_minimized_rows() {
 	rows=$(jq_get "$1" '.[] | select(type == "object" and .minimized == true) | "row:\(.address // "")"')
 	[ -n "$rows" ] || return 0
 	while IFS= read -r line; do
@@ -184,53 +154,14 @@ $rows
 EOF
 }
 
-restore_stock_rows() {
-	rows=$(jq_get "$1" "
-		.[] | select(type == \"object\" and (.workspace | type) == \"object\" and .workspace.name == \"$MIN_WORKSPACE\")
-		| ([(.tags // []) | if type == \"array\" then .[] else empty end
-		    | select(type == \"string\") | select(test(\"^${MIN_TAG_PREFIX}[0-9]+$\"))]
-		    | if length > 0 then (.[0] | sub(\"^${MIN_TAG_PREFIX}\"; \"\")) else \"\" end) as \$o
-		| \"row:\(.address // \"\"):\(\$o)\"
-	")
-	[ -n "$rows" ] || return 0
-	while IFS= read -r line; do
-		rest=${line#row:}
-		addr=${rest%:*}
-		origin=${rest##*:}
-		need_address "$addr"
-		w="address:$addr"
-		if [ -n "$origin" ]; then
-			dispatch "hl.dsp.window.move({ workspace = \"$origin\", follow = false, window = \"$w\" })"
-			dispatch "hl.dsp.window.tag({ tag = \"-$MIN_TAG_PREFIX$origin\", window = \"$w\" })"
-		else
-			dispatch "hl.dsp.window.move({ workspace = \"1\", follow = false, window = \"$w\" })"
-		fi
-	done <<EOF
-$rows
-EOF
-}
-
-first_client_is_native() {
-	jq_get "$1" 'if length > 0 and (.[0] | type) == "object" and (.[0] | has("minimized")) then "1" else "0" end'
-}
-
 cmd_restore_minimized() {
 	clients=$(query clients)
 	have_jq && is_array "$clients" || exit 0
-	if [ "$(first_client_is_native "$clients")" = 1 ]; then
-		restore_native_rows "$clients"
-	else
-		restore_stock_rows "$clients"
-	fi
+	restore_minimized_rows "$clients"
 }
 
 cmd_show_minimized() {
-	clients=$(query clients)
-	if have_jq && is_array "$clients" && [ "$(first_client_is_native "$clients")" = 1 ]; then
-		restore_native_rows "$clients"
-	else
-		dispatch 'hl.dsp.workspace.toggle_special("minimized")'
-	fi
+	cmd_restore_minimized
 }
 
 cmd_tiled_fullscreen() {

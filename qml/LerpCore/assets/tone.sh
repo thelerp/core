@@ -74,4 +74,5 @@ if command -v magick >/dev/null 2>&1; then
 fi
 
 dev=$(tone_dev) || fail 3 "no image reader: install ImageMagick 7 (magick)"
+shift
 "$dev" tone "$t" "$@" || fail 5 "the image reader could not parse the capture (exit $?)"

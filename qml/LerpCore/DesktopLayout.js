@@ -211,16 +211,12 @@ function computeLayout(ctx, items, places, screenName, screenW, screenH) {
     var scope = cellScope(ctx, screenName, screenW, screenH);
     var metrics = scope.metrics;
     var cells = gridCells(screenW, screenH, metrics);
-    var primary = primaryName(ctx);
-    // Unscoped place keys from older layouts are only read on the primary screen.
-    var readLegacy = primary !== "" && screenName === primary;
 
     var result = {};
     var occupied = [];
     for (var i = 0; i < items.length; i++) {
         var name = items[i].name;
         var wanted = places[positionKey(screenName, name)];
-        if (!wanted && readLegacy) wanted = places[name];
 
         var chosen = null;
         if (!wanted) {

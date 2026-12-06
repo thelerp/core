@@ -3,7 +3,7 @@
   "schemaVersion": 4,
   "defaults": {
     "appearance": {
-      "variant": "classic",
+      "variant": "mac",
       "trafficLights": "liquid",
       "iconStyle": "default",
       "accentMode": "multicolor",

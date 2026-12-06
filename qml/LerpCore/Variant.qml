@@ -4,10 +4,10 @@ import QtQuick
 QtObject {
     id: root
 
-    readonly property string fallbackId: "classic"
+    readonly property string fallbackId: "mac"
     property string variantsBaseUrl: ""
     readonly property string id: (Settings.appearance && Settings.appearance.variant) ? String(Settings.appearance.variant) : root.fallbackId
-    readonly property bool classic: root.id !== "lerp"
+    readonly property bool mac: root.id !== "lerp"
     readonly property bool lerp: root.id === "lerp"
 
     property var pack: null
@@ -17,7 +17,7 @@ QtObject {
     readonly property bool fellBack: root.packId !== "" && root.packId !== root.id
 
     readonly property bool designPending: root.pack ? root.pack.designPending === true : root.lerp
-    readonly property string name: (root.pack && root.pack.name) ? String(root.pack.name) : (root.classic ? "Lerp Classic" : "Lerp")
+    readonly property string name: (root.pack && root.pack.name) ? String(root.pack.name) : (root.mac ? "Mac" : "Lerp")
 
     readonly property var tokens: (root.pack && root.pack.tokens) ? root.pack.tokens : ({})
     readonly property var chrome: root.tokens.chrome || ({})
