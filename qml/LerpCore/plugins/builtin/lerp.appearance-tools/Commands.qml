@@ -7,13 +7,13 @@ Item {
 
     function commands() {
         return [
-            { id: "animations", title: "Toggle animations", subtitle: "Turn Hyprland animations on or off", icon: "layers",
+            { id: "animations", title: "Toggle animations", subtitle: "Turn window animations on or off", icon: "layers",
               run: () => AppHelpers.runTool("lerp-appearance", ["animations", "toggle"]) },
             { id: "reduce-motion", title: "Toggle reduce motion", subtitle: "Animations, blur and shadows together", icon: "contrast",
               run: () => AppHelpers.runTool("lerp-appearance", ["reduce-motion", "toggle"]) },
-            { id: "blur", title: "Toggle blur", subtitle: "Hyprland decoration blur", icon: "layers",
+            { id: "blur", title: "Toggle blur", subtitle: "Window and surface blur", icon: "layers",
               run: () => AppHelpers.runTool("lerp-appearance", ["blur", "toggle"]) },
-            { id: "shadows", title: "Toggle window shadows", subtitle: "Hyprland decoration shadows", icon: "layers",
+            { id: "shadows", title: "Toggle window shadows", subtitle: "Window drop shadows", icon: "layers",
               run: () => AppHelpers.runTool("lerp-appearance", ["shadows", "toggle"]) },
             { id: "gaps", title: "Toggle window gaps", subtitle: "No gaps and no borders, or the previous values", icon: "monitor",
               run: () => AppHelpers.runTool("lerp-appearance", ["gaps", "toggle"]) },
