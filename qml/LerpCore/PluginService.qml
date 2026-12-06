@@ -36,9 +36,18 @@ Item {
             id: entry
             required property var modelData
             readonly property var descriptor: entry.modelData
+            readonly property int pluginRev: Plugins.revisionFor(entry.descriptor.id)
+            property bool _respawning: false
             property var mountedItem: null
             property bool loadFailed: false
             property bool startFailed: false
+
+            onPluginRevChanged: {
+                if (entry.pluginRev <= 0)
+                    return;
+                entry._respawning = true;
+                Qt.callLater(function () { entry._respawning = false; });
+            }
 
             function serviceItem() {
                 return entry.mountedItem;
@@ -71,12 +80,21 @@ Item {
                 manifest: entry.descriptor.manifest
                 pluginDir: entry.descriptor.dir
                 _firstParty: entry.descriptor.trusted === true
+                live: true
+                surface: ({
+                    kind: "service",
+                    location: "background",
+                    orientation: "horizontal",
+                    thickness: 0,
+                    screen: "",
+                    instanceId: ""
+                })
             }
 
             Loader {
                 id: loader
-                active: true
-                source: entry.descriptor.serviceEntryUrl
+                active: !entry._respawning
+                source: Plugins.entryUrlWithRev(entry.descriptor.id, entry.descriptor.serviceEntryUrl)
                 onLoaded: {
                     entry.mountedItem = item;
                     entry.loadFailed = false;
@@ -92,6 +110,7 @@ Item {
                         } catch (error) {
                             entry.startFailed = true;
                             console.log("[service] " + entry.descriptor.id + " start() failed:", error);
+                            Plugins.recordPluginError(entry.descriptor.id, "start(): " + error, false);
                         }
                     }
                 }
@@ -99,6 +118,7 @@ Item {
                     if (status === Loader.Error) {
                         entry.loadFailed = true;
                         console.log("[service] " + entry.descriptor.id + " failed to load");
+                        Plugins.reportLoadError(entry.descriptor.id, entry.descriptor.serviceEntryUrl);
                     }
                 }
             }

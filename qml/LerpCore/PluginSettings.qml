@@ -12,7 +12,8 @@ QtObject {
     property var defaults: ({})
 
     readonly property string configHome: Paths.configHome
-    readonly property string dir: root.pluginId === "" ? "" : root.configHome + "/lerp/plugins/" + root.pluginId
+    readonly property bool validPluginId: /^[a-z0-9]+(\.[a-z0-9-]+)+$/.test(String(root.pluginId || ""))
+    readonly property string dir: !root.validPluginId ? "" : root.configHome + "/lerp/plugins/" + root.pluginId
     readonly property string path: root.dir === "" ? "" : root.dir + "/config.json"
 
     readonly property var data: s.data
@@ -49,10 +50,10 @@ QtObject {
     Component.onDestruction: root.flush()
 
     function activate() {
-        if (s.active || root.pluginId === "" || root.path === "")
+        if (s.active || !root.validPluginId || root.path === "")
             return;
         s.active = true;
-        Quickshell.execDetached(["mkdir", "-p", root.dir]);
+        Quickshell.execDetached(["mkdir", "-m", "700", "-p", root.dir]);
         fileView.reload();
     }
 

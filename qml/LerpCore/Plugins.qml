@@ -23,6 +23,7 @@ Scope {
     property var serviceMap: ({})
 
     property PluginSettingsRegistry settingsRegistry: PluginSettingsRegistry {}
+    property PluginStateRegistry stateRegistry: PluginStateRegistry {}
     property var commandHost: null
     property var searchHost: null
     property var controlTileHost: null
@@ -31,7 +32,16 @@ Scope {
 
     property bool scanning: false
     property int generation: 0
+    property int sharedGeneration: 0
     property string lastError: ""
+    property string sessionMode: "user"
+    readonly property bool safeMode: Quickshell.env("LERP_PLUGINS_SAFE_MODE") === "1"
+    property var revisions: ({})
+    property var _reportedErrors: ({})
+    property var _errorHistory: ({})
+    property var _errorMessages: ({})
+    property var _unhealthy: ({})
+    property var _sharedData: ({})
 
     property var pendingRaw: []
     property bool rescanRequested: false
@@ -80,10 +90,13 @@ Scope {
     readonly property var barWidgetPlacements: {
         root.generation;
         var defaults = ({});
+        var defaultIndices = ({});
         var widgets = root.barWidgets;
-        for (var i = 0; i < widgets.length; i++)
+        for (var i = 0; i < widgets.length; i++) {
             defaults[widgets[i].id] = root.defaultBarSection(widgets[i]);
-        return Placement.resolve(root.placements, widgets, defaults);
+            defaultIndices[widgets[i].id] = root.defaultBarIndex(widgets[i]);
+        }
+        return Placement.resolve(root.placements, widgets, defaults, defaultIndices);
     }
 
     function reload() {
@@ -126,7 +139,8 @@ Scope {
         var resolved = Registry.resolveDuplicates(root.pendingRaw);
         for (var i = 0; i < resolved.duplicates.length; i++)
             console.warn("[plugins] " + resolved.duplicates[i].warning);
-        root.plugins = Registry.resolveTrust(resolved.plugins);
+        var st = root.settingsState();
+        root.plugins = Registry.resolveTrust(resolved.plugins, st.trustedClones);
         root.pendingRaw = [];
         root.generation++;
         root.scanning = false;
@@ -186,8 +200,169 @@ Scope {
         } else {
             d.desktopWidget = ({});
         }
-        d.enabled = Registry.isEnabled(d, root.settingsState());
+        if (root.safeMode && !d.builtin) {
+            d.enabled = false;
+            d.warnings.push("disabled by safe mode (LERP_PLUGINS_SAFE_MODE=1)");
+        } else {
+            d.enabled = Registry.isEnabled(d, root.settingsState());
+        }
         return d;
+    }
+
+    function reportLoadError(pluginId, detail) {
+        root.recordPluginError(pluginId, detail, true);
+    }
+
+    function recordPluginError(pluginId, detail, isLoadError) {
+        var pid = String(pluginId || "");
+        if (pid === "")
+            return;
+        var msg = String(detail || "plugin error");
+        var now = Date.now();
+        var windowMs = 60000;
+
+        var msgs = Array.isArray(root._errorMessages[pid]) ? root._errorMessages[pid].slice() : [];
+        msgs.push(msg);
+        if (msgs.length > 10)
+            msgs = msgs.slice(msgs.length - 10);
+        root._errorMessages = root.mapWith(root._errorMessages, pid, msgs);
+
+        var hist = Array.isArray(root._errorHistory[pid]) ? root._errorHistory[pid] : [];
+        var recent = [];
+        for (var i = 0; i < hist.length; i++) {
+            if (now - hist[i] <= windowMs)
+                recent.push(hist[i]);
+        }
+        recent.push(now);
+        root._errorHistory = root.mapWith(root._errorHistory, pid, recent);
+
+        var d = root.byId(pid);
+        var tripped = !!(d && !d.builtin && recent.length >= 5);
+        if (tripped && !root._unhealthy[pid]) {
+            root._unhealthy = root.mapWith(root._unhealthy, pid, true);
+            if (d) {
+                d.error = "unhealthy: " + msg;
+                root.generation++;
+            }
+            console.warn("[plugins] " + pid + " marked unhealthy after " + recent.length + " errors in 60s");
+            if (typeof NotificationService !== "undefined" && NotificationService.post) {
+                NotificationService.post("Plugin paused", pid + " had repeated errors and was paused.", "Lerp");
+            }
+            return;
+        }
+
+        if (isLoadError && d && !d.error) {
+            d.error = "load: " + msg;
+            root.generation++;
+        }
+        if (!root._reportedErrors[pid]) {
+            root._reportedErrors[pid] = true;
+            console.warn("[plugins] " + pid + (isLoadError ? " load error: " : " error: ") + msg);
+            if (isLoadError && d && !d.builtin && typeof NotificationService !== "undefined" && NotificationService.post) {
+                NotificationService.post("Plugin failed to load", pid + ": " + msg, "Lerp");
+            }
+        }
+    }
+
+    function isUnhealthy(id) {
+        var pid = String(id || "");
+        return pid !== "" && root._unhealthy[pid] === true;
+    }
+
+    function errorsFor(id) {
+        var pid = String(id || "");
+        var msgs = root._errorMessages[pid];
+        return Array.isArray(msgs) ? msgs.slice() : [];
+    }
+
+    function revisionFor(id) {
+        var pid = String(id || "");
+        var rev = root.revisions[pid];
+        return typeof rev === "number" && rev > 0 ? rev : 0;
+    }
+
+    function entryUrlWithRev(id, url) {
+        var base = String(url || "");
+        if (base === "")
+            return "";
+        var rev = root.revisionFor(id);
+        if (rev <= 0)
+            return base;
+        return base + (base.indexOf("?") >= 0 ? "&" : "?") + "rev=" + rev;
+    }
+
+    function reloadPlugin(id) {
+        var pid = String(id || "");
+        if (pid === "")
+            return false;
+        var d = root.byId(pid);
+        if (!d)
+            return false;
+        var nextRev = root.revisionFor(pid) + 1;
+        root.revisions = root.mapWith(root.revisions, pid, nextRev);
+        if (root._unhealthy[pid])
+            root._unhealthy = root.mapWithout(root._unhealthy, pid);
+        if (root._errorHistory[pid])
+            root._errorHistory = root.mapWithout(root._errorHistory, pid);
+        if (root._reportedErrors[pid])
+            delete root._reportedErrors[pid];
+        if (typeof d.error === "string" && (d.error.indexOf("load: ") === 0 || d.error.indexOf("unhealthy: ") === 0))
+            d.error = "";
+        root.generation++;
+        return true;
+    }
+
+    function pluginStatus(id) {
+        var pid = String(id || "");
+        var d = root.byId(pid);
+        if (!d)
+            return null;
+        return {
+            id: d.id,
+            name: d.name || d.id,
+            version: d.version || "",
+            builtin: d.builtin === true,
+            enabled: root.isEnabled(d) === true,
+            unhealthy: root.isUnhealthy(d.id),
+            revision: root.revisionFor(d.id),
+            error: d.error || "",
+            errors: root.errorsFor(d.id),
+            warnings: Array.isArray(d.warnings) ? d.warnings : [],
+            kinds: Array.isArray(d.manifest && d.manifest.kinds) ? d.manifest.kinds : []
+        };
+    }
+
+    function stateFor(id) {
+        return stateRegistry.get(id);
+    }
+
+    function getShared(id, key, fallback) {
+        var pid = String(id || "");
+        var k = String(key || "");
+        var bag = root._sharedData[pid];
+        if (bag && Object.prototype.hasOwnProperty.call(bag, k))
+            return bag[k];
+        return fallback;
+    }
+
+    function setShared(id, key, value) {
+        var pid = String(id || "");
+        var k = String(key || "");
+        if (pid === "" || k === "")
+            return false;
+        var bag = Object.assign({}, root._sharedData[pid] || {});
+        bag[k] = value;
+        root._sharedData = root.mapWith(root._sharedData, pid, bag);
+        root.sharedGeneration++;
+        return true;
+    }
+
+    function clearShared(id) {
+        var pid = String(id || "");
+        if (pid === "" || !root._sharedData[pid])
+            return;
+        root._sharedData = root.mapWithout(root._sharedData, pid);
+        root.sharedGeneration++;
     }
 
     function entryUrlFor(dir, entryPath) {
@@ -203,6 +378,8 @@ Scope {
     }
 
     function isEnabled(descriptor) {
+        if (root.safeMode && descriptor && !descriptor.builtin)
+            return false;
         return Registry.isEnabled(descriptor, root.settingsState());
     }
 
@@ -228,7 +405,7 @@ Scope {
             var d = root.plugins[i];
             if (!d)
                 continue;
-            var on = Registry.isEnabled(d, state);
+            var on = (root.safeMode && !d.builtin) ? false : Registry.isEnabled(d, state);
             if (d.enabled !== on) {
                 d.enabled = on;
                 changed = true;
@@ -270,21 +447,24 @@ Scope {
             if (list[i] && list[i].id)
                 live[String(list[i].id)] = true;
         }
-        var registry = root.settingsRegistry;
-        if (!registry)
-            return;
-        if (registry._retired) {
-            var liveIds = Object.keys(live);
-            for (var k = 0; k < liveIds.length; k++) {
-                if (Object.prototype.hasOwnProperty.call(registry._retired, liveIds[k]))
-                    delete registry._retired[liveIds[k]];
+        var registries = [root.settingsRegistry, root.stateRegistry];
+        for (var r = 0; r < registries.length; r++) {
+            var registry = registries[r];
+            if (!registry)
+                continue;
+            if (registry._retired) {
+                var liveIds = Object.keys(live);
+                for (var k = 0; k < liveIds.length; k++) {
+                    if (Object.prototype.hasOwnProperty.call(registry._retired, liveIds[k]))
+                        delete registry._retired[liveIds[k]];
+                }
             }
-        }
-        var stores = registry.stores;
-        var ids = Object.keys(stores);
-        for (var j = 0; j < ids.length; j++) {
-            if (!Object.prototype.hasOwnProperty.call(live, ids[j]))
-                registry.release(ids[j]);
+            var stores = registry.stores;
+            var ids = Object.keys(stores);
+            for (var j = 0; j < ids.length; j++) {
+                if (!Object.prototype.hasOwnProperty.call(live, ids[j]))
+                    registry.release(ids[j]);
+            }
         }
     }
 
@@ -332,6 +512,16 @@ Scope {
         root.osdRequested(ic, lbl, num);
     }
 
+    function allowsSessionMode(descriptor) {
+        var mode = String(root.sessionMode || "user");
+        var modes = descriptor && descriptor.manifest && Array.isArray(descriptor.manifest.sessionModes)
+            ? descriptor.manifest.sessionModes
+            : null;
+        if (!modes || modes.length === 0)
+            return mode === "user";
+        return modes.indexOf(mode) >= 0;
+    }
+
     function collect(kind, entryKey) {
         var resolvedKey = entryKey;
         if (!resolvedKey) {
@@ -341,7 +531,9 @@ Scope {
         var result = [];
         for (var i = 0; i < root.plugins.length; i++) {
             var d = root.plugins[i];
-            if (!d || d.error !== "" || d.enabled !== true)
+            if (!d || d.error !== "" || d.enabled !== true || root.isUnhealthy(d.id))
+                continue;
+            if (!root.allowsSessionMode(d))
                 continue;
             var kinds = Array.isArray(d.manifest.kinds) ? d.manifest.kinds : [];
             if (kinds.indexOf(kind) < 0)
@@ -363,11 +555,16 @@ Scope {
         return Placement.normalizeSection(barWidget ? barWidget.defaultSection : undefined, "right");
     }
 
+    function defaultBarIndex(descriptor) {
+        var barWidget = descriptor.manifest.barWidget;
+        return Placement.normalizeIndex(barWidget ? barWidget.defaultIndex : 0);
+    }
+
     function placementFor(id) {
         var pid = String(id || "");
         var d = root.byId(pid);
         if (d)
-            return Placement.effectiveFor(root.placements, pid, root.defaultBarSection(d));
+            return Placement.effectiveFor(root.placements, pid, root.defaultBarSection(d), root.defaultBarIndex(d));
         return Placement.placementFor(root.placements, pid);
     }
 
@@ -466,17 +663,25 @@ Scope {
 
     // Shared by the panel, overlay and menu hosts.
     function surfaceCall(host, entry, method, arg) {
-        if (!host || !host.descriptor || !entry || !method || method === "destroy" || typeof entry[method] !== "function")
+        var name = String(method || "");
+        if (!host || !host.descriptor || !entry || name === ""
+            || name.charAt(0) === "_"
+            || /Changed$/.test(name)
+            || name === "destroy" || name === "deleteLater"
+            || name === "dumpObjectTree" || name === "dumpObjectInfo"
+            || name === "toString" || name === "valueOf"
+            || name === "constructor" || name === "__proto__"
+            || typeof entry[name] !== "function")
             return { found: false };
         try {
             var value = arg === undefined || arg === null
-                ? entry[method]()
-                : entry[method](String(arg));
+                ? entry[name]()
+                : entry[name](String(arg));
             if (value === undefined || value === null)
                 return { found: true, value: null };
             return { found: true, value: String(value) };
         } catch (e) {
-            console.log("[plugins] surface call " + method + " failed:", e);
+            console.log("[plugins] surface call " + name + " failed:", e);
             return { found: true, error: "error" };
         }
     }

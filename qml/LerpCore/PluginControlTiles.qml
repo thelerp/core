@@ -142,7 +142,9 @@ Item {
             Loader {
                 id: loader
                 active: true
-                source: (entry.descriptor && entry.descriptor.controlTileEntryUrl) || ""
+                source: entry.descriptor
+                    ? Plugins.entryUrlWithRev(entry.descriptor.id, entry.descriptor.controlTileEntryUrl || "")
+                    : ""
                 onLoaded: {
                     var loadedItem = entry.item;
                     if (!loadedItem)
@@ -152,6 +154,10 @@ Item {
                     } catch (error) {
                         console.log("[control-tiles] " + (entry.descriptor ? entry.descriptor.id : "?") + " cannot take ctx:", error);
                     }
+                }
+                onStatusChanged: {
+                    if (status === Loader.Error && entry.descriptor)
+                        Plugins.reportLoadError(entry.descriptor.id, String(source));
                 }
             }
         }

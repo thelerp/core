@@ -39,11 +39,17 @@ QtObject {
     property Loader loader: Loader {
         id: loader
         active: root.descriptor !== null && root.loadEnabled
-        source: root.descriptor ? (root.descriptor.themeEntryUrl || "") : ""
+        source: root.descriptor
+            ? Plugins.entryUrlWithRev(root.descriptor.id, root.descriptor.themeEntryUrl || "")
+            : ""
         onLoaded: root.takeEntry()
         onStatusChanged: {
-            if (loader.status === Loader.Error)
-                console.log("[theme] " + (root.descriptor ? root.descriptor.id : "?") + " failed to load")
+            if (loader.status === Loader.Error) {
+                var pid = root.descriptor ? root.descriptor.id : "";
+                console.log("[theme] " + (pid || "?") + " failed to load");
+                if (pid !== "")
+                    Plugins.reportLoadError(pid, String(source));
+            }
         }
     }
 

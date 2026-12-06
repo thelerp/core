@@ -53,7 +53,13 @@ var SETTING_TYPES = {
     "string": true
 };
 
-var SECTION_NAMES = "left, centerBegin, center, centerEnd, right";
+var SESSION_MODES = {
+    "user": true,
+    "lock": true,
+    "greeter": true
+};
+
+var SECTION_NAMES = "left, centerBegin, center, centerEnd, rightBegin, right";
 
 var hasOwn = Placement.hasOwn;
 var isObject = Placement.isObject;
@@ -133,6 +139,12 @@ function validateSettings(settings, errors) {
             if (!isFiniteNumber(option.min) || !isFiniteNumber(option.max) || !(option.min < option.max))
                 errors.push(where + " needs numeric min and max with min < max");
         }
+        if (hasOwn(option, "secret") && typeof option.secret !== "boolean")
+            errors.push(where + ".secret must be a boolean");
+        if (hasOwn(option, "visibleWhen")) {
+            if (!isObject(option.visibleWhen) || !isNonEmptyString(option.visibleWhen.key))
+                errors.push(where + ".visibleWhen must be an object with a non-empty key");
+        }
     }
 }
 
@@ -149,6 +161,8 @@ function validateBarWidget(value, errors) {
         errors.push("barWidget.allowMultiple must be a boolean");
     if (hasOwn(value, "defaultSection") && canonicalSection(value.defaultSection) === null)
         errors.push("barWidget.defaultSection must be one of " + SECTION_NAMES);
+    if (hasOwn(value, "defaultIndex") && !isFiniteNumber(value.defaultIndex))
+        errors.push("barWidget.defaultIndex must be a number");
 }
 
 function validateDesktopWidget(value, errors) {
@@ -295,6 +309,54 @@ function validateCapabilities(manifest, errors) {
     }
 }
 
+function validateSessionModes(manifest, errors) {
+    if (!hasOwn(manifest, "sessionModes")) return;
+    var modes = manifest.sessionModes;
+    if (!Array.isArray(modes) || modes.length === 0) {
+        errors.push("sessionModes must be a non-empty array");
+        return;
+    }
+    for (var i = 0; i < modes.length; i++) {
+        if (typeof modes[i] !== "string" || !hasOwn(SESSION_MODES, modes[i]))
+            errors.push("unknown sessionMode: " + String(modes[i]));
+    }
+}
+
+function validateStartupCheck(manifest, errors) {
+    if (!hasOwn(manifest, "startupCheck")) return;
+    var check = manifest.startupCheck;
+    if (typeof check === "string") {
+        if (!isSafeEntryPath(check))
+            errors.push("startupCheck must be a safe relative path");
+        return;
+    }
+    if (!isObject(check)) {
+        errors.push("startupCheck must be a relative path or an object");
+        return;
+    }
+    if (hasOwn(check, "binaries")) {
+        if (!Array.isArray(check.binaries)) {
+            errors.push("startupCheck.binaries must be an array");
+        } else {
+            for (var i = 0; i < check.binaries.length; i++) {
+                if (!isTrimmedNonEmptyString(check.binaries[i]))
+                    errors.push("startupCheck.binaries[" + i + "] must be a non-empty string");
+            }
+        }
+    }
+}
+
+function validateMetadata(manifest, errors) {
+    if (hasOwn(manifest, "minLerpVersion")) {
+        if (typeof manifest.minLerpVersion !== "string" || !/^[0-9]+\.[0-9]+\.[0-9]+$/.test(manifest.minLerpVersion))
+            errors.push("minLerpVersion must match MAJOR.MINOR.PATCH");
+    }
+    if (hasOwn(manifest, "homepage")) {
+        if (typeof manifest.homepage !== "string" || !/^https?:\/\/\S+$/.test(manifest.homepage))
+            errors.push("homepage must be an http(s) URL");
+    }
+}
+
 function validate(manifest, dir, builtin) {
     var errors = [];
     var warnings = [];
@@ -309,6 +371,9 @@ function validate(manifest, dir, builtin) {
     validateEntryPoints(manifest, errors);
     validateFlags(manifest, errors);
     validateCapabilities(manifest, errors);
+    validateSessionModes(manifest, errors);
+    validateStartupCheck(manifest, errors);
+    validateMetadata(manifest, errors);
 
     if (hasOwn(manifest, "settings")) validateSettings(manifest.settings, errors);
     if (hasOwn(manifest, "barWidget")) validateBarWidget(manifest.barWidget, errors);

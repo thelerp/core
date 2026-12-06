@@ -105,7 +105,9 @@ Item {
             Loader {
                 id: loader
                 active: true
-                source: (entry.descriptor && entry.descriptor.commandEntryUrl) || ""
+                source: entry.descriptor
+                    ? Plugins.entryUrlWithRev(entry.descriptor.id, entry.descriptor.commandEntryUrl || "")
+                    : ""
                 onLoaded: {
                     if (!item)
                         return;
@@ -114,6 +116,10 @@ Item {
                     } catch (error) {
                         console.log("[commands] " + (entry.descriptor ? entry.descriptor.id : "?") + " cannot take ctx:", error);
                     }
+                }
+                onStatusChanged: {
+                    if (status === Loader.Error && entry.descriptor)
+                        Plugins.reportLoadError(entry.descriptor.id, String(source));
                 }
             }
         }

@@ -77,6 +77,19 @@ Item {
             Plugins.reload();
         }
 
+        function reloadPlugin(id: string): bool {
+            return id ? Plugins.reloadPlugin(id) === true : false;
+        }
+
+        function status(id: string): string {
+            var info = id ? Plugins.pluginStatus(id) : null;
+            return JSON.stringify(info || ({ error: "not found" }));
+        }
+
+        function errors(id: string): string {
+            return JSON.stringify(id ? Plugins.errorsFor(id) : []);
+        }
+
         function enable(id: string): void {
             if (id) Plugins.setEnabled(id, true);
         }

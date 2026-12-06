@@ -147,12 +147,20 @@ function resolveDuplicates(descriptors) {
     return { plugins: plugins, duplicates: duplicates };
 }
 
-function resolveTrust(descriptors) {
+function resolveTrust(descriptors, trustedClones) {
     var list = Array.isArray(descriptors) ? descriptors : [];
     var builtinIds = {};
     for (var i = 0; i < list.length; i++) {
         if (isObject(list[i]) && list[i].builtin === true && isNonEmptyString(list[i].id))
             builtinIds["$" + list[i].id] = true;
+    }
+
+    var allowedClones = {};
+    if (Array.isArray(trustedClones)) {
+        for (var t = 0; t < trustedClones.length; t++) {
+            if (isNonEmptyString(trustedClones[t]))
+                allowedClones["$" + trustedClones[t]] = true;
+        }
     }
 
     for (var j = 0; j < list.length; j++) {
@@ -164,7 +172,10 @@ function resolveTrust(descriptors) {
             continue;
         }
         var source = isObject(item.manifest) ? item.manifest.clonedFrom : "";
-        item.trusted = isNonEmptyString(source) && hasOwn(builtinIds, "$" + source);
+        item.trusted = isNonEmptyString(item.id)
+            && hasOwn(allowedClones, "$" + item.id)
+            && isNonEmptyString(source)
+            && hasOwn(builtinIds, "$" + source);
     }
     return list;
 }

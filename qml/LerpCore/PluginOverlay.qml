@@ -74,13 +74,24 @@ PanelWindow {
         manifest: win.descriptor ? win.descriptor.manifest : null
         pluginDir: win.descriptor ? (win.descriptor.dir || win.descriptor.pluginDir || "") : ""
         _firstParty: win.descriptor ? win.descriptor.trusted === true : false
+        live: win.visible
+        surface: ({
+            kind: "overlay",
+            location: "overlay",
+            orientation: "horizontal",
+            thickness: win.height,
+            screen: win.screen ? String(win.screen.name || "") : "",
+            instanceId: ""
+        })
     }
 
     Loader {
         id: loader
         anchors.fill: parent
         active: win.keepLoaded || win.visible
-        source: win.descriptor ? (win.descriptor.overlayEntryUrl || "") : ""
+        source: win.descriptor
+            ? Plugins.entryUrlWithRev(win.descriptor.id, win.descriptor.overlayEntryUrl || "")
+            : ""
 
         onLoaded: {
             if (!item) return;
@@ -99,7 +110,10 @@ PanelWindow {
 
         onStatusChanged: {
             if (status === Loader.Error) {
-                console.warn(win.logTag, win.descriptor ? win.descriptor.id : "", "failed to load:", source);
+                var pid = win.descriptor ? win.descriptor.id : "";
+                console.warn(win.logTag, pid, "failed to load:", source);
+                if (pid !== "")
+                    Plugins.reportLoadError(pid, String(source));
             }
         }
     }

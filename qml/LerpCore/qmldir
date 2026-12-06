@@ -7,6 +7,9 @@ singleton ClipboardService 1.0 ClipboardService.qml
 singleton Settings Settings.qml
 singleton Plugins Plugins.qml
 PluginSettings 1.0 PluginSettings.qml
+PluginState 1.0 PluginState.qml
+PluginStateRegistry 1.0 PluginStateRegistry.qml
+PluginErrorTile 1.0 PluginErrorTile.qml
 PluginContext 1.0 PluginContext.qml
 PluginLoader 1.0 PluginLoader.qml
 PluginPanel 1.0 PluginPanel.qml
