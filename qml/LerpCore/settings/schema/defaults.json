@@ -93,6 +93,23 @@
         "privacy",
         "controlCenter"
       ],
+      "barRightOrder": [
+        "tray",
+        "rightBeginPlugins",
+        "bluetooth",
+        "volume",
+        "keyboard",
+        "ime",
+        "recording",
+        "battery",
+        "wifi",
+        "search",
+        "controlCenter",
+        "rightPlugins",
+        "privacy"
+      ],
+      "barTrayOrder": [],
+      "barTrayHidden": [],
       "terminal": "kitty",
       "launcher": "",
       "filesCmd": "xdg-open \"$HOME\"",
