@@ -6,6 +6,9 @@
 var SECTIONS = {
     left: "left",
     right: "right",
+    rightbegin: "rightBegin",
+    "right-begin": "rightBegin",
+    tray: "rightBegin",
     center: "center",
     centre: "center",
     centerbegin: "centerBegin",
@@ -59,14 +62,14 @@ function placementFor(placements, id) {
     return null;
 }
 
-function effectiveFor(placements, id, fallback) {
+function effectiveFor(placements, id, fallback, defaultIndex) {
     var placement = placementFor(placements, id);
     if (placement !== null)
         return placement;
-    return { section: normalizeSection(fallback, "right"), index: 0 };
+    return { section: normalizeSection(fallback, "right"), index: normalizeIndex(defaultIndex) };
 }
 
-function resolve(placements, descriptors, defaults) {
+function resolve(placements, descriptors, defaults, defaultIndices) {
     var explicit = {};
     if (Array.isArray(placements)) {
         for (var p = 0; p < placements.length; p++) {
@@ -84,6 +87,7 @@ function resolve(placements, descriptors, defaults) {
     }
 
     var fallbackSections = isObject(defaults) ? defaults : {};
+    var fallbackIndices = isObject(defaultIndices) ? defaultIndices : {};
     var result = [];
     var seen = {};
     if (Array.isArray(descriptors)) {
@@ -99,11 +103,12 @@ function resolve(placements, descriptors, defaults) {
 
             var chosen = explicit[key];
             var fallbackSection = hasOwn(fallbackSections, id) ? fallbackSections[id] : undefined;
+            var fallbackIndex = hasOwn(fallbackIndices, id) ? fallbackIndices[id] : 0;
             result.push({
                 id: id,
                 descriptor: descriptor,
                 section: chosen ? chosen.section : normalizeSection(fallbackSection, "right"),
-                index: chosen ? chosen.index : 0
+                index: chosen ? chosen.index : normalizeIndex(fallbackIndex)
             });
         }
     }

@@ -9,7 +9,7 @@
   "description": "The menu-bar clock: date and time, following the system's 24-hour, date and seconds settings. Clicking it opens the calendar.",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "BarWidget.qml" },
-  "barWidget": { "displayName": "Clock", "category": "Time", "defaultSection": "right", "allowMultiple": false },
+  "barWidget": { "displayName": "Clock", "category": "Time", "defaultSection": "right", "defaultIndex": 1000, "allowMultiple": false },
   "settings": {
     "defaults": { "format": "" },
     "schema": [
