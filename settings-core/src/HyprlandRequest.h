@@ -16,6 +16,7 @@ public:
     explicit HyprlandRequest(QObject *parent = nullptr);
     ~HyprlandRequest() override;
 
+    // Deprecated for GUI-thread callers; prefer requestAsync(). Retained for tests.
     Q_INVOKABLE QString request(const QString &socketPath, const QString &command);
     Q_INVOKABLE int requestAsync(const QString &socketPath, const QString &command);
     Q_INVOKABLE void cancel(int requestId);

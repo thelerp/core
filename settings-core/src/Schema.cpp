@@ -87,6 +87,20 @@ void registerNestedFields(SectionRule &rule, const QString &prefix, const QVaria
     }
 }
 
+bool glassBool(const QString &key, const QVariant &value, bool *wasBool)
+{
+    const bool valueIsBool = value.typeId() == QMetaType::Bool;
+    if (wasBool)
+        *wasBool = valueIsBool;
+
+    const bool optOut = key == QLatin1String("enabled")
+                        || key == QLatin1String("blurEnabled")
+                        || key == QLatin1String("liveWindows");
+    if (optOut)
+        return !valueIsBool || value.toBool();
+    return valueIsBool && value.toBool();
+}
+
 } // namespace
 
 const Schema &Schema::instance()
@@ -238,6 +252,12 @@ Schema::Result Schema::coerce(const QString &section, const QString &path,
         return result;
 
     case ValueType::Bool: {
+        if (section == QLatin1String("glass")) {
+            bool rawIsBool = false;
+            result.value = glassBool(path, value, &rawIsBool);
+            result.normalized = !rawIsBool;
+            return result;
+        }
         if (value.typeId() == QMetaType::Bool) {
             result.value = value;
             return result;

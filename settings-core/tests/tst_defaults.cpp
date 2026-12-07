@@ -69,8 +69,11 @@ void TestDefaults::schemaVersionMatchesArtifact()
     const QJsonObject root =
         loadJsonFile(QStringLiteral(SETTINGSCORE_SCHEMA_DIR "/defaults.json"));
     QVERIFY(!root.isEmpty());
-    QCOMPARE(root.value(QStringLiteral("schemaVersion")).toInt(), 4);
-    QCOMPARE(Defaults::instance().schemaVersion(), 4);
+    QCOMPARE(root.value(QStringLiteral("schemaVersion")).toInt(), 1);
+    const QJsonObject schemaRoot =
+        loadJsonFile(QStringLiteral(SETTINGSCORE_SCHEMA_DIR "/schema.json"));
+    QCOMPARE(schemaRoot.value(QStringLiteral("schemaVersion")).toInt(), 1);
+    QCOMPARE(Defaults::instance().schemaVersion(), 1);
     QCOMPARE(Defaults::instance().schemaVersion(),
              root.value(QStringLiteral("schemaVersion")).toInt());
 }
@@ -82,9 +85,14 @@ void TestDefaults::sectionsMatchArtifact()
     const QJsonObject defaults =
         root.value(QStringLiteral("defaults")).toObject();
     QCOMPARE(Defaults::instance().sections(), defaults.keys());
-    QCOMPARE(Defaults::instance().sections().size(), 8);
+    QCOMPARE(Defaults::instance().sections().size(), 13);
     QVERIFY(Defaults::instance().contains(QStringLiteral("glass")));
     QVERIFY(Defaults::instance().contains(QStringLiteral("titlebars")));
+    QVERIFY(Defaults::instance().contains(QStringLiteral("input")));
+    QVERIFY(Defaults::instance().contains(QStringLiteral("power")));
+    QVERIFY(Defaults::instance().contains(QStringLiteral("notifications")));
+    QVERIFY(Defaults::instance().contains(QStringLiteral("spotlight")));
+    QVERIFY(Defaults::instance().contains(QStringLiteral("system")));
     QVERIFY(!Defaults::instance().contains(QStringLiteral("migrations")));
 }
 
@@ -120,11 +128,37 @@ void TestDefaults::canonicalValuesAreStable()
     QCOMPARE(bar.value(QStringLiteral("barHeight")).toInt(), 28);
     QCOMPARE(bar.value(QStringLiteral("profile")).toString(),
              QStringLiteral("full"));
-    QCOMPARE(bar.value(QStringLiteral("notifDnd")).toBool(), false);
-    QCOMPARE(bar.value(QStringLiteral("idleLockMinutes")).toInt(), 10);
-    QCOMPARE(bar.value(QStringLiteral("idleBlankMinutes")).toInt(), 20);
-    QCOMPARE(bar.value(QStringLiteral("idleSuspendMinutes")).toInt(), 0);
-    QCOMPARE(bar.value(QStringLiteral("centerNewWindows")).toBool(), true);
+    QVERIFY(!bar.contains(QStringLiteral("appUsage")));
+    QVERIFY(!bar.contains(QStringLiteral("notifDnd")));
+    QVERIFY(!bar.contains(QStringLiteral("idleLockMinutes")));
+    QVERIFY(!bar.contains(QStringLiteral("kbRepeatRate")));
+    QVERIFY(!bar.contains(QStringLiteral("spotlightApps")));
+    QVERIFY(!bar.contains(QStringLiteral("gamingMode")));
+
+    const QVariantMap input = Defaults::instance().section(QStringLiteral("input"));
+    QCOMPARE(input.value(QStringLiteral("kbRepeatRate")).toInt(), 35);
+    QCOMPARE(input.value(QStringLiteral("tpNatural")).toBool(), true);
+
+    const QVariantMap power = Defaults::instance().section(QStringLiteral("power"));
+    QCOMPARE(power.value(QStringLiteral("idleLockMinutes")).toInt(), 10);
+    QCOMPARE(power.value(QStringLiteral("idleBlankMinutes")).toInt(), 20);
+    QCOMPARE(power.value(QStringLiteral("idleSuspendMinutes")).toInt(), 0);
+    QCOMPARE(power.value(QStringLiteral("keepAwake")).toBool(), false);
+
+    const QVariantMap notifications =
+        Defaults::instance().section(QStringLiteral("notifications"));
+    QCOMPARE(notifications.value(QStringLiteral("notificationsEnabled")).toBool(), true);
+    QCOMPARE(notifications.value(QStringLiteral("notifDnd")).toBool(), false);
+
+    const QVariantMap spotlight =
+        Defaults::instance().section(QStringLiteral("spotlight"));
+    QCOMPARE(spotlight.value(QStringLiteral("spotlightEnabled")).toBool(), true);
+    QCOMPARE(spotlight.value(QStringLiteral("clipHistory")).toBool(), true);
+
+    const QVariantMap system = Defaults::instance().section(QStringLiteral("system"));
+    QCOMPARE(system.value(QStringLiteral("centerNewWindows")).toBool(), true);
+    QCOMPARE(system.value(QStringLiteral("nightTemp")).toInt(), 4000);
+    QCOMPARE(system.value(QStringLiteral("uiSounds")).toBool(), true);
 
     const QVariantMap dock = Defaults::instance().section(QStringLiteral("dock"));
     QCOMPARE(dock.value(QStringLiteral("iconSize")).toInt(), 52);
@@ -164,7 +198,7 @@ void TestDefaults::accessorMatchesArtifact()
         QCOMPARE(store.defaults(section), expected);
     }
     QVERIFY(store.defaults(QStringLiteral("nope")).isEmpty());
-    QCOMPARE(store.schemaVersion(), 4);
+    QCOMPARE(store.schemaVersion(), 1);
 }
 
 void TestDefaults::schemaKnowsEveryDefaultKey()

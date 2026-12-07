@@ -40,11 +40,17 @@ void TestQmlModule::singletonIsImportable()
         QtObject {
             property int barHeight: SettingsStore.bar.barHeight
             property string appearanceVariant: SettingsStore.appearance.variant
+            property int kbRepeatRate: SettingsStore.input.kbRepeatRate
+            property int idleLockMinutes: SettingsStore.power.idleLockMinutes
+            property bool notifDnd: SettingsStore.notifications.notifDnd
+            property bool spotlightEnabled: SettingsStore.spotlight.spotlightEnabled
+            property bool uiSounds: SettingsStore.system.uiSounds
             property int schemaVersion: SettingsStore.schemaVersion
             property string path: SettingsStore.path
             property string configHome: SettingsStore.configHome
             property bool ready: SettingsStore.ready
             property int defaultHeight: SettingsStore.defaults("bar").barHeight
+            property bool stateReady: StateStore.ready
 
             function writeTray() {
                 SettingsStore.set("bar", "showTray", false);
@@ -52,9 +58,14 @@ void TestQmlModule::singletonIsImportable()
                 return SettingsStore.get("bar", "showTray");
             }
             function patchDnd() {
-                SettingsStore.patch("bar", {"notifDnd": true});
+                SettingsStore.patch("notifications", {"notifDnd": true});
                 SettingsStore.flush();
-                return SettingsStore.get("bar", "notifDnd");
+                return SettingsStore.get("notifications", "notifDnd");
+            }
+            function writeAppUsage() {
+                StateStore.set("appUsage", {"kitty": 4});
+                StateStore.flush();
+                return StateStore.appUsage.kitty;
             }
             function resetBar() {
                 SettingsStore.reset("bar");
@@ -72,10 +83,16 @@ void TestQmlModule::singletonIsImportable()
     QCOMPARE(object->property("barHeight").toInt(), 28);
     QCOMPARE(object->property("appearanceVariant").toString(),
              QStringLiteral("mac"));
-    QCOMPARE(object->property("schemaVersion").toInt(), 4);
+    QCOMPARE(object->property("kbRepeatRate").toInt(), 35);
+    QCOMPARE(object->property("idleLockMinutes").toInt(), 10);
+    QCOMPARE(object->property("notifDnd").toBool(), false);
+    QCOMPARE(object->property("spotlightEnabled").toBool(), true);
+    QCOMPARE(object->property("uiSounds").toBool(), true);
+    QCOMPARE(object->property("schemaVersion").toInt(), 1);
     QCOMPARE(object->property("path").toString(), fixture.configPath());
     QCOMPARE(object->property("configHome").toString(), fixture.root());
     QCOMPARE(object->property("ready").toBool(), true);
+    QCOMPARE(object->property("stateReady").toBool(), true);
     QCOMPARE(object->property("defaultHeight").toInt(), 28);
 
     QVariant result;
@@ -86,6 +103,10 @@ void TestQmlModule::singletonIsImportable()
     QVERIFY(QMetaObject::invokeMethod(object.data(), "patchDnd",
                                       Q_RETURN_ARG(QVariant, result)));
     QCOMPARE(result.toBool(), true);
+
+    QVERIFY(QMetaObject::invokeMethod(object.data(), "writeAppUsage",
+                                      Q_RETURN_ARG(QVariant, result)));
+    QCOMPARE(result.toInt(), 4);
 
     QVERIFY(QMetaObject::invokeMethod(object.data(), "resetBar",
                                       Q_RETURN_ARG(QVariant, result)));
@@ -125,24 +146,44 @@ void TestQmlModule::facadeIsImportable()
             property string glassMode: Settings.glassMode()
             property bool blurOn: Settings.glassBlurOn()
             property int defaultHeight: Settings.defaultsBar().barHeight
+            property int defaultRepeatRate: Settings.defaultsInput().kbRepeatRate
+            property int defaultIdleLock: Settings.defaultsPower().idleLockMinutes
+            property bool defaultNotifDnd: Settings.defaultsNotifications().notifDnd
+            property bool defaultSpotlight: Settings.defaultsSpotlight().spotlightEnabled
+            property int defaultNightTemp: Settings.defaultsSystem().nightTemp
             property int dockIconSize: Settings.defaultsDock().iconSize
             property int screenHeight: Settings.forScreen("bar", "DP-1").barHeight
             property bool trayEnabled: Settings.bar.showTray
+            property bool widgetsIsArray: Array.isArray(Settings.bar.barWidgets)
+            property bool globalOnlyIsArray: Array.isArray(Settings.forScreen("bar", "DP-1")._globalOnly)
+            property int dockEvalCount: 0
+            property Connections dockTracker: Connections {
+                target: Settings
+                function onDockChanged() { dockEvalCount += 1; }
+            }
 
             function setHeight(v) {
                 Settings.set("bar", "barHeight", v);
                 Settings.flush();
                 return Settings.bar.barHeight;
             }
+            function patchBatchSample() {
+                var ok = Settings.patchBatch({
+                    "bar": {"barHeight": 33},
+                    "dock": {"iconSize": 66}
+                });
+                Settings.flush();
+                return ok && Settings.bar.barHeight === 33 && Settings.dock.iconSize === 66;
+            }
             function patchTray(v) {
                 Settings.patch("bar", {"showTray": v});
                 Settings.flush();
                 return Settings.get("bar", "showTray");
             }
-            function patchAppUsage() {
-                Settings.patch("bar", {"appUsage": {"kitty": 3}});
+            function patchSpotlightEmoji() {
+                Settings.patch("spotlight", {"emojiRecent": ["🔥"]});
                 Settings.flush();
-                return Settings.get("bar", "appUsage").kitty;
+                return Settings.get("spotlight", "emojiRecent")[0];
             }
             function patchWidgets() {
                 Settings.patch("widgets", {"widgets": [{"id": "clock", "w": 2}]});
@@ -178,21 +219,36 @@ void TestQmlModule::facadeIsImportable()
     QCOMPARE(object->property("glassMode").toString(), QStringLiteral("liquid"));
     QCOMPARE(object->property("blurOn").toBool(), true);
     QCOMPARE(object->property("defaultHeight").toInt(), 28);
+    QCOMPARE(object->property("defaultRepeatRate").toInt(), 35);
+    QCOMPARE(object->property("defaultIdleLock").toInt(), 10);
+    QCOMPARE(object->property("defaultNotifDnd").toBool(), false);
+    QCOMPARE(object->property("defaultSpotlight").toBool(), true);
+    QCOMPARE(object->property("defaultNightTemp").toInt(), 4000);
     QCOMPARE(object->property("dockIconSize").toInt(), 52);
     QCOMPARE(object->property("screenHeight").toInt(), 28);
+    QCOMPARE(object->property("widgetsIsArray").toBool(), true);
+    QCOMPARE(object->property("globalOnlyIsArray").toBool(), true);
+    const int initialDockEvals = object->property("dockEvalCount").toInt();
 
     QVariant result;
     QVERIFY(QMetaObject::invokeMethod(object.data(), "setHeight",
                                       Q_ARG(QVariant, QVariant(35))));
     QCOMPARE(object->property("barHeight").toInt(), 35);
+    // Changing bar must not re-evaluate Settings.dock.
+    QCOMPARE(object->property("dockEvalCount").toInt(), initialDockEvals);
+
+    QVERIFY(QMetaObject::invokeMethod(object.data(), "patchBatchSample",
+                                      Q_RETURN_ARG(QVariant, result)));
+    QCOMPARE(result.toBool(), true);
+    QCOMPARE(object->property("dockEvalCount").toInt(), initialDockEvals + 1);
 
     QVERIFY(QMetaObject::invokeMethod(object.data(), "patchTray",
                                       Q_ARG(QVariant, QVariant(false))));
     QCOMPARE(object->property("trayEnabled").toBool(), false);
 
-    QVERIFY(QMetaObject::invokeMethod(object.data(), "patchAppUsage",
+    QVERIFY(QMetaObject::invokeMethod(object.data(), "patchSpotlightEmoji",
                                       Q_RETURN_ARG(QVariant, result)));
-    QCOMPARE(result.toInt(), 3);
+    QCOMPARE(result.toString(), QStringLiteral("🔥"));
 
     QVERIFY(QMetaObject::invokeMethod(object.data(), "patchWidgets",
                                       Q_RETURN_ARG(QVariant, result)));

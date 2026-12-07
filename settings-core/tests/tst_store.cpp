@@ -5,6 +5,9 @@
 
 #include "TestSupport.h"
 
+#include <QCoreApplication>
+#include <QDBusConnection>
+#include <QDBusMessage>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -57,7 +60,11 @@ private slots:
     void externalReloadOmittingBarUsesDefaults();
     void glassWriteUsesStrictBoolPolicy();
     void glassNumberWriteRejectsBool();
-    void readOnlyLoadMigratesWithoutWriting();
+    void readOnlyLoadNormalizesWithoutWriting();
+    void missingVersionIsStampedOnLoad();
+    void perSectionAndKeySignalsAreSelective();
+    void patchBatchAppliesMultipleSectionsAtomically();
+    void dbusServiceAndReadOnlyClientSync();
 };
 
 void TestStore::missingFileUsesDefaultsAndDoesNotWrite()
@@ -116,14 +123,14 @@ void TestStore::externalEditMergesPendingChanges()
 {
     StoreFixture fixture;
     QVERIFY(fixture.isValid());
-    const QJsonObject initial = {{QStringLiteral("_version"), 4},
+    const QJsonObject initial = {{QStringLiteral("_version"), 1},
         {QStringLiteral("bar"), QJsonObject{{QStringLiteral("barHeight"), 28},
                                             {QStringLiteral("showSeconds"), false}}}};
     QVERIFY(StoreFixture::writeJson(fixture.configPath(), initial));
     SettingsStore store;
     QVERIFY(store.set(QStringLiteral("bar"), QStringLiteral("barHeight"), 32));
     QVERIFY(store.set(QStringLiteral("bar"), QStringLiteral("futureKey"), QStringLiteral("local")));
-    const QJsonObject external = {{QStringLiteral("_version"), 4},
+    const QJsonObject external = {{QStringLiteral("_version"), 1},
         {QStringLiteral("bar"), QJsonObject{{QStringLiteral("barHeight"), 30},
                                             {QStringLiteral("showSeconds"), true},
                                             {QStringLiteral("externalKey"), 7}}}};
@@ -145,11 +152,11 @@ void TestStore::externalEditKeepsPendingReset()
 {
     StoreFixture fixture;
     QVERIFY(fixture.isValid());
-    QVERIFY(StoreFixture::writeJson(fixture.configPath(), {{QStringLiteral("_version"), 4},
+    QVERIFY(StoreFixture::writeJson(fixture.configPath(), {{QStringLiteral("_version"), 1},
         {QStringLiteral("bar"), QJsonObject{{QStringLiteral("barHeight"), 35}}}}));
     SettingsStore store;
     QVERIFY(store.reset(QStringLiteral("bar")));
-    QVERIFY(StoreFixture::writeJson(fixture.configPath(), {{QStringLiteral("_version"), 4},
+    QVERIFY(StoreFixture::writeJson(fixture.configPath(), {{QStringLiteral("_version"), 1},
         {QStringLiteral("bar"), QJsonObject{{QStringLiteral("barHeight"), 40}}},
         {QStringLiteral("dock"), QJsonObject{{QStringLiteral("iconSize"), 72}}}}));
     QVERIFY(store.reload());
@@ -165,7 +172,7 @@ void TestStore::malformedExternalEditPausesPendingSave()
 {
     StoreFixture fixture;
     QVERIFY(fixture.isValid());
-    QVERIFY(StoreFixture::writeJson(fixture.configPath(), {{QStringLiteral("_version"), 4}}));
+    QVERIFY(StoreFixture::writeJson(fixture.configPath(), {{QStringLiteral("_version"), 1}}));
     SettingsStore store;
     QVERIFY(store.set(QStringLiteral("bar"), QStringLiteral("barHeight"), 32));
     const QByteArray partial = "{\"bar\":";
@@ -178,7 +185,7 @@ void TestStore::malformedExternalEditPausesPendingSave()
     QCOMPARE(file.readAll(), partial);
     file.close();
 
-    QVERIFY(StoreFixture::writeJson(fixture.configPath(), {{QStringLiteral("_version"), 4},
+    QVERIFY(StoreFixture::writeJson(fixture.configPath(), {{QStringLiteral("_version"), 1},
         {QStringLiteral("bar"), QJsonObject{{QStringLiteral("showSeconds"), true}}}}));
     QVERIFY(store.reload());
     store.flush();
@@ -192,11 +199,11 @@ void TestStore::watcherMergesPendingChanges()
 {
     StoreFixture fixture;
     QVERIFY(fixture.isValid());
-    QVERIFY(StoreFixture::writeJson(fixture.configPath(), {{QStringLiteral("_version"), 4},
+    QVERIFY(StoreFixture::writeJson(fixture.configPath(), {{QStringLiteral("_version"), 1},
         {QStringLiteral("bar"), QJsonObject{{QStringLiteral("showSeconds"), false}}}}));
     SettingsStore store;
     QVERIFY(store.set(QStringLiteral("bar"), QStringLiteral("barHeight"), 32));
-    QVERIFY(StoreFixture::writeJson(fixture.configPath(), {{QStringLiteral("_version"), 4},
+    QVERIFY(StoreFixture::writeJson(fixture.configPath(), {{QStringLiteral("_version"), 1},
         {QStringLiteral("bar"), QJsonObject{{QStringLiteral("showSeconds"), true}}}}));
     QTRY_VERIFY_WITH_TIMEOUT(store.bar().value(QStringLiteral("showSeconds")).toBool(), 3000);
     QCOMPARE(store.bar().value(QStringLiteral("barHeight")).toInt(), 32);
@@ -210,7 +217,7 @@ void TestStore::reloadDuringChangeNotificationKeepsLocalEdit()
 {
     StoreFixture fixture;
     QVERIFY(fixture.isValid());
-    QVERIFY(StoreFixture::writeJson(fixture.configPath(), {{QStringLiteral("_version"), 4},
+    QVERIFY(StoreFixture::writeJson(fixture.configPath(), {{QStringLiteral("_version"), 1},
         {QStringLiteral("bar"), QJsonObject{{QStringLiteral("barHeight"), 28}}}}));
     SettingsStore store;
     bool reloaded = false;
@@ -233,7 +240,7 @@ void TestStore::unknownKeysAreQuarantinedAndSurviveSave()
     StoreFixture fixture;
     QVERIFY(fixture.isValid());
     const QJsonObject raw = {
-        {QStringLiteral("_version"), 4},
+        {QStringLiteral("_version"), 1},
         {QStringLiteral("bar"),
          QJsonObject{{QStringLiteral("barHeight"), 30},
                      {QStringLiteral("futureKey"), QJsonObject{{QStringLiteral("a"), 1}}}}},
@@ -267,7 +274,7 @@ void TestStore::unknownTopLevelKeysSurviveSave()
     StoreFixture fixture;
     QVERIFY(fixture.isValid());
     const QJsonObject raw = {
-        {QStringLiteral("_version"), 4},
+        {QStringLiteral("_version"), 1},
         {QStringLiteral("userNote"), QStringLiteral("keep me")},
         {QStringLiteral("bar"), QJsonObject{{QStringLiteral("barHeight"), 28}}},
     };
@@ -368,7 +375,7 @@ void TestStore::resetRestoresDefaults()
 
     store.flush();
     const QJsonObject saved = StoreFixture::readJson(fixture.configPath());
-    QCOMPARE(saved.value(QStringLiteral("_version")).toInt(), 4);
+    QCOMPARE(saved.value(QStringLiteral("_version")).toInt(), 1);
     QCOMPARE(saved.value(QStringLiteral("bar"))
                  .toObject()
                  .value(QStringLiteral("barHeight"))
@@ -381,7 +388,7 @@ void TestStore::loadClampsAndValidates()
     StoreFixture fixture;
     QVERIFY(fixture.isValid());
     const QJsonObject raw = {
-        {QStringLiteral("_version"), 4},
+        {QStringLiteral("_version"), 1},
         {QStringLiteral("bar"),
          QJsonObject{
              {QStringLiteral("barHeight"), QStringLiteral("35")},
@@ -437,7 +444,7 @@ void TestStore::malformedConfigKeepsDefaultsAndRetries()
 
     QVERIFY(StoreFixture::writeJson(
         fixture.configPath(),
-        QJsonObject{{QStringLiteral("_version"), 4},
+        QJsonObject{{QStringLiteral("_version"), 1},
                     {QStringLiteral("bar"),
                      QJsonObject{{QStringLiteral("barHeight"), 42}}}}));
     QVERIFY(store.reload());
@@ -451,7 +458,7 @@ void TestStore::validConfigIsNotRewrittenOnLoad()
     StoreFixture fixture;
     QVERIFY(fixture.isValid());
     const QJsonObject raw = {
-        {QStringLiteral("_version"), 4},
+        {QStringLiteral("_version"), 1},
         {QStringLiteral("bar"),
          QJsonObject{{QStringLiteral("barHeight"), 30},
                      {QStringLiteral("showTray"), false}}},
@@ -480,7 +487,7 @@ void TestStore::externalEditReloadsStore()
 
     QVERIFY(StoreFixture::writeJson(
         fixture.configPath(),
-        QJsonObject{{QStringLiteral("_version"), 4},
+        QJsonObject{{QStringLiteral("_version"), 1},
                     {QStringLiteral("bar"),
                      QJsonObject{{QStringLiteral("barHeight"), 33}}}}));
 
@@ -544,7 +551,7 @@ void TestStore::externalReloadOmittingBarUsesDefaults()
     QVERIFY(StoreFixture::writeJson(
         fixture.configPath(),
         QJsonObject{
-            {QStringLiteral("_version"), 4},
+            {QStringLiteral("_version"), 1},
             {QStringLiteral("glass"),
              QJsonObject{{QStringLiteral("opacity"), 0.5}}},
             {QStringLiteral("bar"),
@@ -555,12 +562,11 @@ void TestStore::externalReloadOmittingBarUsesDefaults()
     QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(),
              35);
 
-    // migrateDocument materialises an omitted bar as {}, so applyObject parses
-    // the defaults instead of keeping the live section.
+    // applyObject fills omitted sections from defaults instead of keeping stale values.
     QVERIFY(StoreFixture::writeJson(
         fixture.configPath(),
         QJsonObject{
-            {QStringLiteral("_version"), 4},
+            {QStringLiteral("_version"), 1},
             {QStringLiteral("glass"),
              QJsonObject{{QStringLiteral("opacity"), 0.5}}},
         }));
@@ -637,12 +643,12 @@ void TestStore::glassNumberWriteRejectsBool()
              QStringLiteral("glass.opacity"));
 }
 
-void TestStore::readOnlyLoadMigratesWithoutWriting()
+void TestStore::readOnlyLoadNormalizesWithoutWriting()
 {
     StoreFixture fixture;
     QVERIFY(fixture.isValid());
     const QJsonObject raw = {
-        {QStringLiteral("_version"), 3},
+        {QStringLiteral("_version"), 1},
         {QStringLiteral("bar"),
          QJsonObject{{QStringLiteral("barHeight"), 999}}},
     };
@@ -663,6 +669,225 @@ void TestStore::readOnlyLoadMigratesWithoutWriting()
 
     QVERIFY(file.open(QIODevice::ReadOnly));
     QCOMPARE(file.readAll(), before);
+}
+
+void TestStore::missingVersionIsStampedOnLoad()
+{
+    StoreFixture fixture;
+    QVERIFY(fixture.isValid());
+    const QJsonObject raw = {
+        {QStringLiteral("bar"),
+         QJsonObject{{QStringLiteral("barHeight"), 30}}},
+    };
+    QVERIFY(StoreFixture::writeJson(fixture.configPath(), raw));
+
+    SettingsStore store;
+    QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 30);
+    store.flush();
+
+    const QJsonObject saved = StoreFixture::readJson(fixture.configPath());
+    QCOMPARE(saved.value(QStringLiteral("_version")).toInt(), 1);
+    QCOMPARE(saved.value(QStringLiteral("bar")).toObject().value(QStringLiteral("barHeight")).toInt(), 30);
+}
+
+void TestStore::perSectionAndKeySignalsAreSelective()
+{
+    StoreFixture fixture;
+    QVERIFY(fixture.isValid());
+
+    SettingsStore store;
+    QSignalSpy appearanceSpy(&store, &SettingsStore::appearanceChanged);
+    QSignalSpy glassSpy(&store, &SettingsStore::glassChanged);
+    QSignalSpy barSpy(&store, &SettingsStore::barChanged);
+    QSignalSpy dockSpy(&store, &SettingsStore::dockChanged);
+    QSignalSpy widgetsSpy(&store, &SettingsStore::widgetsChanged);
+    QSignalSpy tokensSpy(&store, &SettingsStore::tokensChanged);
+    QSignalSpy pluginsSpy(&store, &SettingsStore::pluginsChanged);
+    QSignalSpy titlebarsSpy(&store, &SettingsStore::titlebarsChanged);
+    QSignalSpy inputSpy(&store, &SettingsStore::inputChanged);
+    QSignalSpy powerSpy(&store, &SettingsStore::powerChanged);
+    QSignalSpy notificationsSpy(&store, &SettingsStore::notificationsChanged);
+    QSignalSpy spotlightSpy(&store, &SettingsStore::spotlightChanged);
+    QSignalSpy systemSpy(&store, &SettingsStore::systemChanged);
+    QSignalSpy keySpy(&store, &SettingsStore::keyChanged);
+    QSignalSpy changedSpy(&store, &SettingsStore::changed);
+    QSignalSpy genSpy(&store, &SettingsStore::generationChanged);
+
+    QVERIFY(store.set(QStringLiteral("bar"), QStringLiteral("barHeight"), 34));
+    QCOMPARE(barSpy.count(), 1);
+    QCOMPARE(appearanceSpy.count(), 0);
+    QCOMPARE(glassSpy.count(), 0);
+    QCOMPARE(dockSpy.count(), 0);
+    QCOMPARE(widgetsSpy.count(), 0);
+    QCOMPARE(tokensSpy.count(), 0);
+    QCOMPARE(pluginsSpy.count(), 0);
+    QCOMPARE(titlebarsSpy.count(), 0);
+    QCOMPARE(inputSpy.count(), 0);
+    QCOMPARE(powerSpy.count(), 0);
+    QCOMPARE(notificationsSpy.count(), 0);
+    QCOMPARE(spotlightSpy.count(), 0);
+    QCOMPARE(systemSpy.count(), 0);
+    QCOMPARE(changedSpy.count(), 1);
+    QCOMPARE(genSpy.count(), 1);
+    QCOMPARE(keySpy.count(), 1);
+    QCOMPARE(keySpy.at(0).at(0).toString(), QStringLiteral("bar"));
+    QCOMPARE(keySpy.at(0).at(1).toString(), QStringLiteral("barHeight"));
+
+    // Each of the 5 new sections fires only its own signal.
+    QVERIFY(store.set(QStringLiteral("input"), QStringLiteral("kbRepeatRate"), 45));
+    QCOMPARE(inputSpy.count(), 1);
+    QCOMPARE(powerSpy.count(), 0);
+    QCOMPARE(barSpy.count(), 1);
+
+    QVERIFY(store.set(QStringLiteral("power"), QStringLiteral("idleLockMinutes"), 15));
+    QCOMPARE(powerSpy.count(), 1);
+    QCOMPARE(notificationsSpy.count(), 0);
+
+    QVERIFY(store.set(QStringLiteral("notifications"), QStringLiteral("notifDnd"), true));
+    QCOMPARE(notificationsSpy.count(), 1);
+    QCOMPARE(spotlightSpy.count(), 0);
+
+    QVERIFY(store.set(QStringLiteral("spotlight"), QStringLiteral("spotlightCalc"), false));
+    QCOMPARE(spotlightSpy.count(), 1);
+    QCOMPARE(systemSpy.count(), 0);
+
+    QVERIFY(store.set(QStringLiteral("system"), QStringLiteral("gamingMode"), true));
+    QCOMPARE(systemSpy.count(), 1);
+    QCOMPARE(barSpy.count(), 1);
+
+    // External reload touching only dock fires dockChanged() and not barChanged().
+    barSpy.clear();
+    dockSpy.clear();
+    inputSpy.clear();
+    powerSpy.clear();
+    notificationsSpy.clear();
+    spotlightSpy.clear();
+    systemSpy.clear();
+    keySpy.clear();
+    QVERIFY(StoreFixture::writeJson(
+        fixture.configPath(),
+        QJsonObject{{QStringLiteral("_version"), 1},
+                    {QStringLiteral("bar"), QJsonObject{{QStringLiteral("barHeight"), 34}}},
+                    {QStringLiteral("input"), QJsonObject{{QStringLiteral("kbRepeatRate"), 45}}},
+                    {QStringLiteral("power"), QJsonObject{{QStringLiteral("idleLockMinutes"), 15}}},
+                    {QStringLiteral("notifications"), QJsonObject{{QStringLiteral("notifDnd"), true}}},
+                    {QStringLiteral("spotlight"), QJsonObject{{QStringLiteral("spotlightCalc"), false}}},
+                    {QStringLiteral("system"), QJsonObject{{QStringLiteral("gamingMode"), true}}},
+                    {QStringLiteral("dock"), QJsonObject{{QStringLiteral("iconSize"), 68}}}}));
+    QVERIFY(store.reload());
+    QCOMPARE(dockSpy.count(), 1);
+    QCOMPARE(barSpy.count(), 0);
+    QCOMPARE(inputSpy.count(), 0);
+    QCOMPARE(powerSpy.count(), 0);
+    QCOMPARE(notificationsSpy.count(), 0);
+    QCOMPARE(spotlightSpy.count(), 0);
+    QCOMPARE(systemSpy.count(), 0);
+    QCOMPARE(keySpy.count(), 1);
+    QCOMPARE(keySpy.at(0).at(0).toString(), QStringLiteral("dock"));
+    QCOMPARE(keySpy.at(0).at(1).toString(), QStringLiteral("iconSize"));
+}
+
+void TestStore::patchBatchAppliesMultipleSectionsAtomically()
+{
+    StoreFixture fixture;
+    QVERIFY(fixture.isValid());
+
+    SettingsStore store;
+    QVERIFY(!store.patchBatch(QVariantMap{}));
+    QVERIFY(!store.patchBatch(QVariantMap{{QStringLiteral("nope"), QVariantMap{{QStringLiteral("a"), 1}}}}));
+
+    QSignalSpy barSpy(&store, &SettingsStore::barChanged);
+    QSignalSpy dockSpy(&store, &SettingsStore::dockChanged);
+    QSignalSpy glassSpy(&store, &SettingsStore::glassChanged);
+    QSignalSpy keySpy(&store, &SettingsStore::keyChanged);
+    QSignalSpy changedSpy(&store, &SettingsStore::changed);
+    QSignalSpy genSpy(&store, &SettingsStore::generationChanged);
+
+    const QVariantMap batch = {
+        {QStringLiteral("bar"), QVariantMap{{QStringLiteral("barHeight"), 36},
+                                            {QStringLiteral("showTray"), false}}},
+        {QStringLiteral("dock"), QVariantMap{{QStringLiteral("iconSize"), 72}}},
+    };
+    QVERIFY(store.patchBatch(batch));
+    QCOMPARE(barSpy.count(), 1);
+    QCOMPARE(dockSpy.count(), 1);
+    QCOMPARE(glassSpy.count(), 0);
+    QCOMPARE(changedSpy.count(), 1);
+    QCOMPARE(genSpy.count(), 1);
+    QCOMPARE(keySpy.count(), 3);
+
+    QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 36);
+    QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("showTray")).toBool(), false);
+    QCOMPARE(store.get(QStringLiteral("dock"), QStringLiteral("iconSize")).toInt(), 72);
+
+    store.flush();
+    const QJsonObject saved = StoreFixture::readJson(fixture.configPath());
+    QCOMPARE(saved.value(QStringLiteral("bar")).toObject().value(QStringLiteral("barHeight")).toInt(), 36);
+    QCOMPARE(saved.value(QStringLiteral("dock")).toObject().value(QStringLiteral("iconSize")).toInt(), 72);
+}
+
+void TestStore::dbusServiceAndReadOnlyClientSync()
+{
+    if (!QDBusConnection::sessionBus().isConnected())
+        QSKIP("session D-Bus is unavailable");
+
+    StoreFixture fixture;
+    QVERIFY(fixture.isValid());
+
+    const QString serviceName = QStringLiteral("org.lerp.Settings.Test.p%1")
+        .arg(QCoreApplication::applicationPid());
+    qputenv("LERP_SETTINGS_DBUS_SERVICE", serviceName.toLocal8Bit());
+
+    SettingsStore server;
+
+    qputenv("LERP_SETTINGS_READ_ONLY", "1");
+    SettingsStore client;
+    qunsetenv("LERP_SETTINGS_READ_ONLY");
+
+    // Verify direct D-Bus Get / GetSection / Set with nested arrays/objects.
+    QDBusMessage getMsg = QDBusMessage::createMethodCall(
+        serviceName, QStringLiteral("/org/lerp/Settings"),
+        QStringLiteral("org.lerp.Settings"), QStringLiteral("Get"));
+    getMsg << QStringLiteral("bar") << QStringLiteral("barHeight");
+    const QDBusMessage getReply = QDBusConnection::sessionBus().call(getMsg, QDBus::Block, 2000);
+    QCOMPARE(getReply.type(), QDBusMessage::ReplyMessage);
+    QCOMPARE(getReply.arguments().value(0).toString(), QStringLiteral("28"));
+
+    QSignalSpy clientBarSpy(&client, &SettingsStore::barChanged);
+    QSignalSpy clientDockSpy(&client, &SettingsStore::dockChanged);
+    QSignalSpy clientPowerSpy(&client, &SettingsStore::powerChanged);
+    QSignalSpy clientGlassSpy(&client, &SettingsStore::glassChanged);
+
+    // Client forwards patchBatch over D-Bus and receives SectionChanged immediately (no disk flush).
+    const QVariantMap batch = {
+        {QStringLiteral("bar"), QVariantMap{{QStringLiteral("barHeight"), 38}}},
+        {QStringLiteral("power"), QVariantMap{{QStringLiteral("idleLockMinutes"), 15}}},
+        {QStringLiteral("spotlight"), QVariantMap{{QStringLiteral("emojiRecent"), QVariantList{QStringLiteral("🔥")}}}},
+        {QStringLiteral("dock"), QVariantMap{{QStringLiteral("iconSize"), 64}}},
+    };
+    QVERIFY(client.patchBatch(batch));
+
+    QTRY_COMPARE_WITH_TIMEOUT(server.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 38, 2000);
+    QTRY_COMPARE_WITH_TIMEOUT(client.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 38, 2000);
+    QTRY_COMPARE_WITH_TIMEOUT(client.get(QStringLiteral("power"), QStringLiteral("idleLockMinutes")).toInt(), 15, 2000);
+    QTRY_COMPARE_WITH_TIMEOUT(client.get(QStringLiteral("dock"), QStringLiteral("iconSize")).toInt(), 64, 2000);
+    QCOMPARE(client.get(QStringLiteral("spotlight"), QStringLiteral("emojiRecent")).toList().first().toString(), QStringLiteral("🔥"));
+    QVERIFY(clientBarSpy.count() >= 1);
+    QVERIFY(clientDockSpy.count() >= 1);
+    QVERIFY(clientPowerSpy.count() >= 1);
+    QCOMPARE(clientGlassSpy.count(), 0);
+    QCOMPARE(QFile::exists(fixture.configPath()), false);
+
+    // Client flush triggers server atomic write.
+    client.flush();
+    QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(fixture.configPath()), 2000);
+    const QJsonObject saved = StoreFixture::readJson(fixture.configPath());
+    QCOMPARE(saved.value(QStringLiteral("bar")).toObject().value(QStringLiteral("barHeight")).toInt(), 38);
+    QCOMPARE(saved.value(QStringLiteral("dock")).toObject().value(QStringLiteral("iconSize")).toInt(), 64);
+
+    // Client reset forwards over D-Bus and syncs back.
+    QVERIFY(client.reset(QStringLiteral("dock")));
+    QTRY_COMPARE_WITH_TIMEOUT(client.get(QStringLiteral("dock"), QStringLiteral("iconSize")).toInt(), 52, 2000);
 }
 
 QTEST_GUILESS_MAIN(TestStore)

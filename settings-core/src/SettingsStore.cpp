@@ -4,17 +4,28 @@
 #include "Json.h"
 #include "Schema.h"
 #include "SettingsFile.h"
-#include "SettingsMigration.h"
 
+#include <QDBusAbstractAdaptor>
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusPendingCall>
+#include <QDBusPendingCallWatcher>
+#include <QDBusServiceWatcher>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonParseError>
 #include <QJsonValue>
 #include <QMetaType>
 #include <QRegularExpression>
 
 namespace SettingsCore {
 namespace {
+
+constexpr auto kDBusPath = "/org/lerp/Settings";
+constexpr auto kDBusInterface = "org.lerp.Settings";
 
 QString xdgConfigHome()
 {
@@ -24,24 +35,177 @@ QString xdgConfigHome()
     return QDir::homePath() + QStringLiteral("/.config");
 }
 
+QString resolveDBusServiceName()
+{
+    const QByteArray override = qgetenv("LERP_SETTINGS_DBUS_SERVICE");
+    if (!override.isEmpty()) {
+        const QString name = QString::fromLocal8Bit(override).trimmed();
+        if (name == QLatin1String("none") || name == QLatin1String("0"))
+            return {};
+        return name;
+    }
+    return QStringLiteral("org.lerp.Settings");
+}
+
+QString encodeJsonObject(const QJsonObject &obj)
+{
+    return QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+}
+
+QString encodeJsonValue(const QVariant &value)
+{
+    const QByteArray wrapped =
+        QJsonDocument(QJsonArray{QJsonValue::fromVariant(value)}).toJson(QJsonDocument::Compact);
+    if (wrapped.size() >= 2 && wrapped.front() == '[' && wrapped.back() == ']')
+        return QString::fromUtf8(wrapped.mid(1, wrapped.size() - 2));
+    return QStringLiteral("null");
+}
+
+QVariant decodeJsonValue(const QString &json, bool *ok)
+{
+    QJsonParseError error;
+    const QByteArray wrapped = QByteArrayLiteral("[") + json.toUtf8() + QByteArrayLiteral("]");
+    const QJsonDocument doc = QJsonDocument::fromJson(wrapped, &error);
+    if (error.error != QJsonParseError::NoError || !doc.isArray() || doc.array().size() != 1) {
+        if (ok)
+            *ok = false;
+        return {};
+    }
+    if (ok)
+        *ok = true;
+    return doc.array().at(0).toVariant();
+}
+
+QJsonObject decodeJsonObject(const QString &json, bool *ok)
+{
+    QJsonParseError error;
+    const QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8(), &error);
+    if (error.error != QJsonParseError::NoError || !doc.isObject()) {
+        if (ok)
+            *ok = false;
+        return {};
+    }
+    if (ok)
+        *ok = true;
+    return doc.object();
+}
+
+bool variantValuesEqual(const QVariant &a, const QVariant &b)
+{
+    return QJsonValue::fromVariant(a) == QJsonValue::fromVariant(b);
+}
+
+QStringList diffSectionMaps(const QVariantMap &oldValues, const QVariantMap &newValues,
+                            const QVariantMap &oldQuarantine, const QVariantMap &newQuarantine)
+{
+    QStringList keys;
+    auto collectDiff = [&keys](const QVariantMap &before, const QVariantMap &after) {
+        for (auto it = after.cbegin(); it != after.cend(); ++it) {
+            if (!before.contains(it.key()) || !variantValuesEqual(before.value(it.key()), it.value()))
+                keys.append(it.key());
+        }
+        for (auto it = before.cbegin(); it != before.cend(); ++it) {
+            if (!after.contains(it.key()))
+                keys.append(it.key());
+        }
+    };
+    collectDiff(oldValues, newValues);
+    collectDiff(oldQuarantine, newQuarantine);
+    keys.removeDuplicates();
+    return keys;
+}
+
 } // namespace
+
+class SettingsDBusAdaptor : public QDBusAbstractAdaptor
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.lerp.Settings")
+
+public:
+    explicit SettingsDBusAdaptor(SettingsStore *store)
+        : QDBusAbstractAdaptor(store)
+        , m_store(store)
+    {
+    }
+
+public slots:
+    QString Get(const QString &section, const QString &key) const
+    {
+        return encodeJsonValue(m_store->get(section, key));
+    }
+
+    QString GetSection(const QString &section) const
+    {
+        if (!m_store->knownSection(section))
+            return QStringLiteral("{}");
+        return encodeJsonObject(m_store->buildSectionObject(section));
+    }
+
+    bool Set(const QString &section, const QString &key, const QString &valueJson)
+    {
+        bool ok = false;
+        const QVariant value = decodeJsonValue(valueJson, &ok);
+        return ok && m_store->set(section, key, value);
+    }
+
+    bool Patch(const QString &section, const QString &valuesJson)
+    {
+        bool ok = false;
+        const QJsonObject obj = decodeJsonObject(valuesJson, &ok);
+        return ok && m_store->patch(section, obj.toVariantMap());
+    }
+
+    bool PatchBatch(const QString &patchesJson)
+    {
+        bool ok = false;
+        const QJsonObject obj = decodeJsonObject(patchesJson, &ok);
+        return ok && m_store->patchBatch(obj.toVariantMap());
+    }
+
+    bool Reset(const QString &section)
+    {
+        return m_store->reset(section);
+    }
+
+    bool SetForScreen(const QString &section, const QString &screenName,
+                      const QString &key, const QString &valueJson)
+    {
+        bool ok = false;
+        const QVariant value = decodeJsonValue(valueJson, &ok);
+        return ok && m_store->setForScreen(section, screenName, key, value);
+    }
+
+    void Flush()
+    {
+        m_store->flush();
+    }
+
+signals:
+    void SectionChanged(const QString &section, const QString &json);
+    void KeyChanged(const QString &section, const QString &key, const QString &json);
+
+private:
+    SettingsStore *m_store = nullptr;
+};
 
 SettingsStore::SettingsStore(QObject *parent)
     : QObject(parent)
     , m_configHome(xdgConfigHome())
     , m_path(m_configHome + QStringLiteral("/lerp/config.json"))
     , m_readOnly(qgetenv("LERP_SETTINGS_READ_ONLY") == "1")
+    , m_dbusService(resolveDBusServiceName())
 {
     m_retryTimer.setSingleShot(true);
     m_retryTimer.setInterval(500);
-    connect(&m_retryTimer, &QTimer::timeout, this, [this]() { loadFromDisk(false); });
+    connect(&m_retryTimer, &QTimer::timeout, this, [this]() { loadFromDisk(false, true); });
     connect(&m_overlayWatcher, &QFileSystemWatcher::fileChanged,
             this, &SettingsStore::overlayChanged);
     connect(&m_overlayWatcher, &QFileSystemWatcher::directoryChanged,
             this, &SettingsStore::overlayChanged);
 
     m_file = new SettingsFile(m_path, this);
-    connect(m_file, &SettingsFile::externalChange, this, [this]() { loadFromDisk(false); });
+    connect(m_file, &SettingsFile::externalChange, this, [this]() { loadFromDisk(false, true); });
     connect(m_file, &SettingsFile::saveFinished, this,
             [this](bool ok, const QString &message) {
                 if (ok) {
@@ -53,10 +217,135 @@ SettingsStore::SettingsStore(QObject *parent)
             });
 
     resetToDefaults();
-    loadFromDisk(true);
+    loadFromDisk(true, false);
+    initDBus();
 }
 
-SettingsStore::~SettingsStore() = default;
+SettingsStore::~SettingsStore()
+{
+    if (m_dbusServiceRegistered || m_dbusObjectRegistered) {
+        QDBusConnection bus = QDBusConnection::sessionBus();
+        if (m_dbusServiceRegistered)
+            bus.unregisterService(m_dbusService);
+        if (m_dbusObjectRegistered)
+            bus.unregisterObject(QString::fromLatin1(kDBusPath));
+    }
+}
+
+void SettingsStore::initDBus()
+{
+    if (m_dbusService.isEmpty())
+        return;
+
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected())
+        return;
+
+    if (!m_readOnly) {
+        m_dbusAdaptor = new SettingsDBusAdaptor(this);
+        if (bus.registerObject(QString::fromLatin1(kDBusPath), this,
+                               QDBusConnection::ExportAdaptors)) {
+            m_dbusObjectRegistered = true;
+            m_dbusServiceRegistered = bus.registerService(m_dbusService);
+        }
+        return;
+    }
+
+    m_dbusWatcher = new QDBusServiceWatcher(
+        m_dbusService, bus,
+        QDBusServiceWatcher::WatchForRegistration | QDBusServiceWatcher::WatchForUnregistration,
+        this);
+    connect(m_dbusWatcher, &QDBusServiceWatcher::serviceRegistered, this, [this]() {
+        m_dbusPeerPresent = true;
+        m_dbusPeerKnown = true;
+    });
+    connect(m_dbusWatcher, &QDBusServiceWatcher::serviceUnregistered, this, [this]() {
+        m_dbusPeerPresent = false;
+        m_dbusPeerKnown = true;
+    });
+
+    bus.connect(m_dbusService, QString::fromLatin1(kDBusPath),
+                QString::fromLatin1(kDBusInterface), QStringLiteral("SectionChanged"),
+                this, SLOT(onDBusSectionChanged(QString,QString)));
+
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.DBus"),
+        QStringLiteral("/org/freedesktop/DBus"),
+        QStringLiteral("org.freedesktop.DBus"),
+        QStringLiteral("NameHasOwner"));
+    msg << m_dbusService;
+    auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(msg, 1000), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this,
+            [this](QDBusPendingCallWatcher *w) {
+                w->deleteLater();
+                const QDBusMessage reply = w->reply();
+                if (reply.type() == QDBusMessage::ReplyMessage) {
+                    m_dbusPeerPresent = reply.arguments().value(0).toBool();
+                    m_dbusPeerKnown = true;
+                }
+            });
+}
+
+bool SettingsStore::canForwardDBus() const
+{
+    if (m_dbusService.isEmpty())
+        return false;
+    if (!QDBusConnection::sessionBus().isConnected())
+        return false;
+    return !m_dbusPeerKnown || m_dbusPeerPresent;
+}
+
+void SettingsStore::sendDBusAsync(const QString &method, const QVariantList &args)
+{
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        m_dbusService, QString::fromLatin1(kDBusPath),
+        QString::fromLatin1(kDBusInterface), method);
+    msg.setArguments(args);
+    auto *watcher = new QDBusPendingCallWatcher(
+        QDBusConnection::sessionBus().asyncCall(msg, 3000), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this,
+            [this, method](QDBusPendingCallWatcher *w) {
+                w->deleteLater();
+                const QDBusMessage reply = w->reply();
+                if (reply.type() == QDBusMessage::ErrorMessage) {
+                    addDiagnostic(QStringLiteral("dbus.call"), method,
+                                  reply.errorMessage().isEmpty() ? reply.errorName()
+                                                                 : reply.errorMessage());
+                }
+            });
+}
+
+void SettingsStore::onDBusSectionChanged(const QString &section, const QString &json)
+{
+    if (!m_readOnly || !knownSection(section))
+        return;
+
+    bool ok = false;
+    const QJsonObject obj = decodeJsonObject(json, &ok);
+    if (!ok)
+        return;
+
+    const QVariantMap oldSection = m_values.value(section);
+    const QVariantMap oldQuarantine = m_quarantineSections.value(section);
+    QVariantMap nextQuarantine;
+    bool normalized = false;
+    const QVariantMap nextSection = parseSection(section, obj, &nextQuarantine, &normalized);
+
+    const QStringList changedKeys =
+        diffSectionMaps(oldSection, nextSection, oldQuarantine, nextQuarantine);
+
+    m_values.insert(section, nextSection);
+    if (nextQuarantine.isEmpty())
+        m_quarantineSections.remove(section);
+    else
+        m_quarantineSections.insert(section, nextQuarantine);
+    m_overlayCache.clear();
+
+    QHash<QString, QStringList> keysBySection;
+    if (!changedKeys.isEmpty())
+        keysBySection.insert(section, changedKeys);
+    bumpGeneration({section}, keysBySection, false);
+}
 
 QVariantMap SettingsStore::appearance() const { return m_values.value(QStringLiteral("appearance")); }
 QVariantMap SettingsStore::glass() const { return m_values.value(QStringLiteral("glass")); }
@@ -66,6 +355,11 @@ QVariantMap SettingsStore::widgets() const { return m_values.value(QStringLitera
 QVariantMap SettingsStore::tokens() const { return m_values.value(QStringLiteral("tokens")); }
 QVariantMap SettingsStore::plugins() const { return m_values.value(QStringLiteral("plugins")); }
 QVariantMap SettingsStore::titlebars() const { return m_values.value(QStringLiteral("titlebars")); }
+QVariantMap SettingsStore::input() const { return m_values.value(QStringLiteral("input")); }
+QVariantMap SettingsStore::power() const { return m_values.value(QStringLiteral("power")); }
+QVariantMap SettingsStore::notifications() const { return m_values.value(QStringLiteral("notifications")); }
+QVariantMap SettingsStore::spotlight() const { return m_values.value(QStringLiteral("spotlight")); }
+QVariantMap SettingsStore::system() const { return m_values.value(QStringLiteral("system")); }
 
 QString SettingsStore::configHome() const { return m_configHome; }
 QString SettingsStore::path() const { return m_path; }
@@ -86,12 +380,21 @@ QVariant SettingsStore::get(const QString &section, const QString &key) const
 bool SettingsStore::set(const QString &section, const QString &key,
                         const QVariant &value)
 {
-    return knownSection(section) && patch(section, {{key, value}});
+    if (!knownSection(section))
+        return false;
+    if (m_readOnly) {
+        if (!canForwardDBus())
+            return false;
+        sendDBusAsync(QStringLiteral("Set"), {section, key, encodeJsonValue(value)});
+        return true;
+    }
+    return patch(section, {{key, value}});
 }
 
-bool SettingsStore::patch(const QString &section, const QVariantMap &values)
+bool SettingsStore::applySectionPatch(const QString &section, const QVariantMap &values,
+                                      QStringList *changedKeys)
 {
-    if (m_readOnly || !knownSection(section) || values.isEmpty())
+    if (!knownSection(section) || values.isEmpty())
         return false;
 
     bool accepted = false;
@@ -103,6 +406,8 @@ bool SettingsStore::patch(const QString &section, const QVariantMap &values)
         if (!Schema::instance().knows(section, key)) {
             m_quarantineSections[section].insert(key, it.value());
             m_dirtyKeys[section].insert(key);
+            if (changedKeys)
+                changedKeys->append(key);
             accepted = true;
             continue;
         }
@@ -122,22 +427,87 @@ bool SettingsStore::patch(const QString &section, const QVariantMap &values)
 
         current.insert(key, value);
         m_dirtyKeys[section].insert(key);
+        if (changedKeys)
+            changedKeys->append(key);
         accepted = true;
     }
 
-    if (!accepted)
+    return accepted;
+}
+
+bool SettingsStore::patch(const QString &section, const QVariantMap &values)
+{
+    if (!knownSection(section) || values.isEmpty())
+        return false;
+
+    if (m_readOnly) {
+        if (!canForwardDBus())
+            return false;
+        sendDBusAsync(QStringLiteral("Patch"),
+                      {section, encodeJsonObject(QJsonObject::fromVariantMap(values))});
+        return true;
+    }
+
+    QStringList keys;
+    if (!applySectionPatch(section, values, &keys))
         return false;
 
     scheduleSave();
-    bumpGeneration();
+    bumpGeneration({section}, {{section, keys}});
+    return true;
+}
+
+bool SettingsStore::patchBatch(const QVariantMap &sectionPatches)
+{
+    if (sectionPatches.isEmpty())
+        return false;
+
+    if (m_readOnly) {
+        if (!canForwardDBus())
+            return false;
+        sendDBusAsync(QStringLiteral("PatchBatch"),
+                      {encodeJsonObject(QJsonObject::fromVariantMap(sectionPatches))});
+        return true;
+    }
+
+    QStringList changedSections;
+    QHash<QString, QStringList> changedKeys;
+
+    for (auto it = sectionPatches.cbegin(); it != sectionPatches.cend(); ++it) {
+        const QString section = it.key();
+        if (!knownSection(section) || it.value().typeId() != QMetaType::QVariantMap)
+            continue;
+        QStringList keys;
+        if (applySectionPatch(section, it.value().toMap(), &keys)) {
+            changedSections.append(section);
+            changedKeys.insert(section, keys);
+        }
+    }
+
+    if (changedSections.isEmpty())
+        return false;
+
+    scheduleSave();
+    bumpGeneration(changedSections, changedKeys);
     return true;
 }
 
 bool SettingsStore::reset(const QString &section)
 {
-    if (m_readOnly || !knownSection(section))
+    if (!knownSection(section))
         return false;
-    m_values.insert(section, Defaults::instance().section(section));
+    if (m_readOnly) {
+        if (!canForwardDBus())
+            return false;
+        sendDBusAsync(QStringLiteral("Reset"), {section});
+        return true;
+    }
+
+    const QVariantMap oldValues = m_values.value(section);
+    const QVariantMap oldQuarantine = m_quarantineSections.value(section);
+    const QVariantMap nextValues = Defaults::instance().section(section);
+
+    m_values.insert(section, nextValues);
     m_quarantineSections.remove(section);
     m_resetSections.insert(section);
     m_dirtyKeys.remove(section);
@@ -185,21 +555,29 @@ bool SettingsStore::reset(const QString &section)
     if (watchesDirty)
         refreshOverlayWatches();
 
+    const QStringList changedKeys = diffSectionMaps(oldValues, nextValues, oldQuarantine, {});
+    QHash<QString, QStringList> keysBySection;
+    if (!changedKeys.isEmpty())
+        keysBySection.insert(section, changedKeys);
+
     scheduleSave();
-    bumpGeneration();
+    bumpGeneration({section}, keysBySection);
     return overlaysOk;
 }
 
 bool SettingsStore::reload()
 {
-    loadFromDisk(false);
+    loadFromDisk(false, false);
     return m_ready;
 }
 
 void SettingsStore::flush()
 {
-    if (m_readOnly)
+    if (m_readOnly) {
+        if (canForwardDBus())
+            sendDBusAsync(QStringLiteral("Flush"), {});
         return;
+    }
     m_file->flush();
 }
 
@@ -293,8 +671,6 @@ bool SettingsStore::setForScreen(const QString &section,
                                  const QString &screenName,
                                  const QString &key, const QVariant &value)
 {
-    if (m_readOnly)
-        return false;
     if (!knownSection(section)) {
         addDiagnostic(QStringLiteral("monitor.section"), section,
                       QStringLiteral("unknown settings section"));
@@ -305,6 +681,13 @@ bool SettingsStore::setForScreen(const QString &section,
                       section + QLatin1Char('.') + key,
                       QStringLiteral("unknown settings key"));
         return false;
+    }
+    if (m_readOnly) {
+        if (!canForwardDBus())
+            return false;
+        sendDBusAsync(QStringLiteral("SetForScreen"),
+                      {section, screenName, key, encodeJsonValue(value)});
+        return true;
     }
     if (Schema::instance().isGlobalOnly(section, key))
         return set(section, key, value);
@@ -358,7 +741,7 @@ bool SettingsStore::setForScreen(const QString &section,
     if (updateOverlayFingerprintForPath(overlayPath, overlayFingerprint(overlayPath)))
         refreshOverlayWatches();
 
-    bumpGeneration();
+    bumpGeneration({section}, {{section, {key}}});
     return true;
 }
 
@@ -461,17 +844,35 @@ QString SettingsStore::monitorPath(const QString &screenName) const
         + QStringLiteral("/config.json");
 }
 
-void SettingsStore::loadFromDisk(bool initial)
+void SettingsStore::loadFromDisk(bool initial, bool fromExternalWatch)
 {
     clearDiagnostics();
     m_overlayCache.clear();
 
-    auto finish = [&]() {
+    const QHash<QString, QVariantMap> oldValues = m_values;
+    const QHash<QString, QVariantMap> oldQuarantine = m_quarantineSections;
+
+    auto finish = [&](bool checkDiff) {
+        QStringList changedSections;
+        QHash<QString, QStringList> changedKeys;
+        if (checkDiff) {
+            for (const QString &section : Defaults::instance().sections()) {
+                const QStringList keys = diffSectionMaps(
+                    oldValues.value(section), m_values.value(section),
+                    oldQuarantine.value(section), m_quarantineSections.value(section));
+                if (!keys.isEmpty()) {
+                    changedSections.append(section);
+                    changedKeys.insert(section, keys);
+                }
+            }
+        }
         if (!m_ready) {
             m_ready = true;
             emit readyChanged();
         }
-        bumpGeneration();
+        if (fromExternalWatch && m_readOnly && m_dbusPeerPresent && changedSections.isEmpty())
+            return;
+        bumpGeneration(changedSections, changedKeys, !initial && !m_readOnly);
     };
 
     QJsonObject raw;
@@ -484,7 +885,7 @@ void SettingsStore::loadFromDisk(bool initial)
         addDiagnostic(QStringLiteral("config.parse"), m_path, error);
         if (initial)
             resetToDefaults();
-        finish();
+        finish(!initial);
         scheduleRetry();
         return;
     }
@@ -494,20 +895,22 @@ void SettingsStore::loadFromDisk(bool initial)
 
     if (!exists) {
         m_file->setSavePaused(false);
-        if (initial)
+        if (initial) {
             resetToDefaults();
-        else
+        } else {
             addDiagnostic(QStringLiteral("config.missing"), m_path,
                           QStringLiteral("config.json disappeared; keeping the current values"));
-        finish();
+        }
+        finish(!initial);
         return;
     }
 
     const bool pending = m_file->hasPendingSave();
     const QJsonObject local = pending ? buildObject() : QJsonObject();
-    bool changed = false;
-    const QJsonObject working = SettingsMigration::migrateDocument(raw, &changed);
-    applyObject(working, &changed);
+    const QJsonValue storedVersion = raw.value(QStringLiteral("_version"));
+    bool changed = !storedVersion.isDouble()
+        || storedVersion.toInt(0) < Defaults::instance().schemaVersion();
+    applyObject(raw, &changed);
     if (pending && (!m_dirtyKeys.isEmpty() || !m_resetSections.isEmpty())) {
         QJsonObject merged = buildObject();
         for (const QString &section : m_resetSections)
@@ -530,7 +933,7 @@ void SettingsStore::loadFromDisk(bool initial)
     if (changed || pending)
         scheduleSave();
     m_file->setSavePaused(false);
-    finish();
+    finish(!initial);
 }
 
 void SettingsStore::resetToDefaults()
@@ -627,16 +1030,6 @@ QVariant SettingsStore::coerceValue(const QString &section, const QString &path,
                                     QString *message) const
 {
     const ValueType type = Schema::instance().typeOf(section, path, fallback);
-    if (section == QLatin1String("glass") && type == ValueType::Bool) {
-        bool rawIsBool = false;
-        const bool result = SettingsMigration::glassBool(path, value, &rawIsBool);
-        *ok = true;
-        *normalized = !rawIsBool;
-        code->clear();
-        message->clear();
-        return result;
-    }
-
     if (type == ValueType::Object) {
         if (value.typeId() != QMetaType::QVariantMap) {
             *ok = false;
@@ -742,21 +1135,24 @@ QVariantMap SettingsStore::mergeNested(const QString &section,
     return out;
 }
 
+QJsonObject SettingsStore::buildSectionObject(const QString &section) const
+{
+    QJsonObject sectionObject = QJsonObject::fromVariantMap(m_values.value(section));
+    const QVariantMap quarantine = m_quarantineSections.value(section);
+    for (auto it = quarantine.begin(); it != quarantine.end(); ++it) {
+        if (!sectionObject.contains(it.key()))
+            sectionObject.insert(it.key(), QJsonValue::fromVariant(it.value()));
+    }
+    return sectionObject;
+}
+
 QJsonObject SettingsStore::buildObject() const
 {
     QJsonObject out;
     out.insert(QStringLiteral("_version"), Defaults::instance().schemaVersion());
 
-    for (const QString &section : Defaults::instance().sections()) {
-        QJsonObject sectionObject =
-            QJsonObject::fromVariantMap(m_values.value(section));
-        const QVariantMap quarantine = m_quarantineSections.value(section);
-        for (auto it = quarantine.begin(); it != quarantine.end(); ++it) {
-            if (!sectionObject.contains(it.key()))
-                sectionObject.insert(it.key(), QJsonValue::fromVariant(it.value()));
-        }
-        out.insert(section, sectionObject);
-    }
+    for (const QString &section : Defaults::instance().sections())
+        out.insert(section, buildSectionObject(section));
 
     for (auto it = m_topQuarantine.begin(); it != m_topQuarantine.end(); ++it) {
         if (!out.contains(it.key()))
@@ -771,6 +1167,36 @@ bool SettingsStore::knownSection(const QString &section) const
     return Defaults::instance().contains(section);
 }
 
+void SettingsStore::emitSectionSignal(const QString &section)
+{
+    if (section == QLatin1String("appearance"))
+        emit appearanceChanged();
+    else if (section == QLatin1String("glass"))
+        emit glassChanged();
+    else if (section == QLatin1String("bar"))
+        emit barChanged();
+    else if (section == QLatin1String("dock"))
+        emit dockChanged();
+    else if (section == QLatin1String("widgets"))
+        emit widgetsChanged();
+    else if (section == QLatin1String("tokens"))
+        emit tokensChanged();
+    else if (section == QLatin1String("plugins"))
+        emit pluginsChanged();
+    else if (section == QLatin1String("titlebars"))
+        emit titlebarsChanged();
+    else if (section == QLatin1String("input"))
+        emit inputChanged();
+    else if (section == QLatin1String("power"))
+        emit powerChanged();
+    else if (section == QLatin1String("notifications"))
+        emit notificationsChanged();
+    else if (section == QLatin1String("spotlight"))
+        emit spotlightChanged();
+    else if (section == QLatin1String("system"))
+        emit systemChanged();
+}
+
 void SettingsStore::scheduleSave()
 {
     if (m_readOnly)
@@ -778,14 +1204,33 @@ void SettingsStore::scheduleSave()
     m_file->scheduleSave(buildObject());
 }
 
-void SettingsStore::bumpGeneration()
+void SettingsStore::bumpGeneration(const QStringList &changedSections,
+                                   const QHash<QString, QStringList> &changedKeys,
+                                   bool broadcastDBus)
 {
     m_forScreenCache.clear();
     ++m_generation;
+    for (const QString &section : changedSections)
+        emitSectionSignal(section);
+    for (const QString &section : changedSections) {
+        for (const QString &key : changedKeys.value(section))
+            emit keyChanged(section, key);
+    }
     // Emit changed() before generationChanged() so QML section bindings update
     // before generation listeners read them.
     emit changed();
     emit generationChanged();
+
+    if (broadcastDBus && m_dbusAdaptor && m_dbusObjectRegistered) {
+        for (const QString &section : changedSections) {
+            emit m_dbusAdaptor->SectionChanged(
+                section, encodeJsonObject(buildSectionObject(section)));
+            for (const QString &key : changedKeys.value(section)) {
+                emit m_dbusAdaptor->KeyChanged(
+                    section, key, encodeJsonValue(get(section, key)));
+            }
+        }
+    }
 }
 
 void SettingsStore::scheduleRetry()
@@ -830,3 +1275,5 @@ void SettingsStore::addDiagnostic(const QString &code, const QString &path,
 }
 
 } // namespace SettingsCore
+
+#include "SettingsStore.moc"

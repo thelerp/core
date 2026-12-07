@@ -53,8 +53,6 @@ add_library(settings_core STATIC
     src/Json.h
     src/Schema.cpp
     src/Schema.h
-    src/SettingsMigration.cpp
-    src/SettingsMigration.h
     src/SettingsFile.cpp
     src/SettingsFile.h
 )
@@ -71,9 +69,11 @@ qt_add_qml_module(settingscore
     SOURCES
         src/SettingsStore.cpp
         src/SettingsStore.h
+        src/StateStore.cpp
+        src/StateStore.h
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/qml/SettingsCore"
 )
-target_link_libraries(settingscore PRIVATE settings_core Qt6::Qml)
+target_link_libraries(settingscore PRIVATE settings_core Qt6::Qml Qt6::DBus)
 lerp_stage_qml_backing(settingscore)
 
 add_library(lerpfiles_common OBJECT
@@ -181,6 +181,8 @@ qt_add_qml_module(lerpsystem
     SOURCES
         src/PortalSettings.cpp
         src/PortalSettings.h
+        src/PortalDialogs.cpp
+        src/PortalDialogs.h
         src/Brightness.cpp
         src/Brightness.h
         src/CapsLock.cpp
@@ -189,6 +191,10 @@ qt_add_qml_module(lerpsystem
         src/SystemInhibitor.h
         src/HyprlandRequest.cpp
         src/HyprlandRequest.h
+        src/NetworkHelpers.cpp
+        src/NetworkHelpers.h
+        src/ThemeSync.cpp
+        src/ThemeSync.h
         src/ProcessInfo.cpp
         src/ProcessInfo.h
         src/BackdropShape.cpp
@@ -229,10 +235,10 @@ if(SETTINGSCORE_BUILD_TESTS)
 
     set(SETTINGSCORE_TESTS
         tst_defaults
-        tst_migration
         tst_overlays
         tst_settingsfile
         tst_store
+        tst_state
         tst_qmlmodule
         tst_overlay_qml
     )
@@ -242,6 +248,7 @@ if(SETTINGSCORE_BUILD_TESTS)
         target_link_libraries(${test} PRIVATE
             settingscore
             settings_core
+            Qt6::DBus
             Qt6::Qml
             Qt6::Test
         )
@@ -262,16 +269,6 @@ if(SETTINGSCORE_BUILD_TESTS)
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
             TIMEOUT 30)
     endforeach()
-
-    add_executable(tst_settings_migration tests/tst_settings_migration.cpp)
-    target_link_libraries(tst_settings_migration PRIVATE settings_core Qt6::Test)
-    target_include_directories(tst_settings_migration PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/src"
-        "${CMAKE_CURRENT_BINARY_DIR}")
-    target_compile_definitions(tst_settings_migration PRIVATE
-        SETTINGSCORE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-    add_test(NAME tst_settings_migration COMMAND tst_settings_migration)
-    set_tests_properties(tst_settings_migration PROPERTIES TIMEOUT 30)
 
     add_executable(tst_pathinfo tests/tst_pathinfo.cpp)
     target_link_libraries(tst_pathinfo PRIVATE lerpfiles Qt6::Gui Qt6::Qml Qt6::Test)
@@ -318,7 +315,7 @@ if(SETTINGSCORE_BUILD_TESTS)
         TIMEOUT 30)
 
     add_executable(tst_system tests/tst_system.cpp)
-    target_link_libraries(tst_system PRIVATE lerpsystem Qt6::Gui Qt6::Quick Qt6::DBus Qt6::Qml Qt6::Test)
+    target_link_libraries(tst_system PRIVATE lerpsystem Qt6::Gui Qt6::Quick Qt6::DBus Qt6::Network Qt6::Qml Qt6::Test)
     target_include_directories(tst_system PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME tst_system COMMAND tst_system)
     set_tests_properties(tst_system PROPERTIES

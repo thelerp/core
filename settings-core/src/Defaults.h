@@ -21,7 +21,7 @@ private:
     Defaults();
 
     QVariantMap m_sections;
-    int m_schemaVersion = 4;
+    int m_schemaVersion = 1;
 };
 
 } // namespace SettingsCore

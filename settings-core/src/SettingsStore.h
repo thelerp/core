@@ -13,7 +13,10 @@
 
 #include <QtQml/qqmlregistration.h>
 
+class QDBusServiceWatcher;
+
 namespace SettingsCore {
+class SettingsDBusAdaptor;
 class SettingsFile;
 }
 
@@ -28,14 +31,19 @@ class SettingsStore : public QObject
     QML_ELEMENT
     QML_SINGLETON
 
-    Q_PROPERTY(QVariantMap appearance READ appearance NOTIFY changed)
-    Q_PROPERTY(QVariantMap glass READ glass NOTIFY changed)
-    Q_PROPERTY(QVariantMap bar READ bar NOTIFY changed)
-    Q_PROPERTY(QVariantMap dock READ dock NOTIFY changed)
-    Q_PROPERTY(QVariantMap widgets READ widgets NOTIFY changed)
-    Q_PROPERTY(QVariantMap tokens READ tokens NOTIFY changed)
-    Q_PROPERTY(QVariantMap plugins READ plugins NOTIFY changed)
-    Q_PROPERTY(QVariantMap titlebars READ titlebars NOTIFY changed)
+    Q_PROPERTY(QVariantMap appearance READ appearance NOTIFY appearanceChanged)
+    Q_PROPERTY(QVariantMap glass READ glass NOTIFY glassChanged)
+    Q_PROPERTY(QVariantMap bar READ bar NOTIFY barChanged)
+    Q_PROPERTY(QVariantMap dock READ dock NOTIFY dockChanged)
+    Q_PROPERTY(QVariantMap widgets READ widgets NOTIFY widgetsChanged)
+    Q_PROPERTY(QVariantMap tokens READ tokens NOTIFY tokensChanged)
+    Q_PROPERTY(QVariantMap plugins READ plugins NOTIFY pluginsChanged)
+    Q_PROPERTY(QVariantMap titlebars READ titlebars NOTIFY titlebarsChanged)
+    Q_PROPERTY(QVariantMap input READ input NOTIFY inputChanged)
+    Q_PROPERTY(QVariantMap power READ power NOTIFY powerChanged)
+    Q_PROPERTY(QVariantMap notifications READ notifications NOTIFY notificationsChanged)
+    Q_PROPERTY(QVariantMap spotlight READ spotlight NOTIFY spotlightChanged)
+    Q_PROPERTY(QVariantMap system READ system NOTIFY systemChanged)
 
     Q_PROPERTY(QString configHome READ configHome CONSTANT)
     Q_PROPERTY(QString path READ path CONSTANT)
@@ -56,6 +64,11 @@ public:
     QVariantMap tokens() const;
     QVariantMap plugins() const;
     QVariantMap titlebars() const;
+    QVariantMap input() const;
+    QVariantMap power() const;
+    QVariantMap notifications() const;
+    QVariantMap spotlight() const;
+    QVariantMap system() const;
 
     QString configHome() const;
     QString path() const;
@@ -68,6 +81,7 @@ public:
     Q_INVOKABLE bool set(const QString &section, const QString &key,
                          const QVariant &value);
     Q_INVOKABLE bool patch(const QString &section, const QVariantMap &values);
+    Q_INVOKABLE bool patchBatch(const QVariantMap &sectionPatches);
     Q_INVOKABLE bool reset(const QString &section);
     Q_INVOKABLE bool reload();
     Q_INVOKABLE void flush();
@@ -88,15 +102,40 @@ public:
     Q_INVOKABLE QString monitorPath(const QString &screenName) const;
 
 signals:
+    void appearanceChanged();
+    void glassChanged();
+    void barChanged();
+    void dockChanged();
+    void widgetsChanged();
+    void tokensChanged();
+    void pluginsChanged();
+    void titlebarsChanged();
+    void inputChanged();
+    void powerChanged();
+    void notificationsChanged();
+    void spotlightChanged();
+    void systemChanged();
+    void keyChanged(const QString &section, const QString &key);
     void changed();
     void readyChanged();
     void generationChanged();
     void diagnosticsChanged();
 
+private slots:
+    void onDBusSectionChanged(const QString &section, const QString &json);
+
 private:
-    void loadFromDisk(bool initial);
+    friend class SettingsDBusAdaptor;
+
+    void initDBus();
+    bool canForwardDBus() const;
+    void sendDBusAsync(const QString &method, const QVariantList &args);
+
+    void loadFromDisk(bool initial, bool fromExternalWatch = false);
     void resetToDefaults();
     void applyObject(const QJsonObject &object, bool *changed);
+    bool applySectionPatch(const QString &section, const QVariantMap &values,
+                           QStringList *changedKeys);
     QVariantMap parseSection(const QString &section, const QJsonObject &raw,
                              QVariantMap *quarantine, bool *changed);
     QVariant coerceValue(const QString &section, const QString &path,
@@ -108,6 +147,7 @@ private:
                             const QVariantMap &values, bool *ok,
                             bool *normalized, QString *code,
                             QString *message) const;
+    QJsonObject buildSectionObject(const QString &section) const;
     QJsonObject buildObject() const;
 
     struct OverlayCacheEntry {
@@ -117,8 +157,11 @@ private:
     };
 
     bool knownSection(const QString &section) const;
+    void emitSectionSignal(const QString &section);
     void scheduleSave();
-    void bumpGeneration();
+    void bumpGeneration(const QStringList &changedSections = {},
+                        const QHash<QString, QStringList> &changedKeys = {},
+                        bool broadcastDBus = true);
     void scheduleRetry();
     void watchOverlay(const QString &screenName, const QString &path);
     void refreshOverlayWatches();
@@ -142,6 +185,14 @@ private:
     QVariantList m_diagnostics;
 
     SettingsFile *m_file = nullptr;
+    QString m_dbusService;
+    SettingsDBusAdaptor *m_dbusAdaptor = nullptr;
+    QDBusServiceWatcher *m_dbusWatcher = nullptr;
+    bool m_dbusObjectRegistered = false;
+    bool m_dbusServiceRegistered = false;
+    bool m_dbusPeerPresent = false;
+    bool m_dbusPeerKnown = false;
+
     QFileSystemWatcher m_overlayWatcher;
     QHash<QString, QByteArray> m_overlayFingerprints;
     QHash<QString, OverlayCacheEntry> m_overlayCache;

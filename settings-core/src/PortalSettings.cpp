@@ -2,6 +2,8 @@
 
 #include <QDBusConnection>
 #include <QDBusMessage>
+#include <QDBusPendingCall>
+#include <QDBusPendingCallWatcher>
 #include <QDBusVariant>
 #include <QLoggingCategory>
 
@@ -51,20 +53,28 @@ void PortalSettings::readInitial()
         QString::fromLatin1(kService), QString::fromLatin1(kPath),
         QString::fromLatin1(kInterface), QStringLiteral("ReadOne"));
     message << QString::fromLatin1(kNameSpace) << QString::fromLatin1(kKey);
-    const QDBusMessage reply = QDBusConnection::sessionBus().call(message, QDBus::Block, 1000);
-    if (reply.type() != QDBusMessage::ReplyMessage) {
-        qCInfo(lcPortalSettings) << "ReadOne failed:" << reply.errorMessage();
-        return;
-    }
-    const int scheme = schemeFromVariant(reply.arguments().value(0));
-    if (scheme < 0)
-        return;
-    m_available = true;
-    if (m_colorScheme != scheme) {
-        m_colorScheme = scheme;
-        emit colorSchemeChanged();
-    }
-    emit availableChanged();
+    auto *watcher = new QDBusPendingCallWatcher(
+        QDBusConnection::sessionBus().asyncCall(message, 1000), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this,
+            [this](QDBusPendingCallWatcher *w) {
+                w->deleteLater();
+                const QDBusMessage reply = w->reply();
+                if (reply.type() != QDBusMessage::ReplyMessage) {
+                    qCInfo(lcPortalSettings) << "ReadOne failed:" << reply.errorMessage();
+                    return;
+                }
+                const int scheme = schemeFromVariant(reply.arguments().value(0));
+                if (scheme < 0)
+                    return;
+                const bool wasAvailable = m_available;
+                m_available = true;
+                if (m_colorScheme != scheme) {
+                    m_colorScheme = scheme;
+                    emit colorSchemeChanged();
+                }
+                if (!wasAvailable)
+                    emit availableChanged();
+            });
 }
 
 void PortalSettings::settingChanged(const QString &nameSpace, const QString &key,

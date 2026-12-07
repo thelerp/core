@@ -2,12 +2,17 @@
 #include "Brightness.h"
 #include "CapsLock.h"
 #include "HyprlandRequest.h"
+#include "NetworkHelpers.h"
+#include "PortalDialogs.h"
 #include "PortalSettings.h"
 #include "ProcessInfo.h"
 #include "SystemInhibitor.h"
+#include "ThemeSync.h"
 
 #include <QDBusConnection>
 #include <QDBusContext>
+#include <QDBusMessage>
+#include <QDBusObjectPath>
 #include <QDBusUnixFileDescriptor>
 #include <QDBusVariant>
 #include <QCoreApplication>
@@ -18,12 +23,16 @@
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QMutex>
+#include <QNetworkInterface>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QtTest>
 
+#include <cstring>
 #include <fcntl.h>
+#include <linux/rfkill.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -71,6 +80,32 @@ public slots:
     }
 };
 
+class FakeLogin1Session : public QObject, protected QDBusContext
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.login1.Session")
+
+public:
+    QString subsystem;
+    QString name;
+    quint32 brightness = 0;
+    bool called = false;
+    bool failNext = false;
+
+public slots:
+    void SetBrightness(const QString &subsystem, const QString &name, quint32 brightness)
+    {
+        this->subsystem = subsystem;
+        this->name = name;
+        this->brightness = brightness;
+        this->called = true;
+        if (failNext) {
+            sendErrorReply(QStringLiteral("org.freedesktop.DBus.Error.AccessDenied"),
+                           QStringLiteral("brightness denied"));
+        }
+    }
+};
+
 class FakeHyprSocket : public QThread
 {
     Q_OBJECT
@@ -102,12 +137,60 @@ public:
     }
 };
 
+class FakeFileChooserPortal : public QObject, protected QDBusContext
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.portal.FileChooser")
+
+public:
+    QString lastParent;
+    QString lastTitle;
+    QVariantMap lastOptions;
+    uint nextResponse = 0;
+    QStringList nextUris;
+    bool failNext = false;
+
+public slots:
+    QDBusObjectPath OpenFile(const QString &parentWindow, const QString &title,
+                             const QVariantMap &options)
+    {
+        lastParent = parentWindow;
+        lastTitle = title;
+        lastOptions = options;
+        if (failNext) {
+            sendErrorReply(QStringLiteral("org.freedesktop.DBus.Error.Failed"),
+                           QStringLiteral("portal open failed"));
+            return {};
+        }
+
+        const QString token = options.value(QStringLiteral("handle_token")).toString();
+        const QString reqPath = QStringLiteral("/org/freedesktop/portal/desktop/request/test/%1")
+            .arg(token.isEmpty() ? QStringLiteral("default") : token);
+        const uint resp = nextResponse;
+        const QStringList uris = nextUris;
+
+        QTimer::singleShot(20, this, [reqPath, resp, uris]() {
+            QVariantMap results;
+            if (!uris.isEmpty())
+                results.insert(QStringLiteral("uris"), uris);
+            QDBusMessage sig = QDBusMessage::createSignal(
+                reqPath,
+                QStringLiteral("org.freedesktop.portal.Request"),
+                QStringLiteral("Response"));
+            sig << resp << results;
+            QDBusConnection::sessionBus().send(sig);
+        });
+        return QDBusObjectPath(reqPath);
+    }
+};
+
 class TestSystem : public QObject
 {
     Q_OBJECT
 
 private slots:
     void portalSchemeParsing();
+    void backlightNetlinkAndUeventFilter();
     void backlightReadsAndRefreshes();
     void backlightMissing();
     void backlightPrefersActualBrightness();
@@ -126,6 +209,8 @@ private slots:
     void backlightFollowsSymlinkedDevice();
     void backlightIgnoresNonDirectories();
     void backlightEmptyOverrideUsesDefaultRoot();
+    void backlightSetBrightnessViaLogind();
+    void backlightSetBrightnessFailureSignal();
     void logindInhibitor();
     void logindInhibitorFailure();
     void logindInhibitorAccessDeniedFallback();
@@ -135,6 +220,9 @@ private slots:
     void processInfoRssKiB();
     void capsLockOffscreenAndMask();
     void backdropShapeOffscreenAndProperties();
+    void networkHelpersIpv4AndRfkill();
+    void themeSyncAtomicIniPreservation();
+    void portalDialogsParsingAndDbus();
 };
 
 void TestSystem::portalSchemeParsing()
@@ -145,6 +233,31 @@ void TestSystem::portalSchemeParsing()
     QCOMPARE(PortalSettings::schemeFromVariant(QVariant(3u)), -1);
     QCOMPARE(PortalSettings::schemeFromVariant(QVariant(QStringLiteral("dark"))), -1);
     QCOMPARE(PortalSettings::schemeFromVariant(QVariant::fromValue(QDBusVariant(QVariant(2u)))), 2);
+}
+
+void TestSystem::backlightNetlinkAndUeventFilter()
+{
+    const QByteArray matchPacket(
+        "change@/devices/pci0000:00/backlight/intel_backlight\0ACTION=change\0SUBSYSTEM=backlight\0",
+        91);
+    const QByteArray otherSubsystem(
+        "change@/devices/virtual/power_supply/BAT0\0ACTION=change\0SUBSYSTEM=power_supply\0", 80);
+    const QByteArray partialMatch(
+        "change@/devices/backlight\0SUBSYSTEM=backlight_extra\0", 52);
+
+    QVERIFY(Brightness::isBacklightUevent(matchPacket));
+    QVERIFY(!Brightness::isBacklightUevent(otherSubsystem));
+    QVERIFY(!Brightness::isBacklightUevent(partialMatch));
+    QVERIFY(!Brightness::isBacklightUevent(QByteArrayView()));
+
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    qputenv("LERP_BACKLIGHT_ROOT", temp.path().toUtf8());
+    Brightness first;
+    Brightness second;
+    // Both instances should initialize identically (netlink active or clean fallback).
+    QCOMPARE(first.isNetlinkActive(), second.isNetlinkActive());
+    qunsetenv("LERP_BACKLIGHT_ROOT");
 }
 
 static void writeFile(const QString &path, const QByteArray &data)
@@ -809,7 +922,9 @@ struct LogindFixture
 {
     QDBusConnection bus = QDBusConnection::sessionBus();
     FakeLogin1 fake;
+    FakeLogin1Session fakeSession;
     bool object = false;
+    bool sessionObject = false;
     bool service = false;
 
     LogindFixture()
@@ -818,7 +933,10 @@ struct LogindFixture
             return;
         object = bus.registerObject(QStringLiteral("/org/freedesktop/login1"), &fake,
                                     QDBusConnection::ExportAllSlots);
-        service = object && bus.registerService(QStringLiteral("org.freedesktop.login1"));
+        sessionObject = bus.registerObject(QStringLiteral("/org/freedesktop/login1/session/auto"),
+                                           &fakeSession, QDBusConnection::ExportAllSlots);
+        service = object && sessionObject
+            && bus.registerService(QStringLiteral("org.freedesktop.login1"));
         qputenv("LERP_LOGIND_BUS", "session");
     }
 
@@ -826,6 +944,8 @@ struct LogindFixture
     {
         if (service)
             bus.unregisterService(QStringLiteral("org.freedesktop.login1"));
+        if (sessionObject)
+            bus.unregisterObject(QStringLiteral("/org/freedesktop/login1/session/auto"));
         if (object)
             bus.unregisterObject(QStringLiteral("/org/freedesktop/login1"));
         qunsetenv("LERP_LOGIND_BUS");
@@ -835,6 +955,59 @@ struct LogindFixture
 };
 
 } // namespace
+
+void TestSystem::backlightSetBrightnessViaLogind()
+{
+    LogindFixture logind;
+    if (!logind.ready())
+        QSKIP("session bus or fake login1 service is unavailable");
+
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(makeDevice(temp.path(), QStringLiteral("intel_backlight")));
+    QVERIFY(writeAttribute(temp.path(), QStringLiteral("intel_backlight"),
+                           QStringLiteral("max_brightness"), "1000\n"));
+    QVERIFY(writeAttribute(temp.path(), QStringLiteral("intel_backlight"),
+                           QStringLiteral("actual_brightness"), "500\n"));
+
+    ScopedBacklightRoot root(temp.path());
+    Brightness brightness;
+    QVERIFY(brightness.available());
+
+    QSignalSpy failSpy(&brightness, &Brightness::setBrightnessFailed);
+    brightness.setBrightness(75);
+    QTRY_VERIFY_WITH_TIMEOUT(logind.fakeSession.called, 2000);
+    QCOMPARE(logind.fakeSession.subsystem, QStringLiteral("backlight"));
+    QCOMPARE(logind.fakeSession.name, QStringLiteral("intel_backlight"));
+    QCOMPARE(logind.fakeSession.brightness, 750u);
+    QCOMPARE(failSpy.count(), 0);
+}
+
+void TestSystem::backlightSetBrightnessFailureSignal()
+{
+    LogindFixture logind;
+    if (!logind.ready())
+        QSKIP("session bus or fake login1 service is unavailable");
+
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(makeDevice(temp.path(), QStringLiteral("intel_backlight")));
+    QVERIFY(writeAttribute(temp.path(), QStringLiteral("intel_backlight"),
+                           QStringLiteral("max_brightness"), "1000\n"));
+    QVERIFY(writeAttribute(temp.path(), QStringLiteral("intel_backlight"),
+                           QStringLiteral("actual_brightness"), "500\n"));
+
+    ScopedBacklightRoot root(temp.path());
+    Brightness brightness;
+    QVERIFY(brightness.available());
+
+    logind.fakeSession.failNext = true;
+    QSignalSpy failSpy(&brightness, &Brightness::setBrightnessFailed);
+    brightness.setBrightness(60);
+    QTRY_COMPARE_WITH_TIMEOUT(failSpy.count(), 1, 2000);
+    QCOMPARE(failSpy.at(0).at(0).toInt(), 60);
+    QVERIFY(!failSpy.at(0).at(1).toString().isEmpty());
+}
 
 void TestSystem::logindInhibitor()
 {
@@ -847,7 +1020,7 @@ void TestSystem::logindInhibitor()
     QCOMPARE(inhibitor.fileDescriptor(), -1);
 
     inhibitor.setActive(true);
-    QCOMPARE(inhibitor.isActive(), true);
+    QTRY_COMPARE_WITH_TIMEOUT(inhibitor.isActive(), true, 2000);
     QCOMPARE(inhibitor.error(), QString());
     QVERIFY(inhibitor.fileDescriptor() >= 0);
     QCOMPARE(fixture.fake.what, QStringLiteral("idle:sleep"));
@@ -871,9 +1044,9 @@ void TestSystem::logindInhibitorFailure()
     fixture.fake.failNext = true;
     SystemInhibitor inhibitor;
     inhibitor.setActive(true);
+    QTRY_VERIFY_WITH_TIMEOUT(!inhibitor.error().isEmpty(), 2000);
     QCOMPARE(inhibitor.isActive(), false);
     QCOMPARE(inhibitor.fileDescriptor(), -1);
-    QVERIFY(!inhibitor.error().isEmpty());
 }
 
 void TestSystem::logindInhibitorAccessDeniedFallback()
@@ -885,7 +1058,7 @@ void TestSystem::logindInhibitorAccessDeniedFallback()
     fixture.fake.denySleep = true;
     SystemInhibitor inhibitor;
     inhibitor.setActive(true);
-    QCOMPARE(inhibitor.isActive(), true);
+    QTRY_COMPARE_WITH_TIMEOUT(inhibitor.isActive(), true, 2000);
     QCOMPARE(inhibitor.error(), QString());
     QVERIFY(inhibitor.fileDescriptor() >= 0);
     QCOMPARE(fixture.fake.what, QStringLiteral("idle"));
@@ -1065,6 +1238,275 @@ void TestSystem::backdropShapeOffscreenAndProperties()
     shape.setStrength(-0.2);
     QCOMPARE(shape.strength(), 0.0);
     QCOMPARE(strengthSpy.count(), 2);
+}
+
+namespace {
+
+class ScopedEnvVar
+{
+public:
+    ScopedEnvVar(const char *name, const QByteArray &value)
+        : m_name(name)
+        , m_hadOld(qEnvironmentVariableIsSet(name))
+        , m_old(qgetenv(name))
+    {
+        qputenv(m_name, value);
+    }
+
+    ~ScopedEnvVar()
+    {
+        if (m_hadOld)
+            qputenv(m_name, m_old);
+        else
+            qunsetenv(m_name);
+    }
+
+private:
+    const char *m_name;
+    bool m_hadOld;
+    QByteArray m_old;
+};
+
+QString readTextFile(const QString &path)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly))
+        return {};
+    return QString::fromUtf8(f.readAll());
+}
+
+} // namespace
+
+void TestSystem::networkHelpersIpv4AndRfkill()
+{
+    NetworkHelpers net;
+    QCOMPARE(net.ipv4Address(QStringLiteral("lo")), QString());
+    QCOMPARE(net.ipv4Address(QStringLiteral("lerp-nonexistent-iface-0")), QString());
+
+    const QString anyIpv4 = net.ipv4Address(QString());
+    if (!anyIpv4.isEmpty()) {
+        QVERIFY(!anyIpv4.startsWith(QLatin1String("127.")));
+    }
+
+    // Verify named lookup matches a live non-loopback IPv4 interface when present.
+    for (const QNetworkInterface &iface : QNetworkInterface::allInterfaces()) {
+        if (iface.flags().testFlag(QNetworkInterface::IsLoopBack))
+            continue;
+        for (const QNetworkAddressEntry &entry : iface.addressEntries()) {
+            const QHostAddress ip = entry.ip();
+            if (ip.protocol() == QAbstractSocket::IPv4Protocol && !ip.isLoopback()
+                && !ip.isLinkLocal()) {
+                QCOMPARE(net.ipv4Address(iface.name()), ip.toString());
+                break;
+            }
+        }
+    }
+
+    QTemporaryDir rfkillRoot;
+    QVERIFY(rfkillRoot.isValid());
+    QVERIFY(QDir().mkpath(rfkillRoot.filePath(QStringLiteral("rfkill0"))));
+    QVERIFY(QDir().mkpath(rfkillRoot.filePath(QStringLiteral("rfkill1"))));
+    QVERIFY(QDir().mkpath(rfkillRoot.filePath(QStringLiteral("rfkill2"))));
+
+    writeFile(rfkillRoot.filePath(QStringLiteral("rfkill0/type")), "wlan\n");
+    writeFile(rfkillRoot.filePath(QStringLiteral("rfkill0/soft")), "0\n");
+    writeFile(rfkillRoot.filePath(QStringLiteral("rfkill0/hard")), "0\n");
+
+    writeFile(rfkillRoot.filePath(QStringLiteral("rfkill1/type")), "bluetooth\n");
+    writeFile(rfkillRoot.filePath(QStringLiteral("rfkill1/soft")), "1\n");
+    writeFile(rfkillRoot.filePath(QStringLiteral("rfkill1/hard")), "0\n");
+
+    writeFile(rfkillRoot.filePath(QStringLiteral("rfkill2/type")), "wwan\n");
+    writeFile(rfkillRoot.filePath(QStringLiteral("rfkill2/soft")), "0\n");
+    writeFile(rfkillRoot.filePath(QStringLiteral("rfkill2/hard")), "1\n");
+
+    ScopedEnvVar envRoot("LERP_RFKILL_ROOT", rfkillRoot.path().toUtf8());
+    QCOMPARE(net.rfkillBlocked(QStringLiteral("wlan")), false);
+    QCOMPARE(net.rfkillBlocked(QStringLiteral("wifi")), false);
+    QCOMPARE(net.rfkillBlocked(QStringLiteral("bluetooth")), true);
+    QCOMPARE(net.rfkillBlocked(QStringLiteral("wwan")), true);
+    QCOMPARE(net.rfkillBlocked(QStringLiteral("all")), true);
+    QCOMPARE(net.rfkillBlocked(QString()), true);
+    QCOMPARE(net.rfkillBlocked(QStringLiteral("unknown-radio")), false);
+
+    // Verify setRfkillDevice writes exact packed rfkill_event payload.
+    const QString fakeDev = rfkillRoot.filePath(QStringLiteral("dev-rfkill"));
+    writeFile(fakeDev, QByteArray());
+    QVERIFY(NetworkHelpers::setRfkillDevice(QStringLiteral("wlan"), true, fakeDev));
+    QFile devFile(fakeDev);
+    QVERIFY(devFile.open(QIODevice::ReadOnly));
+    const QByteArray written = devFile.readAll();
+    devFile.close();
+    QCOMPARE(written.size(), static_cast<qsizetype>(sizeof(rfkill_event)));
+    rfkill_event ev{};
+    std::memcpy(&ev, written.constData(), sizeof(ev));
+    QCOMPARE(ev.idx, 0u);
+    QCOMPARE(ev.type, static_cast<__u8>(RFKILL_TYPE_WLAN));
+    QCOMPARE(ev.op, static_cast<__u8>(RFKILL_OP_CHANGE_ALL));
+    QCOMPARE(ev.soft, static_cast<__u8>(1));
+    QCOMPARE(ev.hard, static_cast<__u8>(0));
+
+    QVERIFY(!NetworkHelpers::setRfkillDevice(QStringLiteral("invalid"), true, fakeDev));
+    QVERIFY(!NetworkHelpers::setRfkillDevice(
+        QStringLiteral("all"), false, rfkillRoot.filePath(QStringLiteral("missing-dev"))));
+}
+
+void TestSystem::themeSyncAtomicIniPreservation()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString cfgDir = temp.filePath(QStringLiteral("config"));
+    const QString dataDir = temp.filePath(QStringLiteral("data"));
+    QVERIFY(QDir().mkpath(cfgDir + QStringLiteral("/gtk-3.0")));
+    QVERIFY(QDir().mkpath(cfgDir + QStringLiteral("/qt6ct")));
+    QVERIFY(QDir().mkpath(dataDir));
+
+    const QString gtk3Path = cfgDir + QStringLiteral("/gtk-3.0/settings.ini");
+    const QString gtk4Path = cfgDir + QStringLiteral("/gtk-4.0/settings.ini");
+    const QString qt6Path = cfgDir + QStringLiteral("/qt6ct/qt6ct.conf");
+    const QString qt5Path = cfgDir + QStringLiteral("/qt5ct/qt5ct.conf");
+
+    writeFile(gtk3Path,
+              "# user gtk3 config\n"
+              "[Settings]\n"
+              "gtk-cursor-theme-name=Adwaita\n"
+              "gtk-application-prefer-dark-theme=0\n"
+              "gtk-application-prefer-dark-theme=0\n"
+              "gtk-enable-animations=1\n"
+              "\n"
+              "[Other]\n"
+              "custom-key=keep-me\n");
+
+    writeFile(qt6Path,
+              "[Appearance]\n"
+              "style=Fusion\n"
+              "icon_theme=OldTheme\n"
+              "\n"
+              "[Fonts]\n"
+              "general=\"Inter,11,-1,5,400,0,0,0,0,0\"\n");
+
+    ScopedEnvVar envCfg("XDG_CONFIG_HOME", cfgDir.toUtf8());
+    ScopedEnvVar envData("XDG_DATA_HOME", dataDir.toUtf8());
+    ScopedEnvVar envSkip("LERP_SKIP_GSETTINGS", "1");
+
+    ThemeSync sync;
+    QVERIFY(sync.syncDesktopTheme(true, QString(), QStringLiteral("Papirus-Dark"), QString()));
+
+    const QString gtk3Dark = readTextFile(gtk3Path);
+    QVERIFY(gtk3Dark.contains(QLatin1String("# user gtk3 config\n")));
+    QVERIFY(gtk3Dark.contains(QLatin1String("gtk-cursor-theme-name=Adwaita\n")));
+    QVERIFY(gtk3Dark.contains(QLatin1String("gtk-enable-animations=1\n")));
+    QVERIFY(gtk3Dark.contains(QLatin1String("[Other]\ncustom-key=keep-me\n")));
+    QCOMPARE(gtk3Dark.count(QLatin1String("gtk-application-prefer-dark-theme=")), 1);
+    QVERIFY(gtk3Dark.contains(QLatin1String("gtk-application-prefer-dark-theme=1\n")));
+    QVERIFY(gtk3Dark.contains(QLatin1String("gtk-icon-theme-name=Papirus-Dark\n")));
+    QVERIFY(!gtk3Dark.contains(QLatin1String("gtk-theme-name=")));
+
+    const QString gtk4Dark = readTextFile(gtk4Path);
+    QVERIFY(gtk4Dark.contains(QLatin1String("[Settings]\n")));
+    QVERIFY(gtk4Dark.contains(QLatin1String("gtk-application-prefer-dark-theme=1\n")));
+    QVERIFY(gtk4Dark.contains(QLatin1String("gtk-icon-theme-name=Papirus-Dark\n")));
+
+    const QString qt6Dark = readTextFile(qt6Path);
+    QVERIFY(qt6Dark.contains(QLatin1String("style=Fusion\n")));
+    QVERIFY(qt6Dark.contains(QLatin1String("icon_theme=Papirus-Dark\n")));
+    QVERIFY(qt6Dark.contains(QLatin1String("[Fonts]\ngeneral=\"Inter,11,-1,5,400,0,0,0,0,0\"\n")));
+    QVERIFY(!QFileInfo::exists(qt5Path));
+
+    QVERIFY(sync.syncDesktopTheme(false, QStringLiteral("adw-gtk3"),
+                                  QStringLiteral("Papirus-Light"), QStringLiteral("Inter 11")));
+    const QString gtk3Light = readTextFile(gtk3Path);
+    QVERIFY(gtk3Light.contains(QLatin1String("gtk-application-prefer-dark-theme=0\n")));
+    QVERIFY(gtk3Light.contains(QLatin1String("gtk-theme-name=adw-gtk3\n")));
+    QVERIFY(gtk3Light.contains(QLatin1String("gtk-icon-theme-name=Papirus-Light\n")));
+    QVERIFY(gtk3Light.contains(QLatin1String("gtk-font-name=Inter 11\n")));
+    QVERIFY(gtk3Light.contains(QLatin1String("custom-key=keep-me\n")));
+
+    const QString gtk4Light = readTextFile(gtk4Path);
+    QVERIFY(gtk4Light.contains(QLatin1String("gtk-application-prefer-dark-theme=0\n")));
+    QVERIFY(gtk4Light.contains(QLatin1String("gtk-icon-theme-name=Papirus-Light\n")));
+    QVERIFY(gtk4Light.contains(QLatin1String("gtk-font-name=Inter 11\n")));
+    QVERIFY(!gtk4Light.contains(QLatin1String("gtk-theme-name=")));
+
+    // "hicolor" icon theme should be ignored so existing icon_theme stays intact.
+    QVERIFY(sync.syncDesktopTheme(false, QString(), QStringLiteral("hicolor"), QString()));
+    QVERIFY(readTextFile(qt6Path).contains(QLatin1String("icon_theme=Papirus-Light\n")));
+}
+
+void TestSystem::portalDialogsParsingAndDbus()
+{
+    bool ok = false;
+    QVariantMap okResults;
+    okResults.insert(QStringLiteral("uris"),
+                     QStringList{QStringLiteral("file:///tmp/my%20folder")});
+    QCOMPARE(PortalDialogs::localPathFromPortalResults(0, okResults, &ok),
+             QStringLiteral("/tmp/my folder"));
+    QVERIFY(ok);
+
+    QCOMPARE(PortalDialogs::localPathFromPortalResults(1, okResults, &ok), QString());
+    QVERIFY(!ok);
+
+    QCOMPARE(PortalDialogs::localPathFromPortalResults(0, QVariantMap(), &ok), QString());
+    QVERIFY(!ok);
+
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected())
+        QSKIP("session bus is unavailable");
+
+    const QString serviceName =
+        QStringLiteral("org.lerp.TestPortal.p%1").arg(QCoreApplication::applicationPid());
+    FakeFileChooserPortal fakePortal;
+    const bool objRegistered = bus.registerObject(
+        QStringLiteral("/org/freedesktop/portal/desktop"), &fakePortal,
+        QDBusConnection::ExportAllSlots);
+    const bool svcRegistered = objRegistered && bus.registerService(serviceName);
+    if (!svcRegistered) {
+        if (objRegistered)
+            bus.unregisterObject(QStringLiteral("/org/freedesktop/portal/desktop"));
+        QSKIP("could not register fake portal service on session bus");
+    }
+
+    auto cleanup = qScopeGuard([&]() {
+        bus.unregisterService(serviceName);
+        bus.unregisterObject(QStringLiteral("/org/freedesktop/portal/desktop"));
+    });
+
+    ScopedEnvVar envService("LERP_PORTAL_SERVICE", serviceName.toUtf8());
+
+    PortalDialogs dialogs;
+    QSignalSpy spy(&dialogs, &PortalDialogs::folderPicked);
+
+    fakePortal.nextResponse = 0;
+    fakePortal.nextUris = {QStringLiteral("file:///tmp/Picked%20Dir")};
+    const int req1 = dialogs.pickFolder(QStringLiteral("Select Folder"), QStringLiteral("/tmp"));
+    QVERIFY(req1 > 0);
+    QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 2000);
+    QCOMPARE(spy.at(0).at(0).toInt(), req1);
+    QCOMPARE(spy.at(0).at(1).toString(), QStringLiteral("/tmp/Picked Dir"));
+    QCOMPARE(spy.at(0).at(2).toBool(), true);
+    QCOMPARE(fakePortal.lastTitle, QStringLiteral("Select Folder"));
+    QCOMPARE(fakePortal.lastOptions.value(QStringLiteral("directory")).toBool(), true);
+    QCOMPARE(fakePortal.lastOptions.value(QStringLiteral("current_folder")).toByteArray(),
+             QByteArray("/tmp\0", 5));
+
+    spy.clear();
+    fakePortal.nextResponse = 1;
+    fakePortal.nextUris.clear();
+    const int req2 = dialogs.pickFolder(QStringLiteral("Cancel Folder"));
+    QVERIFY(req2 > req1);
+    QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 2000);
+    QCOMPARE(spy.at(0).at(0).toInt(), req2);
+    QCOMPARE(spy.at(0).at(1).toString(), QString());
+    QCOMPARE(spy.at(0).at(2).toBool(), false);
+
+    spy.clear();
+    fakePortal.failNext = true;
+    const int req3 = dialogs.pickFolder(QStringLiteral("Error Folder"));
+    QVERIFY(req3 > req2);
+    QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 2000);
+    QCOMPARE(spy.at(0).at(0).toInt(), req3);
+    QCOMPARE(spy.at(0).at(1).toString(), QString());
+    QCOMPARE(spy.at(0).at(2).toBool(), false);
 }
 
 QTEST_MAIN(TestSystem)

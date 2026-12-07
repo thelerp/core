@@ -1,15 +1,15 @@
 #pragma once
 
+#include <QByteArrayView>
 #include <QObject>
 #include <QString>
 #include <QtQml/qqmlregistration.h>
 
 class QFileSystemWatcher;
+class QSocketNotifier;
 class QTimer;
 
-// Read-only reporter for the laptop panel's sysfs backlight level.
-// Watches the backlight root and active device attributes via QFileSystemWatcher
-// (coalesced 50 ms) and also supports synchronous refresh().
+// Laptop panel sysfs backlight monitor with kernel netlink uevents and async logind D-Bus writes.
 class Brightness : public QObject
 {
     Q_OBJECT
@@ -23,6 +23,7 @@ class Brightness : public QObject
 
 public:
     explicit Brightness(QObject *parent = nullptr);
+    ~Brightness() override;
 
     bool available() const;
     QString device() const;
@@ -30,18 +31,28 @@ public:
     qreal value() const;
 
     Q_INVOKABLE void refresh();
+    Q_INVOKABLE void setBrightness(int percent);
+
+    bool isNetlinkActive() const { return m_netlinkFd >= 0; }
+    static bool isBacklightUevent(QByteArrayView payload);
 
 signals:
     void changed();
+    void setBrightnessFailed(int percent, const QString &error);
 
 private:
+    bool initNetlink();
+    void handleNetlinkReadable();
     void readBacklight();
-    void armWatch();
+    void armFallbackWatch();
 
-    QFileSystemWatcher *m_watcher = nullptr;
+    int m_netlinkFd = -1;
+    QSocketNotifier *m_netlinkNotifier = nullptr;
+    QFileSystemWatcher *m_fallbackWatcher = nullptr;
     QTimer *m_coalesce = nullptr;
 
     bool m_available = false;
     QString m_device;
     int m_percent = 0;
+    int m_maxBrightness = 0;
 };

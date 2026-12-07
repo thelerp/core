@@ -21,6 +21,12 @@ public:
         m_hadVariable = qEnvironmentVariableIsSet("XDG_CONFIG_HOME");
         m_oldValue = qgetenv("XDG_CONFIG_HOME");
         qputenv("XDG_CONFIG_HOME", m_dir.path().toLocal8Bit());
+        m_hadStateVariable = qEnvironmentVariableIsSet("XDG_STATE_HOME");
+        m_oldStateValue = qgetenv("XDG_STATE_HOME");
+        qputenv("XDG_STATE_HOME", m_stateDir.path().toLocal8Bit());
+        m_hadDBusService = qEnvironmentVariableIsSet("LERP_SETTINGS_DBUS_SERVICE");
+        m_oldDBusService = qgetenv("LERP_SETTINGS_DBUS_SERVICE");
+        qputenv("LERP_SETTINGS_DBUS_SERVICE", "none");
     }
 
     ~StoreFixture()
@@ -29,15 +35,25 @@ public:
             qputenv("XDG_CONFIG_HOME", m_oldValue);
         else
             qunsetenv("XDG_CONFIG_HOME");
+        if (m_hadStateVariable)
+            qputenv("XDG_STATE_HOME", m_oldStateValue);
+        else
+            qunsetenv("XDG_STATE_HOME");
+        if (m_hadDBusService)
+            qputenv("LERP_SETTINGS_DBUS_SERVICE", m_oldDBusService);
+        else
+            qunsetenv("LERP_SETTINGS_DBUS_SERVICE");
     }
 
     StoreFixture(const StoreFixture &) = delete;
     StoreFixture &operator=(const StoreFixture &) = delete;
 
-    bool isValid() const { return m_dir.isValid(); }
+    bool isValid() const { return m_dir.isValid() && m_stateDir.isValid(); }
     QString root() const { return m_dir.path(); }
     QString shellDir() const { return root() + QStringLiteral("/lerp"); }
     QString configPath() const { return shellDir() + QStringLiteral("/config.json"); }
+    QString stateRoot() const { return m_stateDir.path(); }
+    QString statePath() const { return stateRoot() + QStringLiteral("/lerp/state.json"); }
 
     QString monitorPath(const QString &name) const
     {
@@ -84,8 +100,13 @@ public:
 
 private:
     QTemporaryDir m_dir;
+    QTemporaryDir m_stateDir;
     QByteArray m_oldValue;
     bool m_hadVariable = false;
+    QByteArray m_oldStateValue;
+    bool m_hadStateVariable = false;
+    QByteArray m_oldDBusService;
+    bool m_hadDBusService = false;
 };
 
 inline QString variantTypeName(const QVariant &value)

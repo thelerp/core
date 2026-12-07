@@ -59,7 +59,7 @@ void TestSettingsFile::saveNowIsAtomicAndReadable()
 
     SettingsFile file(fixture.configPath());
     const QJsonObject object = {
-        {QStringLiteral("_version"), 4},
+        {QStringLiteral("_version"), 1},
         {QStringLiteral("bar"),
          QJsonObject{{QStringLiteral("barHeight"), 30}}},
     };
@@ -85,10 +85,10 @@ void TestSettingsFile::debounceWritesOnce()
     file.setDebounceInterval(40);
     QSignalSpy saved(&file, &SettingsFile::saveFinished);
 
-    const QJsonObject first = {{QStringLiteral("_version"), 4},
+    const QJsonObject first = {{QStringLiteral("_version"), 1},
                                {QStringLiteral("bar"),
                                 QJsonObject{{QStringLiteral("barHeight"), 30}}}};
-    const QJsonObject second = {{QStringLiteral("_version"), 4},
+    const QJsonObject second = {{QStringLiteral("_version"), 1},
                                 {QStringLiteral("bar"),
                                  QJsonObject{{QStringLiteral("barHeight"), 31}}}};
     file.scheduleSave(first);
@@ -109,7 +109,7 @@ void TestSettingsFile::flushWritesImmediately()
     SettingsFile file(fixture.configPath());
     file.setDebounceInterval(60000);
     const QJsonObject object = {
-        {QStringLiteral("_version"), 4},
+        {QStringLiteral("_version"), 1},
         {QStringLiteral("widgets"),
          QJsonObject{{QStringLiteral("widgetScale"), 1.2}}},
     };
@@ -125,13 +125,13 @@ void TestSettingsFile::externalChangeIsObserved()
     StoreFixture fixture;
     QVERIFY(fixture.isValid());
     QVERIFY(StoreFixture::writeJson(fixture.configPath(),
-                                    QJsonObject{{QStringLiteral("_version"), 4}}));
+                                    QJsonObject{{QStringLiteral("_version"), 1}}));
 
     SettingsFile file(fixture.configPath());
     QSignalSpy changed(&file, &SettingsFile::externalChange);
     QVERIFY(StoreFixture::writeJson(
         fixture.configPath(),
-        QJsonObject{{QStringLiteral("_version"), 4},
+        QJsonObject{{QStringLiteral("_version"), 1},
                     {QStringLiteral("bar"),
                      QJsonObject{{QStringLiteral("barHeight"), 33}}}}));
 
@@ -145,10 +145,10 @@ void TestSettingsFile::ownAtomicWriteIsIgnored()
 
     SettingsFile file(fixture.configPath());
     QVERIFY(StoreFixture::writeJson(fixture.configPath(),
-                                    QJsonObject{{QStringLiteral("_version"), 4}}));
+                                    QJsonObject{{QStringLiteral("_version"), 1}}));
     QSignalSpy changed(&file, &SettingsFile::externalChange);
 
-    const QJsonObject object = {{QStringLiteral("_version"), 4},
+    const QJsonObject object = {{QStringLiteral("_version"), 1},
                                 {QStringLiteral("bar"),
                                  QJsonObject{{QStringLiteral("barHeight"), 34}}}};
     QString error;

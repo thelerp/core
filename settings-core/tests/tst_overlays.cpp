@@ -59,7 +59,7 @@ void TestOverlays::malformedSectionIsNotOverwritten()
 {
     StoreFixture fixture;
     QVERIFY(fixture.isValid());
-    const QJsonObject original = {{QStringLiteral("_version"), 4},
+    const QJsonObject original = {{QStringLiteral("_version"), 1},
                                   {QStringLiteral("dock"), QStringLiteral("user data")}};
     QVERIFY(StoreFixture::writeJson(fixture.monitorPath(QStringLiteral("DP-1")), original));
     SettingsStore store;
@@ -189,7 +189,7 @@ void TestOverlays::overlayPersists()
 
     const QJsonObject saved =
         StoreFixture::readJson(fixture.monitorPath(QStringLiteral("DP-1")));
-    QCOMPARE(saved.value(QStringLiteral("_version")).toInt(), 4);
+    QCOMPARE(saved.value(QStringLiteral("_version")).toInt(), 1);
     QCOMPARE(saved.value(QStringLiteral("dock"))
                  .toObject()
                  .value(QStringLiteral("iconSize"))
@@ -231,9 +231,14 @@ void TestOverlays::globalOnlyListsMatchPolicy()
 
     const QStringList barKeys = store.globalOnly(QStringLiteral("bar"));
     QVERIFY(barKeys.contains(QStringLiteral("accent")));
-    QVERIFY(barKeys.contains(QStringLiteral("idleLockMinutes")));
     QVERIFY(!barKeys.contains(QStringLiteral("barHeight")));
     QVERIFY(!barKeys.contains(QStringLiteral("barEnabled")));
+
+    QVERIFY(store.globalOnly(QStringLiteral("input")).contains(QStringLiteral("kbRepeatRate")));
+    QVERIFY(store.globalOnly(QStringLiteral("power")).contains(QStringLiteral("idleLockMinutes")));
+    QVERIFY(store.globalOnly(QStringLiteral("notifications")).contains(QStringLiteral("notifDnd")));
+    QVERIFY(store.globalOnly(QStringLiteral("spotlight")).contains(QStringLiteral("spotlightApps")));
+    QVERIFY(store.globalOnly(QStringLiteral("system")).contains(QStringLiteral("gamingMode")));
 
     QVERIFY(store.globalOnly(QStringLiteral("nope")).isEmpty());
 }
@@ -286,7 +291,7 @@ void TestOverlays::overlayKeepsOtherSections()
     StoreFixture fixture;
     QVERIFY(fixture.isValid());
     const QJsonObject raw = {
-        {QStringLiteral("_version"), 4},
+        {QStringLiteral("_version"), 1},
         {QStringLiteral("dock"),
          QJsonObject{{QStringLiteral("iconSize"), 44}}},
         {QStringLiteral("futureSection"),

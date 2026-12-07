@@ -1,5 +1,6 @@
 {
   "_comment": "Validation rules layered over defaults.json. Types are inferred from the defaults; this file adds ranges, enums and per-monitor policy. Unknown keys are preserved in a quarantine map, not dropped.",
+  "schemaVersion": 1,
   "sections": {
     "appearance": {
       "globalOnly": true,
@@ -123,74 +124,9 @@
         "wpPairLight",
         "wpPairDark",
         "use24h",
-        "language",
         "weekStartsMonday",
-        "notificationsEnabled",
-        "notifDnd",
-        "terminal",
-        "launcher",
-        "filesCmd",
-        "clipboardCmd",
-        "appUsage",
-        "spotlightApps",
-        "spotlightFiles",
-        "spotlightCalc",
-        "spotlightActions",
-        "spotlightWindows",
-        "spotlightWeb",
-        "clipHistory",
-        "clipAutoPaste",
-        "emojiRecent",
-        "screenshotDir",
-        "screenshotSave",
-        "screenshotClipboard",
-        "screenshotNotify",
-        "nightTemp",
-        "nightOn",
-        "keepAwake",
-        "uiSounds",
-        "gamingMode",
-        "gamingAuto",
-        "lockArtBackground",
-        "lockClockStyle",
-        "lockClockFont",
-        "lockClockWeight",
-        "lockClockMaterial",
-        "lockClockIntensity",
-        "lockClockTint",
-        "lockClockDate",
         "autoContrast",
-        "highContrast",
-        "idleLockMinutes",
-        "idleBlankMinutes",
-        "idleSuspendMinutes",
-        "kbRepeatRate",
-        "kbRepeatDelay",
-        "mouseSens",
-        "mouseNatural",
-        "tpNatural",
-        "tpTap",
-        "tpDwt",
-        "tpScroll",
-        "tpClickfinger",
-        "tpTapAndDrag",
-        "tpDragLock",
-        "tpThreeFingerDrag",
-        "tpDisableOnMouse",
-        "tpSwipeDistance",
-        "tpSwipeInvert",
-        "tpThreeFingerTap",
-        "tpGestureSpaces",
-        "tpGestureMissionControl",
-        "tpGestureAppExpose",
-        "tpGestureSwitcher",
-        "tpGestureVolume",
-        "tpGestureAppsGrid",
-        "tpGestureShowDesktop",
-        "tpGestureNotifications",
-        "recordDir",
-        "recordAllOutputs",
-        "centerNewWindows"
+        "highContrast"
       ],
       "fields": {
         "profile": {
@@ -213,7 +149,10 @@
           ]
         },
         "barBackgroundMode": {
-          "enum": ["transparent", "solid"]
+          "enum": [
+            "transparent",
+            "solid"
+          ]
         },
         "barLogoMode": {
           "enum": [
@@ -230,35 +169,6 @@
             "dynamic"
           ]
         },
-        "lockClockStyle": {
-          "enum": [
-            "glass",
-            "classic",
-            "serif",
-            "liquid",
-            "thin",
-            "custom"
-          ]
-        },
-        "lockClockFont": {
-          "enum": [
-            "rounded",
-            "serif",
-            "inter"
-          ]
-        },
-        "lockClockMaterial": {
-          "enum": [
-            "solid",
-            "glass"
-          ]
-        },
-        "lockClockDate": {
-          "enum": [
-            "long",
-            "short"
-          ]
-        },
         "barHeight": {
           "type": "number",
           "min": 18,
@@ -268,37 +178,12 @@
           "type": "number",
           "min": 0.5,
           "max": 1.25
-        },
-        "nightTemp": {
-          "type": "number",
-          "min": 2500,
-          "max": 6000
-        },
-        "lockClockWeight": {
-          "type": "number",
-          "min": 100,
-          "max": 1000
-        },
-        "lockClockIntensity": {
-          "type": "number",
-          "min": 0,
-          "max": 1
-        },
-        "idleLockMinutes": {
-          "type": "number",
-          "min": 0,
-          "max": 1440
-        },
-        "idleBlankMinutes": {
-          "type": "number",
-          "min": 0,
-          "max": 1440
-        },
-        "idleSuspendMinutes": {
-          "type": "number",
-          "min": 0,
-          "max": 1440
-        },
+        }
+      }
+    },
+    "input": {
+      "globalOnly": true,
+      "fields": {
         "kbRepeatRate": {
           "type": "number",
           "min": 10,
@@ -374,6 +259,83 @@
         },
         "tpGestureNotifications": {
           "type": "bool"
+        }
+      }
+    },
+    "power": {
+      "globalOnly": true,
+      "fields": {
+        "idleLockMinutes": {
+          "type": "number",
+          "min": 0,
+          "max": 1440
+        },
+        "idleBlankMinutes": {
+          "type": "number",
+          "min": 0,
+          "max": 1440
+        },
+        "idleSuspendMinutes": {
+          "type": "number",
+          "min": 0,
+          "max": 1440
+        },
+        "lockClockStyle": {
+          "enum": [
+            "glass",
+            "classic",
+            "serif",
+            "liquid",
+            "thin",
+            "custom"
+          ]
+        },
+        "lockClockFont": {
+          "enum": [
+            "rounded",
+            "serif",
+            "inter"
+          ]
+        },
+        "lockClockWeight": {
+          "type": "number",
+          "min": 100,
+          "max": 1000
+        },
+        "lockClockMaterial": {
+          "enum": [
+            "solid",
+            "glass"
+          ]
+        },
+        "lockClockIntensity": {
+          "type": "number",
+          "min": 0,
+          "max": 1
+        },
+        "lockClockDate": {
+          "enum": [
+            "long",
+            "short"
+          ]
+        }
+      }
+    },
+    "notifications": {
+      "globalOnly": true,
+      "fields": {}
+    },
+    "spotlight": {
+      "globalOnly": true,
+      "fields": {}
+    },
+    "system": {
+      "globalOnly": true,
+      "fields": {
+        "nightTemp": {
+          "type": "number",
+          "min": 2500,
+          "max": 6000
         },
         "recordAudio": {
           "type": "bool"
@@ -396,21 +358,9 @@
       "globalOnly": false,
       "globalOnlyKeys": [
         "settingsEnabled",
-        "darkMode",
-        "appearanceMode",
-        "accent",
-        "fontFamily",
-        "wallpaperPath",
         "monitor"
       ],
       "fields": {
-        "appearanceMode": {
-          "enum": [
-            "light",
-            "dark",
-            "auto"
-          ]
-        },
         "hideMode": {
           "enum": [
             "smart",

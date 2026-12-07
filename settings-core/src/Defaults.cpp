@@ -29,7 +29,7 @@ Defaults::Defaults()
     }
 
     const QJsonObject root = document.object();
-    m_schemaVersion = root.value(QStringLiteral("schemaVersion")).toInt(4);
+    m_schemaVersion = root.value(QStringLiteral("schemaVersion")).toInt(1);
     const QJsonObject defaults = root.value(QStringLiteral("defaults")).toObject();
     for (auto it = defaults.begin(); it != defaults.end(); ++it)
         m_sections.insert(it.key(), it.value().toObject().toVariantMap());

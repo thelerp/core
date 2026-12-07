@@ -36,11 +36,14 @@ signals:
     void errorChanged();
 
 private:
-    bool acquire();
+    void acquire();
+    void sendInhibit(const QString &whatLocks, quint64 requestId, bool allowFallback);
     void drop();
     void fail(const QString &message);
 
     bool m_active = false;
+    bool m_desiredActive = false;
+    quint64 m_requestId = 0;
     QString m_error;
     QDBusUnixFileDescriptor m_fd;
 };
