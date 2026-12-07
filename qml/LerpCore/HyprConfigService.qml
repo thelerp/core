@@ -57,7 +57,7 @@ Scope {
             + ", clickfinger_behavior = " + b(tpClickfinger)
             + ", disable_while_typing = " + b(tpDwt)
             + ", scroll_factor = " + tpScroll.toFixed(2);
-        var forkOpt = "pcall(hl.config, { input = { touchpad = { disable_on_external_mouse = " + b(tpDisableOnMouse) + " } } }); ";
+        var forkOpt = "if hl.get_config and hl.get_config('input.touchpad.disable_on_external_mouse') ~= nil then hl.config({ input = { touchpad = { disable_on_external_mouse = " + b(tpDisableOnMouse) + " } } }) end; ";
 
         var tapMode = (tpThreeFingerTap === "spotlight" || tpThreeFingerTap === "off") ? tpThreeFingerTap : "middle";
         var gesturesCall = "if _G.lerp_apply_gestures then _G.lerp_apply_gestures({"
