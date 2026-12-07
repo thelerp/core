@@ -46,19 +46,45 @@ else
 fi
 printf 'flatpak_count=%s\n' "$fp_count"
 
+lerp_ver=""
+ver_file="${XDG_CONFIG_HOME:-${HOME:-}/.config}/quickshell/Lerp/VERSION"
+[ -r "$ver_file" ] && lerp_ver=$(head -n 1 "$ver_file" | tr -d '[:space:]')
+printf 'lerp_version=%s\n' "$lerp_ver"
+
+state_home="${XDG_STATE_HOME:-${HOME:-}/.local/state}"
+lerp_up=""
+if [ -f "$state_home/lerp/ledger.json" ]; then
+    lerp_up=$(command -v lerp-up 2>/dev/null || true)
+    if [ -z "$lerp_up" ]; then
+        for cand in "${XDG_BIN_HOME:-${HOME:-}/.local/bin}/lerp-up" /usr/local/bin/lerp-up /usr/bin/lerp-up /opt/lerp/current/bin/lerp-up; do
+            [ -x "$cand" ] && { lerp_up="$cand"; break; }
+        done
+    fi
+fi
+
 lerp_bin=$(command -v lerp-update 2>/dev/null || true)
 if [ -z "$lerp_bin" ]; then
     cand="${XDG_BIN_HOME:-${HOME:-}/.local/bin}/lerp-update"
     [ -x "$cand" ] && lerp_bin="$cand"
 fi
-if [ -n "$lerp_bin" ]; then
+
+if [ -n "$lerp_up" ]; then
+    lerp_out=$(timeout 20 "$lerp_up" update --dry-run 2>&1 || { [ $? -ne 124 ] || echo 'error: timed out'; })
+    lerp_last=$(printf '%s\n' "$lerp_out" | grep -v '^[[:space:]]*$' | tail -n 1)
+    lerp_behind=0
+    case "$lerp_out" in
+        *"up to date"*|*"already current"*|*"no update"*) lerp_behind=0 ;;
+        *update*|*upgrade*|*behind*|*available*|*"->"*) lerp_behind=1 ;;
+    esac
+    printf 'lerp_available=1\nlerp_mode=release\nlerp_status=%s\nlerp_behind=%s\n' "$lerp_last" "$lerp_behind"
+elif [ -n "$lerp_bin" ]; then
     lerp_out=$(timeout 20 "$lerp_bin" --check 2>&1 || { [ $? -ne 124 ] || echo 'error: timed out'; })
-    lerp_last=$(printf '%s\n' "$lerp_out" | tail -n 1)
+    lerp_last=$(printf '%s\n' "$lerp_out" | grep -v '^[[:space:]]*$' | tail -n 1)
     lerp_behind=0
     case "$lerp_out" in *behind*|*update*available*|*commit*behind*) lerp_behind=1 ;; esac
-    printf 'lerp_available=1\nlerp_status=%s\nlerp_behind=%s\n' "$lerp_last" "$lerp_behind"
+    printf 'lerp_available=1\nlerp_mode=checkout\nlerp_status=%s\nlerp_behind=%s\n' "$lerp_last" "$lerp_behind"
 else
-    printf 'lerp_available=0\nlerp_status=lerp-update helper not found\nlerp_behind=0\n'
+    printf 'lerp_available=0\nlerp_mode=none\nlerp_status=No Lerp updater found\nlerp_behind=0\n'
 fi
 
 auto_unit=""; auto_enabled=0; systemd_ok=0
