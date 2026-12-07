@@ -15,6 +15,8 @@ Scope {
     readonly property var userHidden: Settings.titlebars ? (Settings.titlebars.hidden || []) : []
     readonly property var userForced: Settings.titlebars ? (Settings.titlebars.forced || []) : []
     readonly property int buttonStyle: Settings.appearance && Settings.appearance.trafficLights === "flat" ? 1 : 0
+    readonly property bool darkMode: AppearanceService.darkMode
+    readonly property string barColor: darkMode ? "rgba(1c1c1cff)" : "rgba(f5f5f5ff)"
     readonly property string hiddenPath: Paths.config("lerp/titlebars-hidden")
     readonly property string forcedPath: Paths.config("lerp/titlebars-forced")
 
@@ -34,6 +36,7 @@ Scope {
     onUserHiddenChanged: root.applySoon()
     onUserForcedChanged: root.applySoon()
     onButtonStyleChanged: root.applySoon()
+    onDarkModeChanged: root.applySoon()
 
     Connections {
         target: Settings
@@ -56,7 +59,8 @@ Scope {
         var hidden = root.userHidden.join(",")
         var forced = root.userForced.join(",")
         var style = root.buttonsStyle()
-        var sig = hidden + "\n" + forced + "\n" + style
+        var color = root.barColor
+        var sig = hidden + "\n" + forced + "\n" + style + "\n" + color
         if (sig === root.appliedSig) {
             root.retryNeeded = false
             return
@@ -68,7 +72,7 @@ Scope {
         var requests = [
             'eval hl.plugin.hyprdecor.hidden_for("' + luaEscape(hidden) + '")',
             'eval hl.plugin.hyprdecor.forced_for("' + luaEscape(forced) + '")',
-            "eval hl.config({ plugin = { hyprdecor = { buttons_style = " + style + " } } })"
+            'eval hl.config({ plugin = { hyprdecor = { buttons_style = ' + style + ', bar_color = "' + color + '" } } })'
         ]
         for (var i = 0; i < requests.length; i++) {
             if (HyprlandRequest.request(Hyprland.requestSocketPath, requests[i]) !== "ok") {

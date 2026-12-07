@@ -34,19 +34,60 @@ Scope {
         function onActiveToplevelChanged() { root.track(); }
     }
 
-    // The focused window first, then the most recently used, then the rest.
+    function hyprToplevelFor(win) {
+        if (!win || !Hyprland.toplevels || !Hyprland.toplevels.values)
+            return null;
+        var windows = Hyprland.toplevels.values;
+        for (var i = 0; i < windows.length; i++) {
+            if (windows[i] && windows[i].wayland === win)
+                return windows[i];
+        }
+        return null;
+    }
+
+    function rawWorkspaceId(workspace) {
+        return workspace && workspace.id !== undefined && workspace.id !== 0 ? workspace.id : 0;
+    }
+
+    function windowWorkspace(win) {
+        if (!win)
+            return 0;
+        var ht = hyprToplevelFor(win);
+        if (ht)
+            return rawWorkspaceId(ht.workspace) || rawWorkspaceId((ht.lastIpcObject || {}).workspace);
+        return rawWorkspaceId(win.workspace) || rawWorkspaceId((win.lastIpcObject || {}).workspace);
+    }
+
+    function currentWorkspaceId() {
+        var fw = Hyprland.focusedWorkspace;
+        if (fw && fw.id !== undefined && fw.id !== 0)
+            return fw.id;
+        return windowWorkspace(ToplevelManager.activeToplevel);
+    }
+
+    // The focused window first, then the most recently used, then the rest on the active workspace.
     function windowOrder() {
+        var curWs = currentWorkspaceId();
         var all = [];
         var source = ToplevelManager.toplevels.values;
-        for (var i = 0; i < source.length; i++)
-            all.push(source[i]);
+        for (var i = 0; i < source.length; i++) {
+            var win = source[i];
+            if (!win)
+                continue;
+            if (curWs !== 0) {
+                var ws = windowWorkspace(win);
+                if (ws !== 0 && ws !== curWs)
+                    continue;
+            }
+            all.push(win);
+        }
 
         var candidates = [ToplevelManager.activeToplevel].concat(swMru, all);
         var order = [];
         for (var c = 0; c < candidates.length; c++) {
-            var win = candidates[c];
-            if (win && all.indexOf(win) >= 0 && order.indexOf(win) < 0)
-                order.push(win);
+            var cand = candidates[c];
+            if (cand && all.indexOf(cand) >= 0 && order.indexOf(cand) < 0)
+                order.push(cand);
         }
         return order;
     }
@@ -123,17 +164,28 @@ Scope {
 
         var cls = (app.cls || app.appId || "").toLowerCase();
         var title = app.win.title || "";
+        var curWs = currentWorkspaceId();
         var sameClass = null;
+        var sameWsClass = null;
+        var otherWsTitle = null;
         for (var j = 0; j < windows.length; j++) {
             var info = windows[j].lastIpcObject || {};
             if (String(info["class"] || "").toLowerCase() !== cls)
                 continue;
-            if (String(info.title || "") === title)
-                return windows[j];
+            var wWs = rawWorkspaceId(windows[j].workspace) || rawWorkspaceId(info.workspace);
+            var onCur = curWs !== 0 && wWs === curWs;
+            if (String(info.title || "") === title) {
+                if (onCur || curWs === 0)
+                    return windows[j];
+                if (!otherWsTitle)
+                    otherWsTitle = windows[j];
+            }
+            if (onCur && !sameWsClass)
+                sameWsClass = windows[j];
             if (!sameClass)
                 sameClass = windows[j];
         }
-        return sameClass;
+        return sameWsClass || otherWsTitle || sameClass;
     }
 
     // Focus the selected app and close the switcher.
