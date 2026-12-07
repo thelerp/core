@@ -10,9 +10,27 @@
 #include <QStringList>
 
 #include <cstdio>
+#include <cstdlib>
 #include <utility>
 
 namespace {
+
+void quietQtMessageHandler(QtMsgType type, const QMessageLogContext &, const QString &msg)
+{
+    if (type == QtFatalMsg) {
+        std::fprintf(stderr, "lerp-icon-cache: fatal: %s\n", qPrintable(msg));
+        std::abort();
+    }
+    // Drop noisy painter/font warnings from malformed icon SVGs.
+    if (type == QtWarningMsg
+        && (msg.startsWith(QLatin1String("QFont::setPixelSize:"))
+            || msg.startsWith(QLatin1String("QPainter::")))) {
+        return;
+    }
+    if (type == QtCriticalMsg) {
+        std::fprintf(stderr, "lerp-icon-cache: %s\n", qPrintable(msg));
+    }
+}
 
 struct Job
 {
@@ -37,6 +55,7 @@ int main(int argc, char **argv)
     if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM"))
         qputenv("QT_QPA_PLATFORM", "offscreen");
     qputenv("QT_LOGGING_RULES", "qt.qpa.*=false;qt.svg*=false");
+    qInstallMessageHandler(quietQtMessageHandler);
 
     QGuiApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("lerp-icon-cache"));
