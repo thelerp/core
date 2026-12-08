@@ -2,8 +2,10 @@
 #include "BackdropShape.h"
 #include "Brightness.h"
 #include "CapsLock.h"
+#include "ClipboardBridge.h"
 #include "GSettingsBridge.h"
 #include "HyprlandRequest.h"
+#include "ImeBridge.h"
 #include "NetworkBridge.h"
 #include "NetworkHelpers.h"
 #include "PortalDialogs.h"
@@ -13,7 +15,9 @@
 #include "SystemInhibitor.h"
 #include "SystemdBridge.h"
 #include "ThemeSync.h"
+#include "UDisks2Bridge.h"
 
+#include <QDBusAbstractAdaptor>
 #include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusContext>
@@ -27,10 +31,15 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QMutex>
 #include <QNetworkInterface>
+#include <QProcess>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
@@ -541,6 +550,318 @@ public slots:
     }
 };
 
+using TestUDisksInterfaceMap = QMap<QString, QVariantMap>;
+using TestUDisksManagedObjectsMap = QMap<QDBusObjectPath, TestUDisksInterfaceMap>;
+Q_DECLARE_METATYPE(TestUDisksInterfaceMap)
+Q_DECLARE_METATYPE(TestUDisksManagedObjectsMap)
+
+class MockUDisksObjectManager : public QObject, protected QDBusContext
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.DBus.ObjectManager")
+
+public:
+    TestUDisksManagedObjectsMap objects;
+    int getCalls = 0;
+
+public slots:
+    TestUDisksManagedObjectsMap GetManagedObjects()
+    {
+        ++getCalls;
+        return objects;
+    }
+};
+
+class MockUDisksFilesystem : public QObject, protected QDBusContext
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.UDisks2.Filesystem")
+
+public:
+    QString mountPointResult = QStringLiteral("/run/media/test/MyUSB");
+    int mountCalls = 0;
+    QVariantMap lastMountOptions;
+    bool lastMountPolkit = false;
+
+    int unmountCalls = 0;
+    QVariantMap lastUnmountOptions;
+    bool lastUnmountPolkit = false;
+
+public slots:
+    QString Mount(const QVariantMap &options)
+    {
+        ++mountCalls;
+        lastMountOptions = options;
+        lastMountPolkit = message().isInteractiveAuthorizationAllowed();
+        return mountPointResult;
+    }
+
+    void Unmount(const QVariantMap &options)
+    {
+        ++unmountCalls;
+        lastUnmountOptions = options;
+        lastUnmountPolkit = message().isInteractiveAuthorizationAllowed();
+    }
+};
+
+class MockUDisksEncrypted : public QObject, protected QDBusContext
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.UDisks2.Encrypted")
+
+public:
+    QString cleartextPath = QStringLiteral("/org/freedesktop/UDisks2/block_devices/dm_0");
+    int unlockCalls = 0;
+    QString lastPassphrase;
+    bool lastUnlockPolkit = false;
+
+    int lockCalls = 0;
+    bool lastLockPolkit = false;
+
+public slots:
+    QDBusObjectPath Unlock(const QString &passphrase, const QVariantMap &options)
+    {
+        Q_UNUSED(options)
+        ++unlockCalls;
+        lastPassphrase = passphrase;
+        lastUnlockPolkit = message().isInteractiveAuthorizationAllowed();
+        return QDBusObjectPath(cleartextPath);
+    }
+
+    void Lock(const QVariantMap &options)
+    {
+        Q_UNUSED(options)
+        ++lockCalls;
+        lastLockPolkit = message().isInteractiveAuthorizationAllowed();
+    }
+};
+
+class MockUDisksDrive : public QObject, protected QDBusContext
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.UDisks2.Drive")
+
+public:
+    int ejectCalls = 0;
+    bool lastEjectPolkit = false;
+
+    int powerOffCalls = 0;
+    bool lastPowerOffPolkit = false;
+
+public slots:
+    void Eject(const QVariantMap &options)
+    {
+        Q_UNUSED(options)
+        ++ejectCalls;
+        lastEjectPolkit = message().isInteractiveAuthorizationAllowed();
+    }
+
+    void PowerOff(const QVariantMap &options)
+    {
+        Q_UNUSED(options)
+        ++powerOffCalls;
+        lastPowerOffPolkit = message().isInteractiveAuthorizationAllowed();
+    }
+};
+
+class MockNmManager : public QObject, protected QDBusContext
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.NetworkManager")
+
+public:
+    QList<QDBusObjectPath> devices;
+    int addAndActivateCalls = 0;
+    QMap<QString, QVariantMap> lastAddedSettings;
+    QString lastDevicePath;
+    QString lastSpecificObject;
+    bool lastAddAndActivatePolkit = false;
+
+public slots:
+    QList<QDBusObjectPath> GetDevices() const
+    {
+        return devices;
+    }
+
+    QDBusObjectPath AddAndActivateConnection(const QMap<QString, QVariantMap> &settings,
+                                             const QDBusObjectPath &device,
+                                             const QDBusObjectPath &specificObject)
+    {
+        ++addAndActivateCalls;
+        lastAddedSettings = settings;
+        lastDevicePath = device.path();
+        lastSpecificObject = specificObject.path();
+        lastAddAndActivatePolkit = message().isInteractiveAuthorizationAllowed();
+        return QDBusObjectPath(QStringLiteral("/org/freedesktop/NetworkManager/ActiveConnection/9"));
+    }
+};
+
+class MockNmWifiDevice : public QObject, protected QDBusContext
+{
+    Q_OBJECT
+
+public:
+    quint32 deviceType = 2u;
+    QString iface = QStringLiteral("wlan0");
+    QString hwAddress = QStringLiteral("AA:BB:CC:DD:EE:01");
+    bool autoconnect = true;
+    quint32 state = 100u;
+    QDBusObjectPath activeConnection = QDBusObjectPath(QStringLiteral("/"));
+
+    QString permHwAddress = QStringLiteral("AA:BB:CC:DD:EE:01");
+    quint32 bitrate = 866000u;
+    QDBusObjectPath activeAccessPoint = QDBusObjectPath(QStringLiteral("/"));
+    QList<QDBusObjectPath> accessPoints;
+
+    int scanCalls = 0;
+    bool lastScanPolkit = false;
+    QVariantMap lastScanOptions;
+    QString scanErrorName;
+    QString scanErrorMessage;
+
+    bool currentCallPolkit() const
+    {
+        return message().isInteractiveAuthorizationAllowed();
+    }
+
+    void replyScanError(const QString &name, const QString &msg) const
+    {
+        sendErrorReply(name, msg);
+    }
+};
+
+class MockNmDeviceAdaptor : public QDBusAbstractAdaptor
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.NetworkManager.Device")
+    Q_PROPERTY(quint32 DeviceType READ deviceType)
+    Q_PROPERTY(QString Interface READ interface)
+    Q_PROPERTY(QString HwAddress READ hwAddress)
+    Q_PROPERTY(bool Autoconnect READ autoconnect)
+    Q_PROPERTY(quint32 State READ state)
+    Q_PROPERTY(QDBusObjectPath ActiveConnection READ activeConnection)
+
+public:
+    explicit MockNmDeviceAdaptor(MockNmWifiDevice *parent)
+        : QDBusAbstractAdaptor(parent)
+        , m_dev(parent)
+    {
+    }
+
+    quint32 deviceType() const { return m_dev->deviceType; }
+    QString interface() const { return m_dev->iface; }
+    QString hwAddress() const { return m_dev->hwAddress; }
+    bool autoconnect() const { return m_dev->autoconnect; }
+    quint32 state() const { return m_dev->state; }
+    QDBusObjectPath activeConnection() const { return m_dev->activeConnection; }
+
+private:
+    MockNmWifiDevice *m_dev = nullptr;
+};
+
+class MockNmWirelessAdaptor : public QDBusAbstractAdaptor
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.NetworkManager.Device.Wireless")
+    Q_PROPERTY(QString PermHwAddress READ permHwAddress)
+    Q_PROPERTY(quint32 Bitrate READ bitrate)
+    Q_PROPERTY(QDBusObjectPath ActiveAccessPoint READ activeAccessPoint)
+
+public:
+    explicit MockNmWirelessAdaptor(MockNmWifiDevice *parent)
+        : QDBusAbstractAdaptor(parent)
+        , m_dev(parent)
+    {
+    }
+
+    QString permHwAddress() const { return m_dev->permHwAddress; }
+    quint32 bitrate() const { return m_dev->bitrate; }
+    QDBusObjectPath activeAccessPoint() const { return m_dev->activeAccessPoint; }
+
+public slots:
+    QList<QDBusObjectPath> GetAllAccessPoints() const
+    {
+        return m_dev->accessPoints;
+    }
+
+    void RequestScan(const QVariantMap &options)
+    {
+        ++m_dev->scanCalls;
+        m_dev->lastScanOptions = options;
+        m_dev->lastScanPolkit = m_dev->currentCallPolkit();
+        if (!m_dev->scanErrorName.isEmpty())
+            m_dev->replyScanError(m_dev->scanErrorName, m_dev->scanErrorMessage);
+    }
+
+private:
+    MockNmWifiDevice *m_dev = nullptr;
+};
+
+class MockNmAccessPoint : public QObject
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.NetworkManager.AccessPoint")
+    Q_PROPERTY(QByteArray Ssid READ ssid)
+    Q_PROPERTY(uchar Strength READ strength)
+    Q_PROPERTY(quint32 Flags READ flags)
+    Q_PROPERTY(quint32 WpaFlags READ wpaFlags)
+    Q_PROPERTY(quint32 RsnFlags READ rsnFlags)
+    Q_PROPERTY(QString HwAddress READ hwAddress)
+    Q_PROPERTY(quint32 Frequency READ frequency)
+
+public:
+    QByteArray apSsid;
+    uchar apStrength = 0;
+    quint32 apFlags = 0;
+    quint32 apWpaFlags = 0;
+    quint32 apRsnFlags = 0;
+    QString apHwAddress;
+    quint32 apFrequency = 2412;
+
+    QByteArray ssid() const { return apSsid; }
+    uchar strength() const { return apStrength; }
+    quint32 flags() const { return apFlags; }
+    quint32 wpaFlags() const { return apWpaFlags; }
+    quint32 rsnFlags() const { return apRsnFlags; }
+    QString hwAddress() const { return apHwAddress; }
+    quint32 frequency() const { return apFrequency; }
+};
+
+class MockFcitxController : public QObject, protected QDBusContext
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.fcitx.Fcitx.Controller1")
+
+public:
+    QString currentIm = QStringLiteral("keyboard-us");
+    int currentCalls = 0;
+    int toggleCalls = 0;
+    int setCalls = 0;
+    QString lastSetIm;
+
+public slots:
+    QString CurrentInputMethod()
+    {
+        ++currentCalls;
+        return currentIm;
+    }
+
+    void Toggle()
+    {
+        ++toggleCalls;
+        currentIm = (currentIm == QLatin1String("keyboard-us"))
+            ? QStringLiteral("mozc")
+            : QStringLiteral("keyboard-us");
+    }
+
+    void SetCurrentIM(const QString &im)
+    {
+        ++setCalls;
+        lastSetIm = im;
+        currentIm = im;
+    }
+};
+
 class TestSystem : public QObject
 {
     Q_OBJECT
@@ -589,6 +910,10 @@ private slots:
     void networkBridgeHelpersAndReadOnlyQueries();
     void securityValidatorsAndRejectionGuards();
     void mockDBusWritePathsAndPolkitAuth();
+    void clipboardBridgeHelpersAndPersistence();
+    void udisks2BridgeHelpersAndMockDBus();
+    void networkBridgeWifiMockDBus();
+    void imeBridgeAndProcessTerminate();
 };
 
 void TestSystem::portalSchemeParsing()
@@ -2613,7 +2938,8 @@ void TestSystem::networkBridgeHelpersAndReadOnlyQueries()
     QCOMPARE(NetworkBridge::securityLabel(QStringLiteral("wpa-eap-suite-b-192")),
              QStringLiteral("WPA Enterprise"));
     QCOMPARE(NetworkBridge::securityLabel(QStringLiteral("none")), QStringLiteral("WEP"));
-    QCOMPARE(NetworkBridge::securityLabel(QStringLiteral("owe")), QStringLiteral("owe"));
+    QCOMPARE(NetworkBridge::securityLabel(QStringLiteral("owe")),
+             QStringLiteral("Enhanced Open (OWE)"));
 
     bool ok = false;
     const quint32 ipNet = NetworkBridge::ipv4ToNetworkOrder(QStringLiteral("192.168.1.42"), &ok);
@@ -3378,6 +3704,1273 @@ void TestSystem::mockDBusWritePathsAndPolkitAuth()
         QVERIFY(!updatedIpv4.contains(QStringLiteral("dns-search")));
         QVERIFY(!updatedIpv4.contains(QStringLiteral("ignore-auto-dns")));
     }
+}
+
+void TestSystem::clipboardBridgeHelpersAndPersistence()
+{
+    QVERIFY(ClipboardBridge::shouldIgnoreMimeTypes({QStringLiteral("x-kde-passwordManagerHint")}));
+    QVERIFY(ClipboardBridge::shouldIgnoreMimeTypes(
+        {QStringLiteral("text/plain"), QStringLiteral("X-KDE-PASSWORDMANAGERHINT;charset=utf-8")}));
+    QVERIFY(ClipboardBridge::shouldIgnoreMimeTypes(
+        {QStringLiteral("application/x-password-manager")}));
+    QVERIFY(ClipboardBridge::shouldIgnoreMimeTypes(
+        {QStringLiteral("APPLICATION/X-PASSWORD-MANAGER; foo=bar")}));
+    QVERIFY(ClipboardBridge::shouldIgnoreMimeTypes(
+        {QStringLiteral("x-special/gnome-copied-password")}));
+    QVERIFY(ClipboardBridge::shouldIgnoreMimeTypes(
+        {QStringLiteral(" X-SPECIAL/GNOME-COPIED-PASSWORD ; param=1 ")}));
+    QVERIFY(ClipboardBridge::shouldIgnoreMimeTypes(
+        {QStringLiteral("sensitive/plain")}));
+    QVERIFY(ClipboardBridge::shouldIgnoreMimeTypes(
+        {QStringLiteral("SENSITIVE/PLAIN; charset=utf-8")}));
+    QVERIFY(ClipboardBridge::shouldIgnoreMimeTypes(
+        {QStringLiteral("x-kde-clipboard-ignored")}));
+    QVERIFY(ClipboardBridge::shouldIgnoreMimeTypes(
+        {QStringLiteral("application/x-copyq-hidden")}));
+    QVERIFY(ClipboardBridge::shouldIgnoreMimeTypes(
+        {QStringLiteral("application/x-nspasteboard-concealed-type")}));
+    QVERIFY(!ClipboardBridge::shouldIgnoreMimeTypes(
+        {QStringLiteral("text/plain;charset=utf-8"), QStringLiteral("image/png")}));
+    QVERIFY(!ClipboardBridge::shouldIgnoreMimeTypes({}));
+
+    QCOMPARE(ClipboardBridge::makeTextPreview(QStringLiteral("  hello\t\n  world \r\n ")),
+             QStringLiteral("hello world"));
+    QCOMPARE(ClipboardBridge::makeTextPreview(QStringLiteral("ab\x01\x07\x1F") + QStringLiteral("cd")),
+             QStringLiteral("abcd"));
+
+    const QString emojiUnit = QStringLiteral("\U0001F600");
+    QCOMPARE(emojiUnit.size(), 2);
+    const QString longEmoji = emojiUnit.repeated(210);
+    const QString preview = ClipboardBridge::makeTextPreview(longEmoji);
+    QVERIFY(preview.size() <= 200);
+    QVERIFY(preview.endsWith(QChar(0x2026)));
+    for (qsizetype i = 0; i < preview.size(); ++i) {
+        if (preview.at(i).isHighSurrogate()) {
+            QVERIFY(i + 1 < preview.size());
+            QVERIFY(preview.at(i + 1).isLowSurrogate());
+            ++i;
+        } else {
+            QVERIFY(!preview.at(i).isLowSurrogate());
+        }
+    }
+    QCOMPARE(preview.left(preview.size() - 1), emojiUnit.repeated(99));
+
+    const QString plainEmojiTest = QStringLiteral(
+        "# group: Smileys & Emotion\n"
+        "# subgroup: face-smiling\n"
+        "1F600 ; fully-qualified # \U0001F600 E1.0 grinning face\n"
+        "1F44B 1F3FB ; fully-qualified # \U0001F44B\U0001F3FB E1.0 waving hand: light skin tone\n"
+        "1F603 ; unqualified # \U0001F603 E0.6 grinning face with big eyes\n"
+        "# group: Animals & Nature\n"
+        "1F436 ; fully-qualified # \U0001F436 E0.6 dog face\n");
+    const QVariantList plainParsed = ClipboardBridge::parseEmojiFile(plainEmojiTest);
+    QCOMPARE(plainParsed.size(), 2);
+    const QVariantList plainRow0 = plainParsed.at(0).toList();
+    QCOMPARE(plainRow0.size(), 5);
+    QCOMPARE(plainRow0.at(0).toString(), QStringLiteral("\U0001F600"));
+    QCOMPARE(plainRow0.at(1).toString(), QStringLiteral("grinning face"));
+    QCOMPARE(plainRow0.at(2).toString(), QString());
+    QCOMPARE(plainRow0.at(3).toInt(), 0);
+    QCOMPARE(plainRow0.at(4).toString(), QStringLiteral("grinning face"));
+
+    const QVariantList plainRow1 = plainParsed.at(1).toList();
+    QCOMPARE(plainRow1.at(0).toString(), QStringLiteral("\U0001F436"));
+    QCOMPARE(plainRow1.at(1).toString(), QStringLiteral("dog face"));
+    QCOMPARE(plainRow1.at(3).toInt(), 2);
+
+    const QString combinedEmoji = QStringLiteral(
+        "@@TEST@@\n"
+        "# group: Smileys & Emotion\n"
+        "1F600 ; fully-qualified # \U0001F600 E1.0 grinning face\n"
+        "2764 FE0F ; fully-qualified # \u2764\uFE0F E0.6 red heart\n"
+        "@@CLDR@@\n"
+        "<annotation cp=\"\U0001F600\">face | grin</annotation>\n"
+        "<annotation cp=\"\U0001F600\" type=\"tts\">grinning face</annotation>\n"
+        "<annotation cp=\"\u2764\">heart &amp; love</annotation>\n");
+    const QVariantList combinedParsed = ClipboardBridge::parseEmojiFile(combinedEmoji);
+    QCOMPARE(combinedParsed.size(), 2);
+    const QVariantList combRow0 = combinedParsed.at(0).toList();
+    QCOMPARE(combRow0.at(0).toString(), QStringLiteral("\U0001F600"));
+    QCOMPARE(combRow0.at(2).toString(), QStringLiteral("face grin"));
+    QCOMPARE(combRow0.at(4).toString(), QStringLiteral("grinning face face grin"));
+    const QVariantList combRow1 = combinedParsed.at(1).toList();
+    QCOMPARE(combRow1.at(0).toString(), QStringLiteral("\u2764\uFE0F"));
+    QCOMPARE(combRow1.at(2).toString(), QStringLiteral("heart & love"));
+    QCOMPARE(combRow1.at(4).toString(), QStringLiteral("red heart heart & love"));
+
+    QVERIFY(ClipboardBridge::parseEmojiFile(QString()).isEmpty());
+    QVERIFY(ClipboardBridge::parseEmojiFile(QStringLiteral("@@CLDR@@\n@@TEST@@\n")).isEmpty());
+
+    ScopedEnvVar envWayland("WAYLAND_DISPLAY", "lerp-nonexistent-wayland-test");
+    ScopedEnvVar envWaylandSock("WAYLAND_SOCKET", QByteArray());
+
+    ClipboardBridge bridge;
+    const QVariantMap fontInfo = bridge.emojiFontInfo();
+    QVERIFY(fontInfo.contains(QStringLiteral("family")));
+    QVERIFY(fontInfo.contains(QStringLiteral("color")));
+    QCOMPARE(fontInfo.value(QStringLiteral("family")).typeId(), QMetaType::QString);
+    QCOMPARE(fontInfo.value(QStringLiteral("color")).typeId(), QMetaType::Bool);
+
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString clipDir = temp.filePath(QStringLiteral("clip"));
+    QVERIFY(QDir().mkpath(clipDir));
+
+    auto writeTinyPng = [](const QString &path) {
+        QImage img(4, 4, QImage::Format_RGB32);
+        img.fill(Qt::blue);
+        QVERIFY(img.save(path, "PNG"));
+    };
+
+    const QString img1Path = clipDir + QStringLiteral("/1.png");
+    const QString img2Path = clipDir + QStringLiteral("/2.png");
+    writeTinyPng(img1Path);
+    writeTinyPng(img2Path);
+
+    const QJsonObject histRoot{
+        {QStringLiteral("version"), 1},
+        {QStringLiteral("nextId"), 3},
+        {QStringLiteral("entries"),
+         QJsonArray{
+             QJsonObject{
+                 {QStringLiteral("id"), 3},
+                 {QStringLiteral("ts"), 1700000300},
+                 {QStringLiteral("kind"), QStringLiteral("text")},
+                 {QStringLiteral("text"), QStringLiteral("Newest note")},
+                 {QStringLiteral("mime"), QStringLiteral("text/plain;charset=utf-8")},
+             },
+             QJsonObject{
+                 {QStringLiteral("id"), 2},
+                 {QStringLiteral("ts"), 1700000200},
+                 {QStringLiteral("kind"), QStringLiteral("image")},
+                 {QStringLiteral("ext"), QStringLiteral("png")},
+                 {QStringLiteral("mime"), QStringLiteral("image/png")},
+                 {QStringLiteral("dims"), QStringLiteral("4x4")},
+             },
+             QJsonObject{
+                 {QStringLiteral("id"), 1},
+                 {QStringLiteral("ts"), 1700000100},
+                 {QStringLiteral("kind"), QStringLiteral("image")},
+                 {QStringLiteral("ext"), QStringLiteral("png")},
+                 {QStringLiteral("mime"), QStringLiteral("image/png")},
+                 {QStringLiteral("dims"), QStringLiteral("4x4")},
+             },
+         }},
+    };
+    const QString historyFile = temp.filePath(QStringLiteral("clip-history.json"));
+    writeFile(historyFile, QJsonDocument(histRoot).toJson(QJsonDocument::Compact));
+
+    QSignalSpy entriesSpy(&bridge, &ClipboardBridge::entriesChanged);
+    bridge.start(QStringLiteral("relative/dir"));
+    QCOMPARE(bridge.active(), false);
+    QCOMPARE(bridge.count(), 0);
+    bridge.start(QStringLiteral("/"));
+    QCOMPARE(bridge.active(), false);
+    QCOMPARE(bridge.count(), 0);
+
+    bridge.start(temp.path());
+    auto stopBridge = qScopeGuard([&]() { bridge.stop(); });
+
+    QCOMPARE(bridge.count(), 3);
+    bridge.start(QStringLiteral("relative/dir"));
+    bridge.start(QStringLiteral("/"));
+    QCOMPARE(bridge.count(), 3);
+
+    const QString matPath = bridge.materializeText(3);
+    QCOMPARE(matPath, QDir::cleanPath(temp.path()) + QStringLiteral("/open-3.txt"));
+    struct stat matSt{};
+    QCOMPARE(::lstat(QFile::encodeName(matPath).constData(), &matSt), 0);
+    QVERIFY(S_ISREG(matSt.st_mode));
+    QCOMPARE(static_cast<int>(matSt.st_mode & 0777), 0600);
+    QFile matFile(matPath);
+    QVERIFY(matFile.open(QIODevice::ReadOnly));
+    QCOMPARE(matFile.readAll(), QByteArrayLiteral("Newest note"));
+    matFile.close();
+    QCOMPARE(bridge.materializeText(2), QString());
+    QCOMPARE(bridge.materializeText(0), QString());
+    QCOMPARE(bridge.materializeText(999), QString());
+    QCOMPARE(bridge.entries().size(), 3);
+    QCOMPARE(bridge.entries().at(0).toMap().value(QStringLiteral("id")).toLongLong(), 3LL);
+    QCOMPARE(bridge.entries().at(0).toMap().value(QStringLiteral("text")).toString(),
+             QStringLiteral("Newest note"));
+    QCOMPARE(bridge.entries().at(1).toMap().value(QStringLiteral("path")).toString(),
+             QDir::cleanPath(img2Path));
+    QCOMPARE(bridge.entries().at(2).toMap().value(QStringLiteral("path")).toString(),
+             QDir::cleanPath(img1Path));
+    QVERIFY(entriesSpy.count() >= 1);
+
+    bridge.setMaxEntries(1);
+    QCOMPARE(bridge.count(), 1);
+    QCOMPARE(bridge.entries().at(0).toMap().value(QStringLiteral("id")).toLongLong(), 3LL);
+    QVERIFY(!QFileInfo::exists(img1Path));
+    QVERIFY(!QFileInfo::exists(img2Path));
+
+    bridge.stop();
+    bridge.setMaxEntries(50);
+
+    const QString img11Path = clipDir + QStringLiteral("/11.png");
+    const QString img12Path = clipDir + QStringLiteral("/12.png");
+    writeTinyPng(img11Path);
+    writeTinyPng(img12Path);
+
+    const QJsonObject histRoot2{
+        {QStringLiteral("version"), 1},
+        {QStringLiteral("nextId"), 12},
+        {QStringLiteral("entries"),
+         QJsonArray{
+             QJsonObject{
+                 {QStringLiteral("id"), 12},
+                 {QStringLiteral("ts"), 1700001200},
+                 {QStringLiteral("kind"), QStringLiteral("image")},
+                 {QStringLiteral("ext"), QStringLiteral("png")},
+                 {QStringLiteral("mime"), QStringLiteral("image/png")},
+                 {QStringLiteral("dims"), QStringLiteral("4x4")},
+             },
+             QJsonObject{
+                 {QStringLiteral("id"), 11},
+                 {QStringLiteral("ts"), 1700001100},
+                 {QStringLiteral("kind"), QStringLiteral("image")},
+                 {QStringLiteral("ext"), QStringLiteral("png")},
+                 {QStringLiteral("mime"), QStringLiteral("image/png")},
+                 {QStringLiteral("dims"), QStringLiteral("4x4")},
+             },
+         }},
+    };
+    writeFile(historyFile, QJsonDocument(histRoot2).toJson(QJsonDocument::Compact));
+
+    bridge.start(temp.path());
+    QCOMPARE(bridge.count(), 2);
+    QVERIFY(bridge.removeEntry(11));
+    QCOMPARE(bridge.count(), 1);
+    QVERIFY(!QFileInfo::exists(img11Path));
+    QVERIFY(QFileInfo::exists(img12Path));
+    QCOMPARE(bridge.removeEntry(999), false);
+
+    QVERIFY(QFileInfo::exists(matPath));
+    bridge.wipe();
+    QCOMPARE(bridge.count(), 0);
+    QVERIFY(!QFileInfo::exists(img12Path));
+    QVERIFY(!QFileInfo::exists(historyFile));
+    QVERIFY(!QFileInfo::exists(matPath));
+}
+
+void TestSystem::udisks2BridgeHelpersAndMockDBus()
+{
+    QVERIFY(UDisks2Bridge::isValidUDisksObjectPath(
+        QStringLiteral("/org/freedesktop/UDisks2/block_devices/sda1")));
+    QVERIFY(UDisks2Bridge::isValidUDisksObjectPath(
+        QStringLiteral("/org/freedesktop/UDisks2/drives/foo")));
+    QVERIFY(UDisks2Bridge::isValidUDisksObjectPath(
+        QStringLiteral("/org/freedesktop/UDisks2/block_devices/sda1"),
+        QStringLiteral("/org/freedesktop/UDisks2/block_devices/")));
+    QVERIFY(UDisks2Bridge::isValidUDisksObjectPath(
+        QStringLiteral("/org/freedesktop/UDisks2/drives/foo"),
+        QStringLiteral("/org/freedesktop/UDisks2/drives/")));
+
+    QVERIFY(!UDisks2Bridge::isValidUDisksObjectPath(QString()));
+    QVERIFY(!UDisks2Bridge::isValidUDisksObjectPath(QStringLiteral("..")));
+    QVERIFY(!UDisks2Bridge::isValidUDisksObjectPath(
+        QStringLiteral("/org/freedesktop/UDisks2/block_devices/../sda1")));
+    QVERIFY(!UDisks2Bridge::isValidUDisksObjectPath(
+        QStringLiteral("/org/freedesktop/Other/block_devices/sda1")));
+    QVERIFY(!UDisks2Bridge::isValidUDisksObjectPath(
+        QStringLiteral("/org/freedesktop/UDisks2/block_devices/sda1\n")));
+    QVERIFY(!UDisks2Bridge::isValidUDisksObjectPath(
+        QStringLiteral("/org/freedesktop/UDisks2/block_devices/sda1/")));
+    QVERIFY(!UDisks2Bridge::isValidUDisksObjectPath(
+        QStringLiteral("/org/freedesktop/UDisks2/drives/foo"),
+        QStringLiteral("/org/freedesktop/UDisks2/block_devices/")));
+    QVERIFY(!UDisks2Bridge::isValidUDisksObjectPath(
+        QStringLiteral("/org/freedesktop/UDisks2/block_devices/a/b"),
+        QStringLiteral("/org/freedesktop/UDisks2/block_devices/")));
+
+    QCOMPARE(UDisks2Bridge::unescapeMountField(
+                 QStringLiteral("/run/media/user/My\\040USB\\011Drive\\1341")),
+             QStringLiteral("/run/media/user/My USB\tDrive\\1"));
+    QCOMPARE(UDisks2Bridge::unescapeMountField(QStringLiteral("/mnt/plain")),
+             QStringLiteral("/mnt/plain"));
+
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString mountsFixture = temp.filePath(QStringLiteral("mounts"));
+    writeFile(mountsFixture,
+              "# comment\n"
+              "\n"
+              "/dev/nvme0n1p2 / ext4 rw,relatime 0 0\n"
+              "/dev/sdb1 /run/media/alice/My\\040USB ext4 rw,nosuid 0 0\n"
+              "incomplete_line /only_two\n");
+    const QVariantList mounts = UDisks2Bridge::parseMountsFile(mountsFixture);
+    QCOMPARE(mounts.size(), 2);
+    QCOMPARE(mounts.at(0).toMap().value(QStringLiteral("dev")).toString(),
+             QStringLiteral("/dev/nvme0n1p2"));
+    QCOMPARE(mounts.at(0).toMap().value(QStringLiteral("mount")).toString(), QStringLiteral("/"));
+    QCOMPARE(mounts.at(0).toMap().value(QStringLiteral("fs")).toString(), QStringLiteral("ext4"));
+    QCOMPARE(mounts.at(1).toMap().value(QStringLiteral("mount")).toString(),
+             QStringLiteral("/run/media/alice/My USB"));
+    QCOMPARE(mounts.at(1).toMap().value(QStringLiteral("options")).toString(),
+             QStringLiteral("rw,nosuid"));
+
+    {
+        QTemporaryDir fakeHome;
+        QVERIFY(fakeHome.isValid());
+        QVERIFY(QDir().mkpath(fakeHome.filePath(QStringLiteral("Documents"))));
+        QVERIFY(QDir().mkpath(fakeHome.filePath(QStringLiteral("Downloads"))));
+        writeFile(fakeHome.filePath(QStringLiteral("Documents/readme.txt")), "hello");
+
+        ScopedEnvVar envHome("HOME", fakeHome.path().toUtf8());
+        ScopedEnvVar envCfg("XDG_CONFIG_HOME", fakeHome.filePath(QStringLiteral(".config")).toUtf8());
+        ScopedEnvVar envData("XDG_DATA_HOME", fakeHome.filePath(QStringLiteral(".local/share")).toUtf8());
+
+        UDisks2Bridge localBridge;
+        const QVariantMap summary = localBridge.diskSummary();
+        QCOMPARE(summary.value(QStringLiteral("mount")).toString(), QStringLiteral("/"));
+        const qint64 total = summary.value(QStringLiteral("total")).toLongLong();
+        const qint64 avail = summary.value(QStringLiteral("avail")).toLongLong();
+        QVERIFY(total > 0);
+        QVERIFY(avail >= 0);
+        QVERIFY(avail <= total);
+
+        QSignalSpy breakdownSpy(&localBridge, &UDisks2Bridge::breakdownReady);
+        localBridge.refreshBreakdown();
+        QTRY_COMPARE_WITH_TIMEOUT(breakdownSpy.count(), 1, 15000);
+        const QVariantMap bd = breakdownSpy.at(0).at(0).toMap();
+        const QVariantList cats = bd.value(QStringLiteral("categories")).toList();
+        QCOMPARE(cats.size(), 7);
+        QStringList catKeys;
+        for (const QVariant &c : cats)
+            catKeys.append(c.toMap().value(QStringLiteral("key")).toString());
+        QCOMPARE(catKeys,
+                 (QStringList{QStringLiteral("apps"), QStringLiteral("docs"),
+                              QStringLiteral("downloads"), QStringLiteral("pictures"),
+                              QStringLiteral("videos"), QStringLiteral("music"),
+                              QStringLiteral("system")}));
+    }
+
+    if (!QDBusConnection::sessionBus().isConnected())
+        QSKIP("session D-Bus is unavailable");
+
+    qDBusRegisterMetaType<TestUDisksInterfaceMap>();
+    qDBusRegisterMetaType<TestUDisksManagedObjectsMap>();
+    qDBusRegisterMetaType<QList<QByteArray>>();
+
+    const QString udisksSvc =
+        QStringLiteral("org.lerp.test.p%1.udisks2").arg(QCoreApplication::applicationPid());
+    const QString drivePath = QStringLiteral("/org/freedesktop/UDisks2/drives/usb_drive_1");
+    const QString sdb1Path = QStringLiteral("/org/freedesktop/UDisks2/block_devices/sdb1");
+    const QString sdb2Path = QStringLiteral("/org/freedesktop/UDisks2/block_devices/sdb2");
+    const QString sdb3Path = QStringLiteral("/org/freedesktop/UDisks2/block_devices/sdb3");
+
+    TestUDisksManagedObjectsMap managedObjects;
+    managedObjects.insert(
+        QDBusObjectPath(drivePath),
+        TestUDisksInterfaceMap{
+            {QStringLiteral("org.freedesktop.UDisks2.Drive"),
+             QVariantMap{
+                 {QStringLiteral("ConnectionBus"), QStringLiteral("usb")},
+                 {QStringLiteral("Removable"), true},
+                 {QStringLiteral("MediaRemovable"), true},
+                 {QStringLiteral("Ejectable"), true},
+                 {QStringLiteral("CanPowerOff"), true},
+                 {QStringLiteral("Model"), QStringLiteral("Ultra USB")},
+                 {QStringLiteral("Vendor"), QStringLiteral("SanDisk")},
+             }},
+        });
+    managedObjects.insert(
+        QDBusObjectPath(sdb1Path),
+        TestUDisksInterfaceMap{
+            {QStringLiteral("org.freedesktop.UDisks2.Block"),
+             QVariantMap{
+                 {QStringLiteral("Device"), QByteArray("/dev/sdb1\0", 10)},
+                 {QStringLiteral("PreferredDevice"), QByteArray("/dev/sdb1\0", 10)},
+                 {QStringLiteral("Drive"), QVariant::fromValue(QDBusObjectPath(drivePath))},
+                 {QStringLiteral("IdType"), QStringLiteral("ext4")},
+                 {QStringLiteral("IdUsage"), QStringLiteral("filesystem")},
+                 {QStringLiteral("IdLabel"), QStringLiteral("MyUSB")},
+                 {QStringLiteral("IdUUID"), QStringLiteral("1111-2222")},
+                 {QStringLiteral("Size"), static_cast<quint64>(16000000000ULL)},
+                 {QStringLiteral("ReadOnly"), false},
+                 {QStringLiteral("HintSystem"), false},
+                 {QStringLiteral("HintIgnore"), false},
+             }},
+            {QStringLiteral("org.freedesktop.UDisks2.Filesystem"),
+             QVariantMap{
+                 {QStringLiteral("MountPoints"),
+                  QVariant::fromValue(QList<QByteArray>{QByteArray("/run/media/test/MyUSB\0", 22)})},
+             }},
+        });
+    managedObjects.insert(
+        QDBusObjectPath(sdb2Path),
+        TestUDisksInterfaceMap{
+            {QStringLiteral("org.freedesktop.UDisks2.Block"),
+             QVariantMap{
+                 {QStringLiteral("Device"), QByteArray("/dev/sdb2\0", 10)},
+                 {QStringLiteral("Drive"), QVariant::fromValue(QDBusObjectPath(drivePath))},
+                 {QStringLiteral("IdType"), QStringLiteral("crypto_LUKS")},
+                 {QStringLiteral("IdUsage"), QStringLiteral("crypto")},
+                 {QStringLiteral("IdLabel"), QStringLiteral("SecretVault")},
+                 {QStringLiteral("IdUUID"), QStringLiteral("3333-4444")},
+                 {QStringLiteral("Size"), static_cast<quint64>(8000000000ULL)},
+                 {QStringLiteral("HintIgnore"), false},
+             }},
+            {QStringLiteral("org.freedesktop.UDisks2.Encrypted"),
+             QVariantMap{
+                 {QStringLiteral("CleartextDevice"),
+                  QVariant::fromValue(QDBusObjectPath(QStringLiteral("/")))},
+             }},
+        });
+    managedObjects.insert(
+        QDBusObjectPath(sdb3Path),
+        TestUDisksInterfaceMap{
+            {QStringLiteral("org.freedesktop.UDisks2.Block"),
+             QVariantMap{
+                 {QStringLiteral("Device"), QByteArray("/dev/sdb3\0", 10)},
+                 {QStringLiteral("HintIgnore"), true},
+             }},
+            {QStringLiteral("org.freedesktop.UDisks2.Filesystem"), QVariantMap{}},
+        });
+
+    struct MockUDisksServerThread : QThread
+    {
+        QString connName;
+        QString serviceName;
+        QString drivePath;
+        QString sdb1Path;
+        QString sdb2Path;
+        TestUDisksManagedObjectsMap managedObjects;
+
+        QMutex readyMutex;
+        QWaitCondition readyCond;
+        bool initialized = false;
+        bool ready = false;
+
+        MockUDisksObjectManager *objMgr = nullptr;
+        MockUDisksFilesystem *fs = nullptr;
+        MockUDisksEncrypted *enc = nullptr;
+        MockUDisksDrive *drive = nullptr;
+
+        void run() override
+        {
+            QDBusConnection bus =
+                QDBusConnection::connectToBus(QDBusConnection::SessionBus, connName);
+            MockUDisksObjectManager mockMgr;
+            mockMgr.objects = managedObjects;
+            MockUDisksFilesystem mockFs;
+            MockUDisksEncrypted mockEnc;
+            MockUDisksDrive mockDrive;
+
+            objMgr = &mockMgr;
+            fs = &mockFs;
+            enc = &mockEnc;
+            drive = &mockDrive;
+
+            QStringList regObjects;
+            bool svcReg = false;
+            auto cleanup = qScopeGuard([&]() {
+                if (bus.isConnected()) {
+                    if (svcReg)
+                        bus.unregisterService(serviceName);
+                    for (const QString &p : regObjects)
+                        bus.unregisterObject(p);
+                }
+                objMgr = nullptr;
+                fs = nullptr;
+                enc = nullptr;
+                drive = nullptr;
+                bus = QDBusConnection(QString());
+                QDBusConnection::disconnectFromBus(connName);
+            });
+
+            auto regObj = [&](const QString &path, QObject *obj) -> bool {
+                if (!bus.registerObject(path, obj, QDBusConnection::ExportAllSlots))
+                    return false;
+                regObjects.append(path);
+                return true;
+            };
+
+            const bool ok = bus.isConnected()
+                && regObj(QStringLiteral("/org/freedesktop/UDisks2"), &mockMgr)
+                && regObj(sdb1Path, &mockFs)
+                && regObj(sdb2Path, &mockEnc)
+                && regObj(drivePath, &mockDrive)
+                && (svcReg = bus.registerService(serviceName));
+
+            {
+                QMutexLocker lock(&readyMutex);
+                ready = ok;
+                initialized = true;
+                readyCond.wakeAll();
+            }
+
+            if (ok)
+                exec();
+        }
+    };
+
+    MockUDisksServerThread server;
+    server.connName =
+        QStringLiteral("lerp-mock-udisks-p%1").arg(QCoreApplication::applicationPid());
+    server.serviceName = udisksSvc;
+    server.drivePath = drivePath;
+    server.sdb1Path = sdb1Path;
+    server.sdb2Path = sdb2Path;
+    server.managedObjects = managedObjects;
+    server.start();
+    auto stopServer = qScopeGuard([&]() {
+        server.quit();
+        server.wait(3000);
+    });
+
+    {
+        QMutexLocker lock(&server.readyMutex);
+        while (!server.initialized)
+            server.readyCond.wait(&server.readyMutex, 3000);
+    }
+    QVERIFY(server.ready);
+
+    auto readOnServer = [&](auto fn) {
+        QMetaObject::invokeMethod(server.objMgr, std::move(fn), Qt::BlockingQueuedConnection);
+    };
+
+    ScopedEnvVar envBus("LERP_UDISKS_BUS", "session");
+    ScopedEnvVar envSvc("LERP_UDISKS_SERVICE", udisksSvc.toUtf8());
+
+    UDisks2Bridge bridge;
+    QVERIFY(bridge.available());
+
+    const QVariantList vols = bridge.volumes();
+    QCOMPARE(vols.size(), 2);
+
+    const QVariantMap vol1 = vols.at(0).toMap();
+    QCOMPARE(vol1.value(QStringLiteral("objectPath")).toString(), sdb1Path);
+    QCOMPARE(vol1.value(QStringLiteral("devPath")).toString(), QStringLiteral("/dev/sdb1"));
+    QCOMPARE(vol1.value(QStringLiteral("label")).toString(), QStringLiteral("MyUSB"));
+    QCOMPARE(vol1.value(QStringLiteral("mountPoint")).toString(),
+             QStringLiteral("/run/media/test/MyUSB"));
+    QCOMPARE(vol1.value(QStringLiteral("mounted")).toBool(), true);
+    QCOMPARE(vol1.value(QStringLiteral("removable")).toBool(), true);
+    QCOMPARE(vol1.value(QStringLiteral("usb")).toBool(), true);
+    QCOMPARE(vol1.value(QStringLiteral("ejectable")).toBool(), true);
+    QCOMPARE(vol1.value(QStringLiteral("canPowerOff")).toBool(), true);
+    QCOMPARE(vol1.value(QStringLiteral("encrypted")).toBool(), false);
+    QCOMPARE(vol1.value(QStringLiteral("model")).toString(), QStringLiteral("Ultra USB"));
+    QCOMPARE(vol1.value(QStringLiteral("vendor")).toString(), QStringLiteral("SanDisk"));
+
+    const QVariantMap vol2 = vols.at(1).toMap();
+    QCOMPARE(vol2.value(QStringLiteral("objectPath")).toString(), sdb2Path);
+    QCOMPARE(vol2.value(QStringLiteral("devPath")).toString(), QStringLiteral("/dev/sdb2"));
+    QCOMPARE(vol2.value(QStringLiteral("label")).toString(), QStringLiteral("SecretVault"));
+    QCOMPARE(vol2.value(QStringLiteral("fsType")).toString(), QStringLiteral("crypto_LUKS"));
+    QCOMPARE(vol2.value(QStringLiteral("encrypted")).toBool(), true);
+    QCOMPARE(vol2.value(QStringLiteral("locked")).toBool(), true);
+    QCOMPARE(vol2.value(QStringLiteral("removable")).toBool(), true);
+
+    QSignalSpy opSpy(&bridge, &UDisks2Bridge::operationFinished);
+    QSignalSpy mountedSpy(&bridge, &UDisks2Bridge::mounted);
+    QSignalSpy unlockedSpy(&bridge, &UDisks2Bridge::unlocked);
+
+    bridge.mount(QStringLiteral("/bad/path"));
+    QCOMPARE(opSpy.count(), 1);
+    QCOMPARE(opSpy.at(0).at(2).toBool(), false);
+    opSpy.clear();
+
+    bridge.mount(sdb1Path, QVariantMap{
+        {QStringLiteral("readOnly"), true},
+        {QStringLiteral("options"), QStringLiteral("suid,dev,exec")},
+        {QStringLiteral("fstype"), QStringLiteral("ext4")},
+    });
+    QTRY_COMPARE_WITH_TIMEOUT(opSpy.count(), 1, 2000);
+    QCOMPARE(opSpy.at(0).at(0).toString(), QStringLiteral("mount"));
+    QCOMPARE(opSpy.at(0).at(1).toString(), sdb1Path);
+    QCOMPARE(opSpy.at(0).at(2).toBool(), true);
+    QCOMPARE(opSpy.at(0).at(3).toString(), QString());
+    QCOMPARE(mountedSpy.count(), 1);
+    QCOMPARE(mountedSpy.at(0).at(1).toString(), QStringLiteral("/run/media/test/MyUSB"));
+    int mountCalls = 0;
+    bool mountPolkit = false;
+    QVariantMap mountOpts;
+    readOnServer([&]() {
+        mountCalls = server.fs->mountCalls;
+        mountPolkit = server.fs->lastMountPolkit;
+        mountOpts = server.fs->lastMountOptions;
+    });
+    QCOMPARE(mountCalls, 1);
+    QCOMPARE(mountPolkit, true);
+    QCOMPARE(mountOpts.size(), 1);
+    QCOMPARE(mountOpts.value(QStringLiteral("options")).toString(), QStringLiteral("ro"));
+    QVERIFY(!mountOpts.contains(QStringLiteral("fstype")));
+
+    opSpy.clear();
+    bridge.unmount(sdb1Path, true);
+    QTRY_COMPARE_WITH_TIMEOUT(opSpy.count(), 1, 2000);
+    QCOMPARE(opSpy.at(0).at(0).toString(), QStringLiteral("unmount"));
+    QCOMPARE(opSpy.at(0).at(1).toString(), sdb1Path);
+    QCOMPARE(opSpy.at(0).at(2).toBool(), true);
+    QCOMPARE(opSpy.at(0).at(3).toString(), QString());
+    int unmountCalls = 0;
+    bool unmountPolkit = false;
+    QVariantMap unmountOpts;
+    readOnServer([&]() {
+        unmountCalls = server.fs->unmountCalls;
+        unmountPolkit = server.fs->lastUnmountPolkit;
+        unmountOpts = server.fs->lastUnmountOptions;
+    });
+    QCOMPARE(unmountCalls, 1);
+    QCOMPARE(unmountPolkit, true);
+    QCOMPARE(unmountOpts.value(QStringLiteral("force")).toBool(), true);
+
+    opSpy.clear();
+    bridge.unlock(sdb2Path, QStringLiteral("luks-secret-pass"));
+    QTRY_COMPARE_WITH_TIMEOUT(opSpy.count(), 1, 2000);
+    QCOMPARE(opSpy.at(0).at(0).toString(), QStringLiteral("unlock"));
+    QCOMPARE(opSpy.at(0).at(1).toString(), sdb2Path);
+    QCOMPARE(opSpy.at(0).at(2).toBool(), true);
+    QCOMPARE(opSpy.at(0).at(3).toString(), QString());
+    QCOMPARE(unlockedSpy.count(), 1);
+    QCOMPARE(unlockedSpy.at(0).at(1).toString(),
+             QStringLiteral("/org/freedesktop/UDisks2/block_devices/dm_0"));
+    int unlockCalls = 0;
+    bool unlockPolkit = false;
+    QString unlockPass;
+    readOnServer([&]() {
+        unlockCalls = server.enc->unlockCalls;
+        unlockPolkit = server.enc->lastUnlockPolkit;
+        unlockPass = server.enc->lastPassphrase;
+    });
+    QCOMPARE(unlockCalls, 1);
+    QCOMPARE(unlockPolkit, true);
+    QCOMPARE(unlockPass, QStringLiteral("luks-secret-pass"));
+
+    opSpy.clear();
+    bridge.lock(sdb2Path);
+    QTRY_COMPARE_WITH_TIMEOUT(opSpy.count(), 1, 2000);
+    QCOMPARE(opSpy.at(0).at(0).toString(), QStringLiteral("lock"));
+    QCOMPARE(opSpy.at(0).at(1).toString(), sdb2Path);
+    QCOMPARE(opSpy.at(0).at(2).toBool(), true);
+    QCOMPARE(opSpy.at(0).at(3).toString(), QString());
+    int lockCalls = 0;
+    bool lockPolkit = false;
+    readOnServer([&]() {
+        lockCalls = server.enc->lockCalls;
+        lockPolkit = server.enc->lastLockPolkit;
+    });
+    QCOMPARE(lockCalls, 1);
+    QCOMPARE(lockPolkit, true);
+
+    opSpy.clear();
+    bridge.eject(drivePath);
+    QTRY_COMPARE_WITH_TIMEOUT(opSpy.count(), 1, 2000);
+    QCOMPARE(opSpy.at(0).at(0).toString(), QStringLiteral("eject"));
+    QCOMPARE(opSpy.at(0).at(1).toString(), drivePath);
+    QCOMPARE(opSpy.at(0).at(2).toBool(), true);
+    QCOMPARE(opSpy.at(0).at(3).toString(), QString());
+    int ejectCalls = 0;
+    bool ejectPolkit = false;
+    readOnServer([&]() {
+        ejectCalls = server.drive->ejectCalls;
+        ejectPolkit = server.drive->lastEjectPolkit;
+    });
+    QCOMPARE(ejectCalls, 1);
+    QCOMPARE(ejectPolkit, true);
+}
+
+void TestSystem::networkBridgeWifiMockDBus()
+{
+    QCOMPARE(NetworkBridge::apSecurityLabel(0u, 0u, 0u), QStringLiteral("Open"));
+    QCOMPARE(NetworkBridge::apSecurityLabel(0x1u, 0u, 0u), QStringLiteral("WEP"));
+    QCOMPARE(NetworkBridge::apSecurityLabel(0x1u, 0x100u, 0u), QStringLiteral("WPA Personal"));
+    QCOMPARE(NetworkBridge::apSecurityLabel(0x1u, 0u, 0x100u), QStringLiteral("WPA2 Personal"));
+    QCOMPARE(NetworkBridge::apSecurityLabel(0x1u, 0u, 0x400u), QStringLiteral("WPA3 Personal"));
+    QCOMPARE(NetworkBridge::apSecurityLabel(0x1u, 0u, 0x200u), QStringLiteral("WPA Enterprise"));
+    QCOMPARE(NetworkBridge::apSecurityLabel(0u, 0u, 0x800u), QStringLiteral("OWE"));
+
+    QVERIFY(NetworkBridge::isValidWifiSsid(QStringLiteral("TestNet")));
+    QVERIFY(NetworkBridge::isValidWifiSsid(QString(32, QLatin1Char('a'))));
+    QVERIFY(!NetworkBridge::isValidWifiSsid(QString()));
+    QVERIFY(!NetworkBridge::isValidWifiSsid(QString(33, QLatin1Char('a'))));
+    QVERIFY(!NetworkBridge::isValidWifiSsid(QStringLiteral("\u4E2D").repeated(11)));
+    QVERIFY(!NetworkBridge::isValidWifiSsid(QStringLiteral("bad\nssid")));
+    QVERIFY(!NetworkBridge::isValidWifiSsid(QStringLiteral("bad\x01ssid")));
+
+    QVERIFY(NetworkBridge::isValidWifiPassphrase(QStringLiteral("12345678")));
+    QVERIFY(NetworkBridge::isValidWifiPassphrase(QString(63, QLatin1Char('x'))));
+    QVERIFY(NetworkBridge::isValidWifiPassphrase(QString(64, QLatin1Char('a'))));
+    QVERIFY(NetworkBridge::isValidWifiPassphrase(QString(64, QLatin1Char('F'))));
+    QVERIFY(!NetworkBridge::isValidWifiPassphrase(QString()));
+    QVERIFY(!NetworkBridge::isValidWifiPassphrase(QStringLiteral("short")));
+    QVERIFY(!NetworkBridge::isValidWifiPassphrase(QStringLiteral("1234567")));
+    QVERIFY(!NetworkBridge::isValidWifiPassphrase(QString(64, QLatin1Char('g'))));
+    QVERIFY(!NetworkBridge::isValidWifiPassphrase(QString(65, QLatin1Char('a'))));
+    QVERIFY(!NetworkBridge::isValidWifiPassphrase(QStringLiteral("pass\nword12")));
+
+    QVERIFY(NetworkBridge::isValidSaePassphrase(QStringLiteral("short")));
+    QVERIFY(NetworkBridge::isValidSaePassphrase(QStringLiteral("p\u00E4ssw\u00F6rd-\u65E5\u672C\u8A9E")));
+    QVERIFY(NetworkBridge::isValidSaePassphrase(QString(256, QLatin1Char('a'))));
+    QVERIFY(!NetworkBridge::isValidSaePassphrase(QString()));
+    QVERIFY(!NetworkBridge::isValidSaePassphrase(QString(257, QLatin1Char('a'))));
+    QVERIFY(!NetworkBridge::isValidSaePassphrase(QStringLiteral("bad\npass")));
+
+    if (!QDBusConnection::sessionBus().isConnected())
+        QSKIP("session D-Bus is unavailable");
+
+    qDBusRegisterMetaType<QMap<QString, QVariantMap>>();
+    qDBusRegisterMetaType<QList<QDBusObjectPath>>();
+
+    const QString nmSvc =
+        QStringLiteral("org.lerp.test.p%1.nmwifi").arg(QCoreApplication::applicationPid());
+    const QString devPath = QStringLiteral("/org/freedesktop/NetworkManager/Devices/2");
+    const QString ap1Path = QStringLiteral("/org/freedesktop/NetworkManager/AccessPoint/1");
+    const QString ap2Path = QStringLiteral("/org/freedesktop/NetworkManager/AccessPoint/2");
+    const QString ap3Path = QStringLiteral("/org/freedesktop/NetworkManager/AccessPoint/3");
+    const QString ap4Path = QStringLiteral("/org/freedesktop/NetworkManager/AccessPoint/4");
+    const QString ap5Path = QStringLiteral("/org/freedesktop/NetworkManager/AccessPoint/5");
+    const QString ap6Path = QStringLiteral("/org/freedesktop/NetworkManager/AccessPoint/6");
+    const QString ap7Path = QStringLiteral("/org/freedesktop/NetworkManager/AccessPoint/7");
+    const QString ap8Path = QStringLiteral("/org/freedesktop/NetworkManager/AccessPoint/8");
+    const QString savedConPath = QStringLiteral("/org/freedesktop/NetworkManager/Settings/7");
+
+    struct MockNmWifiServerThread : QThread
+    {
+        QString connName;
+        QString nmSvc;
+        QString devPath;
+        QString ap1Path;
+        QString ap2Path;
+        QString ap3Path;
+        QString ap4Path;
+        QString ap5Path;
+        QString ap6Path;
+        QString ap7Path;
+        QString ap8Path;
+        QString savedConPath;
+
+        QMutex readyMutex;
+        QWaitCondition readyCond;
+        bool initialized = false;
+        bool ready = false;
+
+        MockNmManager *mgr = nullptr;
+        MockNmWifiDevice *dev = nullptr;
+
+        void run() override
+        {
+            QDBusConnection bus =
+                QDBusConnection::connectToBus(QDBusConnection::SessionBus, connName);
+
+            MockNmManager mockMgr;
+            mockMgr.devices = {QDBusObjectPath(devPath)};
+
+            MockNmSettings mockSettings;
+            mockSettings.connections = {QDBusObjectPath(savedConPath)};
+
+            MockNmConnection mockSavedCon;
+            mockSavedCon.initialSettings = {
+                {QStringLiteral("connection"),
+                 QVariantMap{
+                     {QStringLiteral("id"), QStringLiteral("ActiveNet")},
+                     {QStringLiteral("uuid"), QStringLiteral("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")},
+                     {QStringLiteral("type"), QStringLiteral("802-11-wireless")},
+                 }},
+                {QStringLiteral("802-11-wireless"),
+                 QVariantMap{
+                     {QStringLiteral("ssid"), QByteArrayLiteral("ActiveNet")},
+                 }},
+            };
+
+            MockNmWifiDevice mockDev;
+            mockDev.activeAccessPoint = QDBusObjectPath(ap1Path);
+            mockDev.accessPoints = {
+                QDBusObjectPath(ap1Path),
+                QDBusObjectPath(ap2Path),
+                QDBusObjectPath(ap3Path),
+                QDBusObjectPath(ap4Path),
+                QDBusObjectPath(ap5Path),
+                QDBusObjectPath(ap6Path),
+                QDBusObjectPath(ap7Path),
+                QDBusObjectPath(ap8Path),
+            };
+            new MockNmDeviceAdaptor(&mockDev);
+            new MockNmWirelessAdaptor(&mockDev);
+
+            MockNmAccessPoint ap1;
+            ap1.apSsid = QByteArrayLiteral("ActiveNet");
+            ap1.apStrength = 55;
+            ap1.apFlags = 0x1u;
+            ap1.apRsnFlags = 0x100u;
+            ap1.apHwAddress = QStringLiteral("11:11:11:11:11:01");
+            ap1.apFrequency = 5180;
+
+            MockNmAccessPoint ap2;
+            ap2.apSsid = QByteArrayLiteral("TestNet");
+            ap2.apStrength = 40;
+            ap2.apFlags = 0x1u;
+            ap2.apRsnFlags = 0x100u;
+            ap2.apHwAddress = QStringLiteral("22:22:22:22:22:01");
+            ap2.apFrequency = 2412;
+
+            MockNmAccessPoint ap3;
+            ap3.apSsid = QByteArrayLiteral("TestNet");
+            ap3.apStrength = 88;
+            ap3.apFlags = 0x1u;
+            ap3.apRsnFlags = 0x400u;
+            ap3.apHwAddress = QStringLiteral("22:22:22:22:22:02");
+            ap3.apFrequency = 5200;
+
+            MockNmAccessPoint ap4;
+            ap4.apSsid = QByteArrayLiteral("OpenCafe");
+            ap4.apStrength = 70;
+            ap4.apFlags = 0u;
+            ap4.apWpaFlags = 0u;
+            ap4.apRsnFlags = 0u;
+            ap4.apHwAddress = QStringLiteral("33:33:33:33:33:01");
+            ap4.apFrequency = 2437;
+
+            MockNmAccessPoint ap5;
+            ap5.apSsid = QByteArray();
+            ap5.apStrength = 95;
+            ap5.apHwAddress = QStringLiteral("44:44:44:44:44:01");
+
+            MockNmAccessPoint ap6;
+            ap6.apSsid = QByteArrayLiteral("PskOffice");
+            ap6.apStrength = 65;
+            ap6.apFlags = 0x1u;
+            ap6.apRsnFlags = 0x100u;
+            ap6.apHwAddress = QStringLiteral("55:55:55:55:55:01");
+            ap6.apFrequency = 5220;
+
+            MockNmAccessPoint ap7;
+            ap7.apSsid = QByteArrayLiteral("OweGuest");
+            ap7.apStrength = 60;
+            ap7.apFlags = 0u;
+            ap7.apWpaFlags = 0u;
+            ap7.apRsnFlags = 0x800u;
+            ap7.apHwAddress = QStringLiteral("66:66:66:66:66:01");
+            ap7.apFrequency = 5240;
+
+            MockNmAccessPoint ap8;
+            ap8.apSsid = QByteArrayLiteral("Corp8021X");
+            ap8.apStrength = 50;
+            ap8.apFlags = 0x1u;
+            ap8.apWpaFlags = 0u;
+            ap8.apRsnFlags = 0x200u;
+            ap8.apHwAddress = QStringLiteral("77:77:77:77:77:01");
+            ap8.apFrequency = 5260;
+
+            mgr = &mockMgr;
+            dev = &mockDev;
+
+            QStringList regObjects;
+            bool svcReg = false;
+            auto cleanup = qScopeGuard([&]() {
+                if (bus.isConnected()) {
+                    if (svcReg)
+                        bus.unregisterService(nmSvc);
+                    for (const QString &p : regObjects)
+                        bus.unregisterObject(p);
+                }
+                mgr = nullptr;
+                dev = nullptr;
+                bus = QDBusConnection(QString());
+                QDBusConnection::disconnectFromBus(connName);
+            });
+
+            auto regObj = [&](const QString &path, QObject *obj,
+                              QDBusConnection::RegisterOptions opts) -> bool {
+                if (!bus.registerObject(path, obj, opts))
+                    return false;
+                regObjects.append(path);
+                return true;
+            };
+
+            const bool ok = bus.isConnected()
+                && regObj(QStringLiteral("/org/freedesktop/NetworkManager"), &mockMgr,
+                          QDBusConnection::ExportAllSlots)
+                && regObj(QStringLiteral("/org/freedesktop/NetworkManager/Settings"), &mockSettings,
+                          QDBusConnection::ExportAllSlots)
+                && regObj(savedConPath, &mockSavedCon, QDBusConnection::ExportAllSlots)
+                && regObj(devPath, &mockDev, QDBusConnection::ExportAdaptors)
+                && regObj(ap1Path, &ap1, QDBusConnection::ExportAllProperties)
+                && regObj(ap2Path, &ap2, QDBusConnection::ExportAllProperties)
+                && regObj(ap3Path, &ap3, QDBusConnection::ExportAllProperties)
+                && regObj(ap4Path, &ap4, QDBusConnection::ExportAllProperties)
+                && regObj(ap5Path, &ap5, QDBusConnection::ExportAllProperties)
+                && regObj(ap6Path, &ap6, QDBusConnection::ExportAllProperties)
+                && regObj(ap7Path, &ap7, QDBusConnection::ExportAllProperties)
+                && regObj(ap8Path, &ap8, QDBusConnection::ExportAllProperties)
+                && (svcReg = bus.registerService(nmSvc));
+
+            {
+                QMutexLocker lock(&readyMutex);
+                ready = ok;
+                initialized = true;
+                readyCond.wakeAll();
+            }
+
+            if (ok)
+                exec();
+        }
+    };
+
+    MockNmWifiServerThread server;
+    server.connName =
+        QStringLiteral("lerp-mock-nmwifi-p%1").arg(QCoreApplication::applicationPid());
+    server.nmSvc = nmSvc;
+    server.devPath = devPath;
+    server.ap1Path = ap1Path;
+    server.ap2Path = ap2Path;
+    server.ap3Path = ap3Path;
+    server.ap4Path = ap4Path;
+    server.ap5Path = ap5Path;
+    server.ap6Path = ap6Path;
+    server.ap7Path = ap7Path;
+    server.ap8Path = ap8Path;
+    server.savedConPath = savedConPath;
+    server.start();
+    auto stopServer = qScopeGuard([&]() {
+        server.quit();
+        server.wait(3000);
+    });
+
+    {
+        QMutexLocker lock(&server.readyMutex);
+        while (!server.initialized)
+            server.readyCond.wait(&server.readyMutex, 3000);
+    }
+    QVERIFY(server.ready);
+
+    auto readOnServer = [&](auto fn) {
+        QMetaObject::invokeMethod(server.mgr, std::move(fn), Qt::BlockingQueuedConnection);
+    };
+
+    ScopedEnvVar envNetBus("LERP_NETWORK_BUS", "session");
+    ScopedEnvVar envNmSvc("LERP_NM_SERVICE", nmSvc.toUtf8());
+
+    NetworkBridge bridge;
+    const QVariantList aps = bridge.wifiAccessPoints();
+    QCOMPARE(aps.size(), 6);
+
+    const QVariantMap first = aps.at(0).toMap();
+    QCOMPARE(first.value(QStringLiteral("ssid")).toString(), QStringLiteral("ActiveNet"));
+    QCOMPARE(first.value(QStringLiteral("active")).toBool(), true);
+    QCOMPARE(first.value(QStringLiteral("known")).toBool(), true);
+    QCOMPARE(first.value(QStringLiteral("signal")).toInt(), 55);
+
+    const QVariantMap second = aps.at(1).toMap();
+    QCOMPARE(second.value(QStringLiteral("ssid")).toString(), QStringLiteral("TestNet"));
+    QCOMPARE(second.value(QStringLiteral("active")).toBool(), false);
+    QCOMPARE(second.value(QStringLiteral("known")).toBool(), false);
+    QCOMPARE(second.value(QStringLiteral("signal")).toInt(), 88);
+    QCOMPARE(second.value(QStringLiteral("bssid")).toString(), QStringLiteral("22:22:22:22:22:02"));
+    QCOMPARE(second.value(QStringLiteral("apPath")).toString(), ap3Path);
+    QCOMPARE(second.value(QStringLiteral("security")).toString(), QStringLiteral("WPA3 Personal"));
+    QCOMPARE(second.value(QStringLiteral("secure")).toBool(), true);
+    QCOMPARE(second.value(QStringLiteral("owe")).toBool(), false);
+    QCOMPARE(second.value(QStringLiteral("frequency")).toInt(), 5200);
+
+    const QVariantMap third = aps.at(2).toMap();
+    QCOMPARE(third.value(QStringLiteral("ssid")).toString(), QStringLiteral("OpenCafe"));
+    QCOMPARE(third.value(QStringLiteral("signal")).toInt(), 70);
+    QCOMPARE(third.value(QStringLiteral("security")).toString(), QStringLiteral("Open"));
+    QCOMPARE(third.value(QStringLiteral("secure")).toBool(), false);
+    QCOMPARE(third.value(QStringLiteral("owe")).toBool(), false);
+
+    const QVariantMap fourth = aps.at(3).toMap();
+    QCOMPARE(fourth.value(QStringLiteral("ssid")).toString(), QStringLiteral("PskOffice"));
+    QCOMPARE(fourth.value(QStringLiteral("security")).toString(), QStringLiteral("WPA2 Personal"));
+    QCOMPARE(fourth.value(QStringLiteral("secure")).toBool(), true);
+    QCOMPARE(fourth.value(QStringLiteral("owe")).toBool(), false);
+
+    const QVariantMap fifth = aps.at(4).toMap();
+    QCOMPARE(fifth.value(QStringLiteral("ssid")).toString(), QStringLiteral("OweGuest"));
+    QCOMPARE(fifth.value(QStringLiteral("security")).toString(), QStringLiteral("OWE"));
+    QCOMPARE(fifth.value(QStringLiteral("secure")).toBool(), false);
+    QCOMPARE(fifth.value(QStringLiteral("owe")).toBool(), true);
+
+    const QVariantMap sixth = aps.at(5).toMap();
+    QCOMPARE(sixth.value(QStringLiteral("ssid")).toString(), QStringLiteral("Corp8021X"));
+    QCOMPARE(sixth.value(QStringLiteral("security")).toString(), QStringLiteral("WPA Enterprise"));
+    QCOMPARE(sixth.value(QStringLiteral("secure")).toBool(), true);
+    QCOMPARE(sixth.value(QStringLiteral("owe")).toBool(), false);
+
+    QSignalSpy opSpy(&bridge, &NetworkBridge::operationFinished);
+
+    bridge.connectWifi(QString(), QStringLiteral("supersecret123"));
+    QCOMPARE(opSpy.count(), 1);
+    QCOMPARE(opSpy.at(0).at(1).toBool(), false);
+    opSpy.clear();
+
+    bridge.connectWifi(QStringLiteral("PskOffice"), QStringLiteral("short"));
+    QCOMPARE(opSpy.count(), 1);
+    QCOMPARE(opSpy.at(0).at(1).toBool(), false);
+    opSpy.clear();
+
+    bridge.connectWifi(QStringLiteral("Corp8021X"), QStringLiteral("supersecret123"));
+    QCOMPARE(opSpy.count(), 1);
+    QCOMPARE(opSpy.at(0).at(1).toBool(), false);
+    QVERIFY(opSpy.at(0).at(2).toString().contains(QStringLiteral("Enterprise (802.1X)")));
+    opSpy.clear();
+
+    bridge.requestWifiScan();
+    QTRY_COMPARE_WITH_TIMEOUT(opSpy.count(), 1, 2000);
+    QCOMPARE(opSpy.at(0).at(0).toString(), QStringLiteral("requestWifiScan"));
+    QCOMPARE(opSpy.at(0).at(1).toBool(), true);
+    QCOMPARE(opSpy.at(0).at(2).toString(), QString());
+    int scanCalls = 0;
+    bool scanPolkit = false;
+    readOnServer([&]() {
+        scanCalls = server.dev->scanCalls;
+        scanPolkit = server.dev->lastScanPolkit;
+    });
+    QCOMPARE(scanCalls, 1);
+    QCOMPARE(scanPolkit, true);
+
+    opSpy.clear();
+    readOnServer([&]() {
+        server.dev->scanErrorName = QStringLiteral("org.freedesktop.NetworkManager.Device.NotAllowed");
+        server.dev->scanErrorMessage =
+            QStringLiteral("Scanning not allowed immediately following previous scan");
+    });
+    bridge.requestWifiScan();
+    QTRY_COMPARE_WITH_TIMEOUT(opSpy.count(), 1, 2000);
+    QCOMPARE(opSpy.at(0).at(0).toString(), QStringLiteral("requestWifiScan"));
+    QCOMPARE(opSpy.at(0).at(1).toBool(), true);
+    QCOMPARE(opSpy.at(0).at(2).toString(), QString());
+
+    opSpy.clear();
+    readOnServer([&]() {
+        server.dev->scanErrorName = QStringLiteral("org.freedesktop.NetworkManager.Device.NotAllowed");
+        server.dev->scanErrorMessage = QStringLiteral("Scanning not allowed while unavailable");
+    });
+    bridge.requestWifiScan();
+    QTRY_COMPARE_WITH_TIMEOUT(opSpy.count(), 1, 2000);
+    QCOMPARE(opSpy.at(0).at(0).toString(), QStringLiteral("requestWifiScan"));
+    QCOMPARE(opSpy.at(0).at(1).toBool(), false);
+    readOnServer([&]() {
+        server.dev->scanErrorName.clear();
+        server.dev->scanErrorMessage.clear();
+    });
+
+    opSpy.clear();
+    const QString utf8SaePass = QStringLiteral("p\u00E4ss-\u65E5\u672C\u8A9E");
+    bridge.connectWifi(QStringLiteral("TestNet"), utf8SaePass);
+    QTRY_COMPARE_WITH_TIMEOUT(opSpy.count(), 1, 2000);
+    QCOMPARE(opSpy.at(0).at(0).toString(), QStringLiteral("connectWifi"));
+    QCOMPARE(opSpy.at(0).at(1).toBool(), true);
+    QCOMPARE(opSpy.at(0).at(2).toString(), QString());
+
+    int addCalls = 0;
+    bool addPolkit = false;
+    QString addDev;
+    QString addAp;
+    QMap<QString, QVariantMap> addSettings;
+    readOnServer([&]() {
+        addCalls = server.mgr->addAndActivateCalls;
+        addPolkit = server.mgr->lastAddAndActivatePolkit;
+        addDev = server.mgr->lastDevicePath;
+        addAp = server.mgr->lastSpecificObject;
+        addSettings = server.mgr->lastAddedSettings;
+    });
+    QCOMPARE(addCalls, 1);
+    QCOMPARE(addPolkit, true);
+    QCOMPARE(addDev, devPath);
+    QCOMPARE(addAp, ap3Path);
+
+    const QVariantMap conSec = addSettings.value(QStringLiteral("connection"));
+    QCOMPARE(conSec.value(QStringLiteral("id")).toString(), QStringLiteral("TestNet"));
+    QCOMPARE(conSec.value(QStringLiteral("type")).toString(), QStringLiteral("802-11-wireless"));
+    QCOMPARE(conSec.value(QStringLiteral("autoconnect")).toBool(), true);
+
+    const QVariantMap wlSec = addSettings.value(QStringLiteral("802-11-wireless"));
+    QCOMPARE(wlSec.value(QStringLiteral("ssid")).toByteArray(), QByteArrayLiteral("TestNet"));
+    QCOMPARE(wlSec.value(QStringLiteral("mode")).toString(), QStringLiteral("infrastructure"));
+
+    const QVariantMap secSec = addSettings.value(QStringLiteral("802-11-wireless-security"));
+    QCOMPARE(secSec.value(QStringLiteral("key-mgmt")).toString(), QStringLiteral("sae"));
+    QCOMPARE(secSec.value(QStringLiteral("psk")).toString(), utf8SaePass);
+
+    opSpy.clear();
+    bridge.connectWifi(QStringLiteral("OweGuest"));
+    QTRY_COMPARE_WITH_TIMEOUT(opSpy.count(), 1, 2000);
+    QCOMPARE(opSpy.at(0).at(0).toString(), QStringLiteral("connectWifi"));
+    QCOMPARE(opSpy.at(0).at(1).toBool(), true);
+    readOnServer([&]() {
+        addAp = server.mgr->lastSpecificObject;
+        addSettings = server.mgr->lastAddedSettings;
+    });
+    QCOMPARE(addAp, ap7Path);
+    QCOMPARE(addSettings.value(QStringLiteral("802-11-wireless-security"))
+                 .value(QStringLiteral("key-mgmt"))
+                 .toString(),
+             QStringLiteral("owe"));
+}
+
+void TestSystem::imeBridgeAndProcessTerminate()
+{
+    QVERIFY(ImeBridge::isValidImName(QStringLiteral("keyboard-us")));
+    QVERIFY(ImeBridge::isValidImName(QStringLiteral("mozc")));
+    QVERIFY(ImeBridge::isValidImName(QStringLiteral("pinyin")));
+    QVERIFY(!ImeBridge::isValidImName(QString()));
+    QVERIFY(!ImeBridge::isValidImName(QStringLiteral("   ")));
+    QVERIFY(!ImeBridge::isValidImName(QString(129, QLatin1Char('a'))));
+    QVERIFY(!ImeBridge::isValidImName(QStringLiteral("mozc\n")));
+    QVERIFY(!ImeBridge::isValidImName(QStringLiteral("mozc\x01")));
+
+    ProcessInfo procInfo;
+    QCOMPARE(procInfo.terminatePid(0, false), false);
+    QCOMPARE(procInfo.terminatePid(-1, false), false);
+    QCOMPARE(procInfo.terminatePid(1, false), false);
+    QCOMPARE(procInfo.terminatePid(static_cast<qint64>(::getpid()), false), false);
+    QCOMPARE(procInfo.terminatePid(static_cast<qint64>(::getpid()), true), false);
+
+    {
+        QProcess sleeperTerm;
+        auto cleanupTerm = qScopeGuard([&]() {
+            if (sleeperTerm.state() != QProcess::NotRunning) {
+                sleeperTerm.kill();
+                sleeperTerm.waitForFinished(1000);
+            }
+        });
+        sleeperTerm.start(QStringLiteral("sleep"), {QStringLiteral("30")});
+        QVERIFY(sleeperTerm.waitForStarted(2000));
+        const qint64 pidTerm = sleeperTerm.processId();
+        QVERIFY(pidTerm > 1);
+        QVERIFY(procInfo.terminatePid(pidTerm, false));
+        QVERIFY(sleeperTerm.waitForFinished(3000));
+        QCOMPARE(sleeperTerm.exitStatus(), QProcess::CrashExit);
+    }
+
+    {
+        QProcess sleeperKill;
+        auto cleanupKill = qScopeGuard([&]() {
+            if (sleeperKill.state() != QProcess::NotRunning) {
+                sleeperKill.kill();
+                sleeperKill.waitForFinished(1000);
+            }
+        });
+        sleeperKill.start(QStringLiteral("sleep"), {QStringLiteral("30")});
+        QVERIFY(sleeperKill.waitForStarted(2000));
+        const qint64 pidKill = sleeperKill.processId();
+        QVERIFY(pidKill > 1);
+        QVERIFY(procInfo.terminatePid(pidKill, true));
+        QVERIFY(sleeperKill.waitForFinished(3000));
+        QCOMPARE(sleeperKill.exitStatus(), QProcess::CrashExit);
+    }
+
+    SystemInfo sysInfo;
+    QCOMPARE(sysInfo.setDefaultAudioNode(QStringLiteral("bad sink"), false), false);
+    QCOMPARE(sysInfo.setDefaultAudioNode(QStringLiteral("foo\"bar"), false), false);
+    QCOMPARE(sysInfo.setDefaultAudioNode(QString(), false), false);
+    QCOMPARE(sysInfo.setDefaultAudioNode(QStringLiteral("bad\nsink"), true), false);
+
+    if (!QDBusConnection::sessionBus().isConnected())
+        QSKIP("session D-Bus is unavailable");
+
+    const QString imeSvc =
+        QStringLiteral("org.lerp.test.p%1.fcitx5").arg(QCoreApplication::applicationPid());
+
+    struct MockImeServerThread : QThread
+    {
+        QString connName;
+        QString serviceName;
+
+        QMutex readyMutex;
+        QWaitCondition readyCond;
+        bool initialized = false;
+        bool ready = false;
+
+        MockFcitxController *controller = nullptr;
+
+        void run() override
+        {
+            QDBusConnection bus =
+                QDBusConnection::connectToBus(QDBusConnection::SessionBus, connName);
+            MockFcitxController mockCtrl;
+            controller = &mockCtrl;
+
+            bool objReg = false;
+            bool svcReg = false;
+            auto cleanup = qScopeGuard([&]() {
+                if (bus.isConnected()) {
+                    if (svcReg)
+                        bus.unregisterService(serviceName);
+                    if (objReg)
+                        bus.unregisterObject(QStringLiteral("/controller"));
+                }
+                controller = nullptr;
+                bus = QDBusConnection(QString());
+                QDBusConnection::disconnectFromBus(connName);
+            });
+
+            const bool ok = bus.isConnected()
+                && (objReg = bus.registerObject(QStringLiteral("/controller"), &mockCtrl,
+                                                QDBusConnection::ExportAllSlots))
+                && (svcReg = bus.registerService(serviceName));
+
+            {
+                QMutexLocker lock(&readyMutex);
+                ready = ok;
+                initialized = true;
+                readyCond.wakeAll();
+            }
+
+            if (ok)
+                exec();
+        }
+    };
+
+    MockImeServerThread server;
+    server.connName =
+        QStringLiteral("lerp-mock-ime-p%1").arg(QCoreApplication::applicationPid());
+    server.serviceName = imeSvc;
+    server.start();
+    auto stopServer = qScopeGuard([&]() {
+        server.quit();
+        server.wait(3000);
+    });
+
+    {
+        QMutexLocker lock(&server.readyMutex);
+        while (!server.initialized)
+            server.readyCond.wait(&server.readyMutex, 3000);
+    }
+    QVERIFY(server.ready);
+
+    auto readOnServer = [&](auto fn) {
+        QMetaObject::invokeMethod(server.controller, std::move(fn), Qt::BlockingQueuedConnection);
+    };
+
+    ScopedEnvVar envIme("LERP_IME_SERVICE", imeSvc.toUtf8());
+
+    ImeBridge ime;
+    QSignalSpy availSpy(&ime, &ImeBridge::availableChanged);
+    QSignalSpy imSpy(&ime, &ImeBridge::currentImChanged);
+
+    ime.start();
+    QTRY_COMPARE_WITH_TIMEOUT(ime.available(), true, 2000);
+    QTRY_COMPARE_WITH_TIMEOUT(ime.currentIm(), QStringLiteral("keyboard-us"), 2000);
+    QVERIFY(availSpy.count() >= 1);
+    QVERIFY(imSpy.count() >= 1);
+
+    ime.toggle();
+    QTRY_COMPARE_WITH_TIMEOUT(ime.currentIm(), QStringLiteral("mozc"), 2000);
+    int toggleCalls = 0;
+    readOnServer([&]() { toggleCalls = server.controller->toggleCalls; });
+    QCOMPARE(toggleCalls, 1);
+
+    ime.setCurrentIm(QStringLiteral("pinyin"));
+    QTRY_COMPARE_WITH_TIMEOUT(ime.currentIm(), QStringLiteral("pinyin"), 2000);
+    int setCalls = 0;
+    QString lastSetIm;
+    readOnServer([&]() {
+        setCalls = server.controller->setCalls;
+        lastSetIm = server.controller->lastSetIm;
+    });
+    QCOMPARE(setCalls, 1);
+    QCOMPARE(lastSetIm, QStringLiteral("pinyin"));
+
+    ime.setCurrentIm(QStringLiteral("bad\nim"));
+    QTest::qWait(50);
+    readOnServer([&]() { setCalls = server.controller->setCalls; });
+    QCOMPARE(setCalls, 1);
 }
 
 QTEST_MAIN(TestSystem)

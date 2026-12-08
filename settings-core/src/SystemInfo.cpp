@@ -1090,6 +1090,88 @@ public:
         return waitOperation(op) && ok != 0;
     }
 
+    bool setDefaultSource(const QString &sourceName)
+    {
+        if (sourceName.isEmpty())
+            return false;
+        int ok = 0;
+        const QByteArray utf8 = sourceName.toUtf8();
+        pa_operation *op = pa_context_set_default_source(
+            m_ctx,
+            utf8.constData(),
+            [](pa_context *, int success, void *userdata) {
+                *static_cast<int *>(userdata) = success;
+            },
+            &ok);
+        return waitOperation(op) && ok != 0;
+    }
+
+    QString findSinkNameByObjectId(const QString &objectId)
+    {
+        struct Lookup {
+            QByteArray wantId;
+            QString foundName;
+            QString fallbackIndexName;
+        } st{objectId.toUtf8(), {}, {}};
+
+        pa_operation *op = pa_context_get_sink_info_list(
+            m_ctx,
+            [](pa_context *, const pa_sink_info *info, int eol, void *userdata) {
+                if (eol != 0 || !info || !info->name)
+                    return;
+                auto *s = static_cast<Lookup *>(userdata);
+                if (!s->foundName.isEmpty())
+                    return;
+                const char *objId = info->proplist
+                    ? pa_proplist_gets(info->proplist, "object.id")
+                    : nullptr;
+                if (objId && s->wantId == objId) {
+                    s->foundName = QString::fromUtf8(info->name);
+                    return;
+                }
+                if (!objId && s->fallbackIndexName.isEmpty()
+                    && QString::number(info->index).toUtf8() == s->wantId) {
+                    s->fallbackIndexName = QString::fromUtf8(info->name);
+                }
+            },
+            &st);
+        waitOperation(op);
+        return !st.foundName.isEmpty() ? st.foundName : st.fallbackIndexName;
+    }
+
+    QString findSourceNameByObjectId(const QString &objectId)
+    {
+        struct Lookup {
+            QByteArray wantId;
+            QString foundName;
+            QString fallbackIndexName;
+        } st{objectId.toUtf8(), {}, {}};
+
+        pa_operation *op = pa_context_get_source_info_list(
+            m_ctx,
+            [](pa_context *, const pa_source_info *info, int eol, void *userdata) {
+                if (eol != 0 || !info || !info->name)
+                    return;
+                auto *s = static_cast<Lookup *>(userdata);
+                if (!s->foundName.isEmpty())
+                    return;
+                const char *objId = info->proplist
+                    ? pa_proplist_gets(info->proplist, "object.id")
+                    : nullptr;
+                if (objId && s->wantId == objId) {
+                    s->foundName = QString::fromUtf8(info->name);
+                    return;
+                }
+                if (!objId && s->fallbackIndexName.isEmpty()
+                    && QString::number(info->index).toUtf8() == s->wantId) {
+                    s->fallbackIndexName = QString::fromUtf8(info->name);
+                }
+            },
+            &st);
+        waitOperation(op);
+        return !st.foundName.isEmpty() ? st.foundName : st.fallbackIndexName;
+    }
+
     bool setSinkVolume(const QString &sinkName, const pa_cvolume &volume)
     {
         if (sinkName.isEmpty())
@@ -1173,6 +1255,18 @@ private:
     pa_mainloop *m_ml = nullptr;
     pa_context *m_ctx = nullptr;
 };
+
+bool isAllAsciiDigits(const QString &s)
+{
+    if (s.isEmpty())
+        return false;
+    for (const QChar ch : s) {
+        const char16_t u = ch.unicode();
+        if (u < '0' || u > '9')
+            return false;
+    }
+    return true;
+}
 
 #endif // LERP_HAVE_PULSE
 
@@ -1821,6 +1915,33 @@ bool SystemInfo::setMonoAudio(bool enabled)
     return allUnloaded;
 #else
     Q_UNUSED(enabled);
+    return false;
+#endif
+}
+
+bool SystemInfo::setDefaultAudioNode(const QString &nodeName, bool isSource)
+{
+    if (!isValidPulseSinkName(nodeName))
+        return false;
+
+#ifdef LERP_HAVE_PULSE
+    PulseSession pa;
+    if (!pa.connect())
+        return false;
+
+    QString targetName = nodeName;
+    if (isAllAsciiDigits(nodeName)) {
+        const QString byId = isSource
+            ? pa.findSourceNameByObjectId(nodeName)
+            : pa.findSinkNameByObjectId(nodeName);
+        if (byId.isEmpty() || !isValidPulseSinkName(byId))
+            return false;
+        targetName = byId;
+    }
+
+    return isSource ? pa.setDefaultSource(targetName) : pa.setDefaultSink(targetName);
+#else
+    Q_UNUSED(isSource);
     return false;
 #endif
 }

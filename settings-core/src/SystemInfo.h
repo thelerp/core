@@ -23,6 +23,7 @@ public:
     Q_INVOKABLE bool setChannelVolumes(double left, double right);
     Q_INVOKABLE QVariantMap audioA11yStatus() const;
     Q_INVOKABLE bool setMonoAudio(bool enabled);
+    Q_INVOKABLE bool setDefaultAudioNode(const QString &nodeName, bool isSource = false);
 
     static bool isJunkDmi(const QString &value);
     static QString cleanVendor(const QString &vendor);

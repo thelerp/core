@@ -1,4 +1,5 @@
 #include "ProcessInfo.h"
+#include "PosixHelpers.h"
 
 #include <QByteArray>
 #include <QFile>
@@ -6,8 +7,9 @@
 
 #include <cerrno>
 #include <cmath>
-#include <limits>
+#include <csignal>
 #include <fcntl.h>
+#include <limits>
 #include <unistd.h>
 
 namespace {
@@ -130,4 +132,17 @@ QVariantMap ProcessInfo::rssKiBFromRoot(const QVariantList &pids, const QString 
 QVariantMap ProcessInfo::rssKiB(const QVariantList &pids) const
 {
     return rssKiBFromRoot(pids, QStringLiteral("/proc"));
+}
+
+bool ProcessInfo::terminatePid(qint64 pid, bool force) const
+{
+    if (pid <= 1 || pid > static_cast<qint64>(std::numeric_limits<pid_t>::max()))
+        return false;
+
+    const pid_t targetPid = static_cast<pid_t>(pid);
+    if (targetPid == ::getpid())
+        return false;
+
+    const int sig = force ? SIGKILL : SIGTERM;
+    return LerpPosix::sendSignalViaPidfd(targetPid, sig);
 }

@@ -1,4 +1,5 @@
 #include "GSettingsBridge.h"
+#include "PosixHelpers.h"
 
 #include <QByteArray>
 #include <QDir>
@@ -12,12 +13,10 @@
 #include <QStandardPaths>
 #include <QStringList>
 
-#include <cerrno>
 #include <cmath>
 #include <csignal>
 #include <limits>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #ifdef LERP_HAVE_GIO
@@ -103,13 +102,8 @@ bool isShebangScript(const QString &path)
     return f.read(2) == QByteArrayLiteral("#!");
 }
 
-bool verifyOskProcess(const QString &pidDir, const OskBinary &osk, uid_t myUid)
+bool verifyOskProcess(const QString &pidDir, const OskBinary &osk)
 {
-    struct stat st = {};
-    const QByteArray nativeDir = QFile::encodeName(pidDir);
-    if (::stat(nativeDir.constData(), &st) != 0 || st.st_uid != myUid)
-        return false;
-
     const QString canonicalOsk = QFileInfo(osk.executablePath).canonicalFilePath();
     if (canonicalOsk.isEmpty())
         return false;
@@ -854,30 +848,16 @@ bool GSettingsBridge::setOskEnabled(bool on)
     }
 
     const pid_t selfPid = ::getpid();
-    const uid_t myUid = ::geteuid();
     const QList<qint64> pids = findPidsByName(osk.name, QStringLiteral("/proc"), true);
     for (qint64 pid : pids) {
-        if (pid <= 1 || pid == static_cast<qint64>(selfPid))
-            continue;
-
-        const QString pidDir = QStringLiteral("/proc/") + QString::number(pid);
-#if defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
-        const int pidfd = static_cast<int>(::syscall(SYS_pidfd_open, static_cast<pid_t>(pid), 0U));
-        if (pidfd >= 0) {
-            if (verifyOskProcess(pidDir, osk, myUid)) {
-                if (::syscall(SYS_pidfd_send_signal, pidfd, SIGTERM, nullptr, 0U) < 0
-                    && errno == ENOSYS) {
-                    ::kill(static_cast<pid_t>(pid), SIGTERM);
-                }
-            }
-            ::close(pidfd);
+        if (pid <= 1 || pid == static_cast<qint64>(selfPid)
+            || pid > static_cast<qint64>(std::numeric_limits<pid_t>::max())) {
             continue;
         }
-        if (errno != ENOSYS)
-            continue;
-#endif
-        if (verifyOskProcess(pidDir, osk, myUid))
-            ::kill(static_cast<pid_t>(pid), SIGTERM);
+        const QString pidDir = QStringLiteral("/proc/") + QString::number(pid);
+        LerpPosix::sendSignalViaPidfd(static_cast<pid_t>(pid), SIGTERM, [&]() {
+            return verifyOskProcess(pidDir, osk);
+        });
     }
     return true;
 }

@@ -9,6 +9,8 @@
 #include <QVariantMap>
 #include <QtQml/qqmlregistration.h>
 
+class QTimer;
+
 // LerpSystem.NetworkBridge: native QtDBus client for NetworkManager and BlueZ.
 // Connects lazily on first query or mutation so idle overhead is zero.
 // LERP_NETWORK_BUS=session selects the session bus for tests;
@@ -30,6 +32,7 @@ public:
     Q_INVOKABLE QVariantMap wifiState();
     Q_INVOKABLE QVariantMap wifiAdvanced();
     Q_INVOKABLE QVariantMap wifiDetails(const QString &ssid);
+    Q_INVOKABLE QVariantList wifiAccessPoints();
     Q_INVOKABLE QVariantList services();
     Q_INVOKABLE QVariantList vpnList();
     Q_INVOKABLE QVariantMap vpnDetails(const QString &nameOrUuid);
@@ -39,6 +42,8 @@ public:
 
     // NetworkManager async mutations
     Q_INVOKABLE void setWifiEnabled(bool enabled);
+    Q_INVOKABLE void requestWifiScan();
+    Q_INVOKABLE void connectWifi(const QString &ssid, const QString &password = QString());
     Q_INVOKABLE void setWifiDeviceAutoconnect(bool autoconnect);
     Q_INVOKABLE void setHotspotAutoconnect(bool autoconnect);
     Q_INVOKABLE void activateConnection(const QString &uuidOrName, bool up);
@@ -58,14 +63,19 @@ public:
     static QString prefixToMask(int prefix);
     static int maskToPrefix(const QString &mask, bool *ok = nullptr);
     static QString securityLabel(const QString &keyMgmt);
+    static QString apSecurityLabel(quint32 flags, quint32 wpaFlags, quint32 rsnFlags);
     static QString ipv4FromNetworkOrder(quint32 addr);
     static quint32 ipv4ToNetworkOrder(const QString &addr, bool *ok = nullptr);
     static bool isValidMac(const QString &mac);
     static bool isValidIfname(const QString &ifname);
     static bool isValidPacUrl(const QString &url);
+    static bool isValidWifiSsid(const QString &ssid);
+    static bool isValidWifiPassphrase(const QString &password);
+    static bool isValidSaePassphrase(const QString &password);
 
 signals:
     void networkChanged();
+    void wifiAccessPointsChanged();
     void bluetoothChanged();
     void operationFinished(const QString &op, bool ok, const QString &error);
 
@@ -74,6 +84,7 @@ private slots:
     void onNmDeviceChanged(const QDBusObjectPath &path);
     void onNmConnectionChanged(const QDBusObjectPath &path);
     void onNmConnectionUpdated();
+    void onNmAccessPointChanged(const QDBusObjectPath &path);
     void onNmPropertiesChanged(const QString &interface,
                                const QVariantMap &changed,
                                const QStringList &invalidated);
@@ -85,9 +96,11 @@ private slots:
 private:
     void ensureNmSubscribed();
     void ensureBluezSubscribed();
+    void scheduleWifiAccessPointsChanged();
 
     mutable bool m_availableChecked = false;
     mutable bool m_available = false;
     bool m_nmSubscribed = false;
     bool m_bluezSubscribed = false;
+    QTimer *m_apDebounceTimer = nullptr;
 };

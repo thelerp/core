@@ -108,6 +108,7 @@ qt_add_qml_module(lerpfiles
     SOURCES
         src/PathInfo.cpp
         src/PathInfo.h
+        src/PosixHelpers.h
         src/Thumbnails.cpp
         src/Thumbnails.h
         src/DesktopFiles.cpp
@@ -177,6 +178,28 @@ if(TARGET PkgConfig::WAYLAND_CLIENT AND WAYLAND_SCANNER AND TARGET Qt6::GuiPriva
     set(LERP_BLUR_PROTO_SOURCES "${LERP_BLUR_HDR}" "${LERP_BLUR_SRC}")
 endif()
 
+set(LERP_DATA_CONTROL_PROTO_SOURCES)
+if(TARGET PkgConfig::WAYLAND_CLIENT AND WAYLAND_SCANNER)
+    foreach(_proto IN ITEMS ext-data-control-v1 wlr-data-control-unstable-v1)
+        set(_xml "${CMAKE_CURRENT_SOURCE_DIR}/protocols/${_proto}.xml")
+        set(_hdr "${CMAKE_CURRENT_BINARY_DIR}/${_proto}-client-protocol.h")
+        set(_src "${CMAKE_CURRENT_BINARY_DIR}/${_proto}-protocol.c")
+        add_custom_command(
+            OUTPUT "${_hdr}"
+            COMMAND "${WAYLAND_SCANNER}" client-header "${_xml}" "${_hdr}"
+            DEPENDS "${_xml}"
+            VERBATIM
+        )
+        add_custom_command(
+            OUTPUT "${_src}"
+            COMMAND "${WAYLAND_SCANNER}" private-code "${_xml}" "${_src}"
+            DEPENDS "${_xml}"
+            VERBATIM
+        )
+        list(APPEND LERP_DATA_CONTROL_PROTO_SOURCES "${_hdr}" "${_src}")
+    endforeach()
+endif()
+
 qt_add_qml_module(lerpsystem
     URI LerpSystem
     VERSION 1.0
@@ -202,6 +225,7 @@ qt_add_qml_module(lerpsystem
         src/BackdropShape.cpp
         src/BackdropShape.h
         src/DBusHelpers.h
+        src/PosixHelpers.h
         src/GSettingsBridge.cpp
         src/GSettingsBridge.h
         src/SystemInfo.cpp
@@ -212,7 +236,14 @@ qt_add_qml_module(lerpsystem
         src/AccountsBridge.h
         src/NetworkBridge.cpp
         src/NetworkBridge.h
+        src/ClipboardBridge.cpp
+        src/ClipboardBridge.h
+        src/UDisks2Bridge.cpp
+        src/UDisks2Bridge.h
+        src/ImeBridge.cpp
+        src/ImeBridge.h
         ${LERP_BLUR_PROTO_SOURCES}
+        ${LERP_DATA_CONTROL_PROTO_SOURCES}
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/qml/LerpSystem"
 )
 target_include_directories(lerpsystem PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src" PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
@@ -232,6 +263,9 @@ endif()
 if(LERP_BLUR_PROTO_SOURCES)
     target_compile_definitions(lerpsystem PRIVATE LERP_HAVE_BLUR_PROTOCOL=1)
     target_link_libraries(lerpsystem PRIVATE Qt6::GuiPrivate)
+endif()
+if(LERP_DATA_CONTROL_PROTO_SOURCES)
+    target_compile_definitions(lerpsystem PRIVATE LERP_HAVE_DATA_CONTROL=1)
 endif()
 lerp_stage_qml_backing(lerpsystem)
 
