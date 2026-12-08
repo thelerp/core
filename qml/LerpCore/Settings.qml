@@ -14,11 +14,20 @@ QtObject {
     function toJs(value) {
         if (value === undefined || value === null || typeof value !== "object")
             return value;
-        try {
-            return JSON.parse(JSON.stringify(value));
-        } catch (e) {
-            return value;
+        if (Array.isArray(value)
+                || (typeof value.length === "number" && typeof value[Symbol.iterator] === "function")) {
+            var arr = new Array(value.length);
+            for (var i = 0; i < value.length; ++i)
+                arr[i] = toJs(value[i]);
+            return arr;
         }
+        var out = {};
+        var keys = Object.keys(value);
+        for (var j = 0; j < keys.length; ++j) {
+            var k = keys[j];
+            out[k] = toJs(value[k]);
+        }
+        return out;
     }
 
     readonly property var appearance: root.toJs(SettingsStore.appearance)
@@ -29,6 +38,11 @@ QtObject {
     readonly property var tokens: root.toJs(SettingsStore.tokens)
     readonly property var plugins: root.toJs(SettingsStore.plugins)
     readonly property var titlebars: root.toJs(SettingsStore.titlebars)
+    readonly property var input: root.toJs(SettingsStore.input)
+    readonly property var power: root.toJs(SettingsStore.power)
+    readonly property var notifications: root.toJs(SettingsStore.notifications)
+    readonly property var spotlight: root.toJs(SettingsStore.spotlight)
+    readonly property var system: root.toJs(SettingsStore.system)
 
     function resolveGlassMode(g, profile) {
         if (!g || g.enabled === false || g.blurEnabled === false) return "none";
@@ -36,9 +50,7 @@ QtObject {
         return "liquid";
     }
 
-    // Reading generation re-evaluates bindings on this function after any store change.
     function glassMode() {
-        SettingsStore.generation;
         var bar = SettingsStore.bar;
         var profile = bar && bar.profile !== undefined ? bar.profile : "full";
         return resolveGlassMode(SettingsStore.glass, profile);
@@ -49,6 +61,7 @@ QtObject {
     function get(section, key) { return root.toJs(SettingsStore.get(section, key)); }
     function set(section, key, value) { return SettingsStore.set(section, key, value); }
     function patch(section, obj) { return SettingsStore.patch(section, obj); }
+    function patchBatch(sectionPatches) { return SettingsStore.patchBatch(sectionPatches); }
     function reset(section) { return SettingsStore.reset(section); }
     function reload() { return SettingsStore.reload(); }
     function flush() { SettingsStore.flush(); }
@@ -64,4 +77,9 @@ QtObject {
     function defaultsTitlebars() { return root.toJs(SettingsStore.defaults("titlebars")); }
     function defaultsPlugins() { return root.toJs(SettingsStore.defaults("plugins")); }
     function defaultTokens() { return root.toJs(SettingsStore.defaults("tokens")); }
+    function defaultsInput() { return root.toJs(SettingsStore.defaults("input")); }
+    function defaultsPower() { return root.toJs(SettingsStore.defaults("power")); }
+    function defaultsNotifications() { return root.toJs(SettingsStore.defaults("notifications")); }
+    function defaultsSpotlight() { return root.toJs(SettingsStore.defaults("spotlight")); }
+    function defaultsSystem() { return root.toJs(SettingsStore.defaults("system")); }
 }

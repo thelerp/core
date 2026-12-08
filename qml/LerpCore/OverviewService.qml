@@ -264,7 +264,7 @@ Scope {
 
     function close() {
         if (nativeSupported) {
-            HyprlandRequest.request(Hyprland.requestSocketPath, 'eval if hl.mission_control then hl.mission_control("close") end');
+            HyprlandRequest.requestAsync(Hyprland.requestSocketPath, 'eval if hl.mission_control then hl.mission_control("close") end');
             nativeOpen = false;
         }
         open = false;
@@ -274,7 +274,7 @@ Scope {
 
     function triggerMissionControl() {
         if (nativeSupported) {
-            HyprlandRequest.request(Hyprland.requestSocketPath, 'eval if hl.mission_control then hl.mission_control("toggle", "mission") end');
+            HyprlandRequest.requestAsync(Hyprland.requestSocketPath, 'eval if hl.mission_control then hl.mission_control("toggle", "mission") end');
             return;
         }
         if (open) {
@@ -286,7 +286,7 @@ Scope {
 
     function triggerAppExpose() {
         if (nativeSupported) {
-            HyprlandRequest.request(Hyprland.requestSocketPath, 'eval if hl.mission_control then hl.mission_control("toggle", "expose") end');
+            HyprlandRequest.requestAsync(Hyprland.requestSocketPath, 'eval if hl.mission_control then hl.mission_control("toggle", "expose") end');
             return;
         }
         if (open) {

@@ -64,16 +64,16 @@ Scope {
     function shotFinish(geom, tmpPath) {
         AppHelpers.playSound("shutter", 0.8);
         var tmp = tmpPath || (shotTmp + "/lerp-screenshot-out-" + Date.now() + ".png");
-        var bar = Settings.bar || ({});
-        var dir = bar.screenshotDir ? String(bar.screenshotDir).trim() : "";
+        var sys = Settings.system || ({});
+        var dir = sys.screenshotDir ? String(sys.screenshotDir).trim() : "";
         if (dir === "") {
             var desktop = XdgDirs.desktopDir;
             var home = Quickshell.env("HOME") || "";
             dir = (!desktop || desktop === home) ? (home + "/Desktop") : desktop;
         }
-        var clip = bar.screenshotClipboard !== false;
-        var save = bar.screenshotSave !== false || !clip;
-        var notify = bar.screenshotNotify !== false;
+        var clip = sys.screenshotClipboard !== false;
+        var save = sys.screenshotSave !== false || !clip;
+        var notify = sys.screenshotNotify !== false;
         shotError = "";
         shotErrorVisible = false;
         shotFinishProc.command = [

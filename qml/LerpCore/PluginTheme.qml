@@ -1,12 +1,12 @@
 import QtQuick
-import UI
 import "plugins/ThemeTokens.js" as ThemeTokens
 
 // Hosts the selected theme plugin. While it supplies valid tokens it owns the
-// shell Theme properties; otherwise the startup snapshot is written back.
+// injected themeTarget properties; otherwise the startup snapshot is written back.
 QtObject {
     id: root
 
+    property QtObject themeTarget: null
     property var snapshot: ({})
     property bool themeActive: false
     property bool loadEnabled: false
@@ -110,13 +110,15 @@ QtObject {
 
     // Keys missing from the snapshot are left alone; restore() can run before any capture.
     function writeSnapshot() {
+        if (!root.themeTarget)
+            return
         var snap = root.snapshot
         var keys = ["accent", "dark", "fontFamily", "space", "radius", "motion", "type",
             "reduceMotion", "reduceTransparency"]
         for (var i = 0; i < keys.length; i++) {
             var key = keys[i]
             if (snap[key] !== undefined)
-                Theme[key] = ThemeTokens.clone(snap[key])
+                root.themeTarget[key] = ThemeTokens.clone(snap[key])
         }
     }
 
@@ -134,7 +136,7 @@ QtObject {
     }
 
     function apply() {
-        if (!root.descriptor || !loader.item || loader.status !== Loader.Ready)
+        if (!root.themeTarget || !root.descriptor || !loader.item || loader.status !== Loader.Ready)
             return false
         if (root.loadedUrl !== String(root.descriptor.themeEntryUrl || ""))
             return false
@@ -152,7 +154,7 @@ QtObject {
         var merged = ThemeTokens.overlay(root.snapshot, clean)
         for (var i = 0; i < names.length; i++) {
             var key = names[i]
-            Theme[key] = merged[key]
+            root.themeTarget[key] = merged[key]
         }
         return true
     }
@@ -167,6 +169,11 @@ QtObject {
         root.loadEnabled = false
         root.loadedUrl = ""
         Qt.callLater(function () { root.loadEnabled = root.descriptor !== null })
+    }
+
+    onThemeTargetChanged: {
+        if (root.themeTarget && root.descriptor && loader.status === Loader.Ready)
+            root.apply()
     }
 
     onDescriptorChanged: {

@@ -5,6 +5,7 @@ singleton AppHelpers 1.0 AppHelpers.qml
 singleton Icons 1.0 Icons.qml
 singleton ClipboardService 1.0 ClipboardService.qml
 singleton Settings Settings.qml
+singleton State State.qml
 singleton Plugins Plugins.qml
 PluginSettings 1.0 PluginSettings.qml
 PluginState 1.0 PluginState.qml

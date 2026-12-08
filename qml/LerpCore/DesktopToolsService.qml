@@ -28,13 +28,13 @@ Scope {
     property bool dnd: false
     property string nightError: ""
 
-    readonly property int nightTemp: Settings.bar && Settings.bar.nightTemp !== undefined
-        ? Number(Settings.bar.nightTemp) : 4000
-    readonly property bool nightOn: Settings.bar ? Settings.bar.nightOn === true : false
+    readonly property int nightTemp: Settings.system && Settings.system.nightTemp !== undefined
+        ? Number(Settings.system.nightTemp) : 4000
+    readonly property bool nightOn: Settings.system ? Settings.system.nightOn === true : false
 
     property string awakeError: ""
 
-    readonly property bool keepAwake: Settings.bar ? Settings.bar.keepAwake === true : false
+    readonly property bool keepAwake: Settings.power ? Settings.power.keepAwake === true : false
 
     // The temperature the running process was started with. Slider changes go
     // through the live IPC request, so they never change the process command.
@@ -150,7 +150,7 @@ Scope {
     }
 
     function setNightOn(on) {
-        Settings.set("bar", "nightOn", on === true);
+        Settings.set("system", "nightOn", on === true);
     }
 
     function toggleNight() {
@@ -163,7 +163,7 @@ Scope {
         root.awakeError = "";
         if (root.keepAwake === wanted)
             return;
-        Settings.set("bar", "keepAwake", wanted);
+        Settings.set("power", "keepAwake", wanted);
     }
 
     function toggleKeepAwake() {
@@ -230,7 +230,7 @@ Scope {
         interval: 40
         onTriggered: {
             if (root.nightOn && nightProcess.running)
-                HyprlandRequest.request(root.hyprsunsetSocketPath(), "temperature " + root.nightTemp);
+                HyprlandRequest.requestAsync(root.hyprsunsetSocketPath(), "temperature " + root.nightTemp);
         }
     }
 

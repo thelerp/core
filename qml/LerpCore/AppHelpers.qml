@@ -16,7 +16,7 @@ QtObject {
     }
 
     function playSound(name, vol) {
-        if (Settings.bar && Settings.bar.uiSounds === false) return;
+        if (Settings.system && Settings.system.uiSounds === false) return;
         var now = Date.now();
         var last = soundLast[name] || 0;
         if (now - last < 90) return;

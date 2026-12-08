@@ -50,9 +50,19 @@ Scope {
     }
 
     function hwBrightness(d) {
-        brightness = Math.max(0.01, Math.min(1, Math.round((brightness + d) * 100) / 100));
+        var next = Math.max(0.01, Math.min(1, Math.round((brightness + d) * 100) / 100));
+        var changed = next !== brightness;
+        brightness = next;
         brightApply.restart();
-        osdRequested("brightness", brightness);
+        if (!changed) osdRequested("brightness", brightness);
+    }
+
+    function applyBrightnessViaScript(v) {
+        if (brightSet.running) root.brightPending = v / 100;
+        else {
+            brightSet.pct = v;
+            brightSet.running = true;
+        }
     }
 
     function hwKeyboard(d) {
@@ -67,6 +77,7 @@ Scope {
     Connections {
         target: Brightness
         function onChanged() { root.applyNativeBrightness(); }
+        function onSetBrightnessFailed(percent, error) { root.applyBrightnessViaScript(percent); }
     }
 
     Process {
@@ -102,11 +113,11 @@ Scope {
         interval: 40
         onTriggered: {
             var v = Math.max(1, Math.round(root.brightness * 100));
-            if (brightSet.running) root.brightPending = v / 100;
-            else {
-                brightSet.pct = v;
-                brightSet.running = true;
+            if (root.brightMode === "bl" && Brightness.available) {
+                Brightness.setBrightness(v);
+                return;
             }
+            root.applyBrightnessViaScript(v);
         }
     }
 

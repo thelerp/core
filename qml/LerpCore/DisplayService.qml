@@ -5,6 +5,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Io
+import LerpFiles
 import LerpSystem
 
 Scope {
@@ -22,15 +23,17 @@ Scope {
     property int revertLeft: 0
     property bool stateCorrupt: false
     property string monitorPrimary: ""
+    property int _refreshReqId: 0
+    property var _emitReqs: ({})
 
-    readonly property string statePath: Paths.config("lerp/displays.json")
+    readonly property string statePath: Paths.state("lerp/displays.json")
 
     FileView {
         id: stateFile
         path: service.statePath
         printErrors: false
         watchChanges: false
-        onLoaded: service.readState()
+        onLoaded: service.readState(stateFile.text())
         onLoadFailed: service.refresh()
     }
 
@@ -70,14 +73,40 @@ Scope {
         }
     }
 
+    Connections {
+        target: HyprlandRequest
+        function onFinished(requestId, reply, ok) {
+            if (requestId === service._refreshReqId) {
+                service._refreshReqId = 0;
+                if (!ok)
+                    return;
+                try {
+                    var parsed = JSON.parse(reply);
+                    if (Array.isArray(parsed))
+                        service.monList = parsed;
+                } catch (failure) {
+                    // Keep the previous snapshot.
+                }
+                return;
+            }
+            var out = service._emitReqs[requestId];
+            if (out !== undefined) {
+                delete service._emitReqs[requestId];
+                if (!ok || (reply && reply !== "ok"))
+                    console.warn("DisplayService: monitor eval failed for " + out + ": " + reply);
+                refreshSoon.restart();
+            }
+        }
+    }
+
     function plainObject(value) {
         return value !== null && typeof value === "object" && !Array.isArray(value);
     }
 
-    function readState() {
+    function readState(text) {
         var parsed;
         try {
-            parsed = JSON.parse(stateFile.text());
+            parsed = JSON.parse(text);
         } catch (failure) {
             stateCorrupt = true;
             console.warn("DisplayService: displays.json is unreadable");
@@ -100,15 +129,14 @@ Scope {
             console.warn("DisplayService: refusing to replace a corrupt state file");
             return;
         }
-        stateFile.setText(JSON.stringify(displays, null, 2));
+        if (!AtomicFile.write(service.statePath, JSON.stringify(displays, null, 2)))
+            console.warn("DisplayService: failed to write displays.json");
     }
 
     function refresh() {
-        try {
-            monList = JSON.parse(HyprlandRequest.request(Hyprland.requestSocketPath, "j/monitors"));
-        } catch (failure) {
-            // Keep the previous snapshot.
-        }
+        if (service._refreshReqId > 0)
+            HyprlandRequest.cancel(service._refreshReqId);
+        service._refreshReqId = HyprlandRequest.requestAsync(Hyprland.requestSocketPath, "j/monitors");
     }
 
     function modeOf(monitor) {
@@ -159,14 +187,12 @@ Scope {
     }
 
     function emitMonitor(out, mode, pos, scale) {
-        var reply = HyprlandRequest.request(Hyprland.requestSocketPath,
+        var reqId = HyprlandRequest.requestAsync(Hyprland.requestSocketPath,
             'eval hl.monitor({ output = "' + luaString(out)
             + '", mode = "' + luaString(mode)
             + '", position = "' + luaString(pos)
             + '", scale = ' + Number(scale) + ' })');
-        if (reply && reply !== "ok")
-            console.warn("DisplayService: monitor eval failed for " + out + ": " + reply);
-        refreshSoon.restart();
+        service._emitReqs[reqId] = out;
     }
 
     function primaryScreen() {

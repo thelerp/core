@@ -128,15 +128,15 @@ Scope {
     }
 
     function recordAllOutputsSetting() {
-        return !!Settings.bar && Settings.bar.recordAllOutputs === true;
+        return !!Settings.system && Settings.system.recordAllOutputs === true;
     }
 
     function recordAudioSetting() {
-        return !!Settings.bar && Settings.bar.recordAudio === true;
+        return !!Settings.system && Settings.system.recordAudio === true;
     }
 
     function recordDirectory() {
-        return Recording.expandDir(Settings.bar ? Settings.bar.recordDir : "",
+        return Recording.expandDir(Settings.system ? Settings.system.recordDir : "",
                                    Quickshell.env("XDG_VIDEOS_DIR"),
                                    Quickshell.env("HOME"));
     }

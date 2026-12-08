@@ -8,32 +8,33 @@ import LerpSystem
 Scope {
     id: root
 
-    readonly property var barCfg: Settings.bar || ({})
-    readonly property int kbRepeatRate: barCfg.kbRepeatRate !== undefined ? Number(barCfg.kbRepeatRate) : 35
-    readonly property int kbRepeatDelay: barCfg.kbRepeatDelay !== undefined ? Number(barCfg.kbRepeatDelay) : 250
-    readonly property real mouseSens: barCfg.mouseSens !== undefined ? Number(barCfg.mouseSens) : 0
-    readonly property bool mouseNatural: barCfg.mouseNatural === true
-    readonly property bool tpNatural: barCfg.tpNatural !== false
-    readonly property bool tpTap: barCfg.tpTap !== false
-    readonly property bool tpDwt: barCfg.tpDwt !== false
-    readonly property real tpScroll: barCfg.tpScroll !== undefined ? Number(barCfg.tpScroll) : 0.7
-    readonly property bool tpClickfinger: barCfg.tpClickfinger !== false
-    readonly property bool tpTapAndDrag: barCfg.tpTapAndDrag !== false
-    readonly property int tpDragLock: barCfg.tpDragLock !== undefined ? Math.max(0, Math.min(2, Math.round(Number(barCfg.tpDragLock)))) : 0
-    readonly property bool tpThreeFingerDrag: barCfg.tpThreeFingerDrag === true
-    readonly property bool tpDisableOnMouse: barCfg.tpDisableOnMouse === true
-    readonly property int tpSwipeDistance: barCfg.tpSwipeDistance !== undefined ? Math.max(250, Math.min(1100, Math.round(Number(barCfg.tpSwipeDistance)))) : 700
-    readonly property bool tpSwipeInvert: barCfg.tpSwipeInvert === true
-    readonly property string tpThreeFingerTap: barCfg.tpThreeFingerTap ? String(barCfg.tpThreeFingerTap) : "middle"
-    readonly property bool tpGestureSpaces: barCfg.tpGestureSpaces !== false
-    readonly property bool tpGestureMissionControl: barCfg.tpGestureMissionControl !== false
-    readonly property bool tpGestureAppExpose: barCfg.tpGestureAppExpose !== false
-    readonly property bool tpGestureSwitcher: barCfg.tpGestureSwitcher !== false
-    readonly property bool tpGestureVolume: barCfg.tpGestureVolume !== false
-    readonly property bool tpGestureAppsGrid: barCfg.tpGestureAppsGrid !== false
-    readonly property bool tpGestureShowDesktop: barCfg.tpGestureShowDesktop !== false
-    readonly property bool tpGestureNotifications: barCfg.tpGestureNotifications !== false
-    readonly property bool centerNewWindows: barCfg.centerNewWindows !== false
+    readonly property var inputCfg: Settings.input || ({})
+    readonly property var systemCfg: Settings.system || ({})
+    readonly property int kbRepeatRate: inputCfg.kbRepeatRate !== undefined ? Number(inputCfg.kbRepeatRate) : 35
+    readonly property int kbRepeatDelay: inputCfg.kbRepeatDelay !== undefined ? Number(inputCfg.kbRepeatDelay) : 250
+    readonly property real mouseSens: inputCfg.mouseSens !== undefined ? Number(inputCfg.mouseSens) : 0
+    readonly property bool mouseNatural: inputCfg.mouseNatural === true
+    readonly property bool tpNatural: inputCfg.tpNatural !== false
+    readonly property bool tpTap: inputCfg.tpTap !== false
+    readonly property bool tpDwt: inputCfg.tpDwt !== false
+    readonly property real tpScroll: inputCfg.tpScroll !== undefined ? Number(inputCfg.tpScroll) : 0.7
+    readonly property bool tpClickfinger: inputCfg.tpClickfinger !== false
+    readonly property bool tpTapAndDrag: inputCfg.tpTapAndDrag !== false
+    readonly property int tpDragLock: inputCfg.tpDragLock !== undefined ? Math.max(0, Math.min(2, Math.round(Number(inputCfg.tpDragLock)))) : 0
+    readonly property bool tpThreeFingerDrag: inputCfg.tpThreeFingerDrag === true
+    readonly property bool tpDisableOnMouse: inputCfg.tpDisableOnMouse === true
+    readonly property int tpSwipeDistance: inputCfg.tpSwipeDistance !== undefined ? Math.max(250, Math.min(1100, Math.round(Number(inputCfg.tpSwipeDistance)))) : 700
+    readonly property bool tpSwipeInvert: inputCfg.tpSwipeInvert === true
+    readonly property string tpThreeFingerTap: inputCfg.tpThreeFingerTap ? String(inputCfg.tpThreeFingerTap) : "middle"
+    readonly property bool tpGestureSpaces: inputCfg.tpGestureSpaces !== false
+    readonly property bool tpGestureMissionControl: inputCfg.tpGestureMissionControl !== false
+    readonly property bool tpGestureAppExpose: inputCfg.tpGestureAppExpose !== false
+    readonly property bool tpGestureSwitcher: inputCfg.tpGestureSwitcher !== false
+    readonly property bool tpGestureVolume: inputCfg.tpGestureVolume !== false
+    readonly property bool tpGestureAppsGrid: inputCfg.tpGestureAppsGrid !== false
+    readonly property bool tpGestureShowDesktop: inputCfg.tpGestureShowDesktop !== false
+    readonly property bool tpGestureNotifications: inputCfg.tpGestureNotifications !== false
+    readonly property bool centerNewWindows: systemCfg.centerNewWindows !== false
 
     readonly property string inputSig: [
         kbRepeatRate, kbRepeatDelay, mouseSens, mouseNatural,
@@ -73,7 +74,7 @@ Scope {
             + ", notifications = " + b(tpGestureNotifications)
             + " }) end";
 
-        HyprlandRequest.request(Hyprland.requestSocketPath,
+        HyprlandRequest.requestAsync(Hyprland.requestSocketPath,
             "eval hl.config({ input = { repeat_rate = " + Math.round(kbRepeatRate)
             + ", repeat_delay = " + Math.round(kbRepeatDelay)
             + ", sensitivity = " + mouseSens.toFixed(2)
@@ -89,7 +90,7 @@ Scope {
         var mode = (center === undefined ? centerNewWindows : center) ? "center" : "smart";
         if (mode === windowPlacementApplied) return;
         windowPlacementApplied = mode;
-        HyprlandRequest.request(Hyprland.requestSocketPath,
+        HyprlandRequest.requestAsync(Hyprland.requestSocketPath,
             "eval hl.config({ general = { floating_placement = \"" + mode + "\" } })");
     }
 

@@ -8,20 +8,23 @@ import LerpSystem
 QtObject {
     id: root
 
-    readonly property int lockMinutes: root.minutes(Settings.bar ? Settings.bar.idleLockMinutes : 10, 10)
-    readonly property int blankMinutes: root.minutes(Settings.bar ? Settings.bar.idleBlankMinutes : 20, 20)
-    readonly property int suspendMinutes: root.minutes(Settings.bar ? Settings.bar.idleSuspendMinutes : 0, 0)
+    readonly property int lockMinutes: root.minutes(Settings.power ? Settings.power.idleLockMinutes : 10, 10)
+    readonly property int blankMinutes: root.minutes(Settings.power ? Settings.power.idleBlankMinutes : 20, 20)
+    readonly property int suspendMinutes: root.minutes(Settings.power ? Settings.power.idleSuspendMinutes : 0, 0)
 
     // Keep Awake holds a logind inhibitor, not a Wayland idle inhibitor.
-    readonly property bool keepAwake: Settings.bar ? Settings.bar.keepAwake === true : false
+    readonly property bool keepAwake: Settings.power ? Settings.power.keepAwake === true : false
     readonly property bool lockEnabled: !root.keepAwake && root.lockMinutes > 0
     readonly property bool blankEnabled: !root.keepAwake && root.blankMinutes > 0
     readonly property bool suspendEnabled: !root.keepAwake && root.suspendMinutes > 0
 
-    readonly property string lockHelper: Paths.config("quickshell/LerpLock/lock-via-ipc.sh")
+    property var lockCommand: []
+    readonly property var fallbackLockCommand: [Paths.config("quickshell/LerpLock/lock-via-ipc.sh")]
+    property var suspendCommand: []
 
     // Only unblank displays that this service blanked.
     property bool displayBlanked: false
+    property var _dpmsReqs: ({})
 
     function minutes(value, fallback) {
         // Reject null, "", NaN, and negatives so invalid values do not turn into 0 (off).
@@ -31,22 +34,47 @@ QtObject {
     }
     function seconds(value) { return Math.max(1, Math.round(value * 60)); }
 
-    function lockNow() { if (!lockProc.running) lockProc.running = true; }
+    function runLockCommand(cmd) {
+        if (!cmd || cmd.length === 0) return;
+        lockProc.command = cmd;
+        if (!lockProc.running) lockProc.running = true;
+    }
+
+    function lockNow() {
+        if (root.lockCommand && root.lockCommand.length > 0) {
+            root.runLockCommand(root.lockCommand);
+            return;
+        }
+        if (Hyprland.requestSocketPath) {
+            Hyprland.dispatch("hl.dsp.lock_session()");
+            return;
+        }
+        root.runLockCommand(root.fallbackLockCommand);
+    }
     property Process lockProc: Process {
         id: lockProc
-        command: ["sh", root.lockHelper]
+        command: root.fallbackLockCommand
         onExited: (code, status) => {
             if (code !== 0) console.warn("[Idle] lock helper failed (exit " + code + ")");
         }
     }
+    property Connections dpmsReplies: Connections {
+        target: HyprlandRequest
+        function onFinished(requestId, reply, ok) {
+            var action = root._dpmsReqs[requestId];
+            if (action === undefined) return;
+            delete root._dpmsReqs[requestId];
+            if (!ok || reply !== "ok") {
+                if (action === "off") root.displayBlanked = false;
+                console.warn("[Idle] DPMS " + action + " failed: " + reply);
+            }
+        }
+    }
     function requestDpms(action) {
-        var reply = HyprlandRequest.request(Hyprland.requestSocketPath,
+        var reqId = HyprlandRequest.requestAsync(Hyprland.requestSocketPath,
             action === "off" ? 'dispatch hl.dsp.dpms({ action = "off" })'
                              : 'dispatch hl.dsp.dpms({ action = "on" })');
-        if (reply !== "ok") {
-            if (action === "off") root.displayBlanked = false;
-            console.warn("[Idle] DPMS " + action + " failed: " + reply);
-        }
+        root._dpmsReqs[reqId] = action;
     }
     function blankDisplay() {
         if (root.displayBlanked) return;
@@ -59,8 +87,20 @@ QtObject {
         root.requestDpms("on");
     }
     function suspendNow() {
-        // Wait for LerpLock to report active before suspending.
-        Quickshell.execDetached(["sh", "-c", 'sh "$1" --wait || true; systemctl suspend', "sh", root.lockHelper]);
+        if (root.suspendCommand && root.suspendCommand.length > 0) {
+            Quickshell.execDetached(root.suspendCommand);
+            return;
+        }
+        if (root.lockCommand && root.lockCommand.length > 0) {
+            Quickshell.execDetached(["sh", "-c", '"$@" --wait || true; systemctl suspend', "sh"].concat(root.lockCommand));
+            return;
+        }
+        if (Hyprland.requestSocketPath) {
+            Hyprland.dispatch("hl.dsp.lock_session()");
+            Quickshell.execDetached(["systemctl", "suspend"]);
+            return;
+        }
+        Quickshell.execDetached(["sh", "-c", '"$@" --wait || true; systemctl suspend', "sh"].concat(root.fallbackLockCommand));
     }
 
     property IdleMonitor lockMonitor: IdleMonitor {

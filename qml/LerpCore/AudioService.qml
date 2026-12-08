@@ -298,15 +298,37 @@ QtObject {
         }
     }
 
+    function findPwNode(target) {
+        if (!target)
+            return null;
+        var nodes = nodeList();
+        for (var i = 0; i < nodes.length; i++) {
+            var candidate = nodes[i];
+            if (!candidate)
+                continue;
+            if (candidate === target)
+                return candidate;
+            if (target.id != null && candidate.id === target.id)
+                return candidate;
+            if (target.name && candidate.name === target.name)
+                return candidate;
+        }
+        return null;
+    }
+
     function chooseAudio(node) {
         if (!node)
             return;
         osdQuiet("volume", 1500);
-        var action = isSinkNode(node) ? "set-default-sink" : "set-default-source";
-        Quickshell.execDetached([
-            "sh", "-c",
-            "wpctl set-default \"$1\" 2>/dev/null || pactl \"$3\" \"$2\"",
-            "sh", String(node.id), String(node.name), action
-        ]);
+        var pwNode = findPwNode(node);
+        if (pwNode) {
+            if (isSinkNode(pwNode))
+                Pipewire.preferredDefaultAudioSink = pwNode;
+            else
+                Pipewire.preferredDefaultAudioSource = pwNode;
+            return;
+        }
+        if (node.id != null)
+            Quickshell.execDetached(["wpctl", "set-default", String(node.id)]);
     }
 }

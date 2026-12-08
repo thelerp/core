@@ -9,6 +9,7 @@ Scope {
     property var monData: []
     property var glassClients: []
     property var wallpaperMap: ({})
+    property bool _wallpaperProbed: false
     property string boldFontFamily: "Open Runde Semibold"
 
     property var bar: null
@@ -45,6 +46,7 @@ Scope {
 
     Component.onCompleted: {
         if (wantQuiet) captureQuiet = true;
+        refreshWallpaper();
         refreshHyprland();
         Qt.callLater(geometrySnapshot);
         if (startupTries < 20 && (!Hyprland.toplevels || Hyprland.toplevels.values.length === 0))
@@ -151,13 +153,28 @@ Scope {
         kickPass = 0; kickActive = true; kickTimer.restart();
     }
 
-    function refreshWallpaper() { if (!wallpaperProc.running) wallpaperProc.running = true; }
+    function syncWallpaperFromService() {
+        var wp = WallpaperService.wallpaperPath || (Settings.bar && Settings.bar.wallpaperPath) || "";
+        if (wp !== "") {
+            if (root.wallpaperMap["wallpaper.default"] !== wp)
+                root.wallpaperMap = { "wallpaper.default": wp };
+            return true;
+        }
+        return false;
+    }
+
+    function refreshWallpaper() {
+        if (syncWallpaperFromService()) return;
+        if (!root._wallpaperProbed && !wallpaperProc.running) {
+            root._wallpaperProbed = true;
+            wallpaperProc.running = true;
+        }
+    }
 
     Timer { id: quietReleaseTimer; interval: 1500; onTriggered: root.captureQuiet = false }
     Timer { id: captureCutTimer; interval: 500; onTriggered: root.captureCut = true }
     Timer { id: churnTimer; interval: 350; onTriggered: root.churn = false }
     Timer { id: closingWinsTimer; interval: 3000; onTriggered: root.closingWins = ({}) }
-    Timer { id: wallpaperDelayTimer; interval: 250; onTriggered: root.refreshWallpaper() }
     Timer { id: preCloseReleaseTimer; interval: 250; onTriggered: if (root.preCloseQueue.length === 0) root.preClose = false }
     Timer { id: tlTimer; onTriggered: { root.tlState.next = 0; root.tlTick++; } }
     Timer { id: eventDebounceTimer; interval: 120; onTriggered: { root.tlPrune(); root.tlSeed(); root.tlTick++; root.geometrySnapshot(); } }
@@ -209,7 +226,6 @@ Scope {
                 "openwindow", "closewindow"
             ].indexOf(name) !== -1) {
                 root.refreshHyprland();
-                if (name.indexOf("workspace") !== -1 || name.indexOf("focusedmon") === 0) wallpaperDelayTimer.restart();
             }
             if (name === "activewindowv2") {
                 if (event.data === root.lastActive) return;
@@ -219,7 +235,16 @@ Scope {
         }
     }
 
-    Connections { target: WallpaperService; function onWallpaperApplied() { root.refreshWallpaper(); } }
+    Connections {
+        target: WallpaperService
+        function onWallpaperPathChanged() { root.syncWallpaperFromService(); }
+        function onWallpaperApplied() { root.syncWallpaperFromService(); }
+    }
+
+    Connections {
+        target: Settings
+        function onBarChanged() { root.syncWallpaperFromService(); }
+    }
 
     Process {
         id: wallpaperProc

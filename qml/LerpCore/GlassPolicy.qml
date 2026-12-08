@@ -11,11 +11,7 @@ QtObject {
     readonly property var cfg: (Settings.glass && typeof Settings.glass === "object")
                                ? Settings.glass : defaults
 
-    // Reading generation makes this binding follow every settings reload.
-    readonly property string mode: {
-        Settings.generation;
-        return Settings.glassMode()
-    }
+    readonly property string mode: Settings.glassMode()
     readonly property bool solid: mode === "none"
     readonly property bool blurOn: mode !== "none" && cfg.blurEnabled !== false
 
@@ -39,20 +35,27 @@ QtObject {
     property bool gaming: false
     property bool nativeLiquidSupported: false
     property int _detectGen: 0
+    property int _detectReqId: 0
+    property int _blurMaskReqId: 0
+    property bool _blurDirty: false
+    property bool _liquidDirty: false
     readonly property var _probeCache: ({ blurMask: -1 })
+
+    function probeBlurMask() {
+        if (!nativeLiquidSupported)
+            return
+        if (_blurMaskReqId > 0)
+            HyprlandRequest.cancel(_blurMaskReqId)
+        _blurMaskReqId = HyprlandRequest.requestAsync(
+            Hyprland.requestSocketPath,
+            "lerp-liquid-stats")
+    }
 
     function resolveBlurMask() {
         if (!nativeLiquidSupported)
             return false
-        if (_probeCache.blurMask < 0) {
-            try {
-                _probeCache.blurMask = String(HyprlandRequest.request(
-                    Hyprland.requestSocketPath,
-                    "lerp-liquid-stats")).indexOf("blur_mask=1") >= 0 ? 1 : 0
-            } catch (e) {
-                _probeCache.blurMask = 0
-            }
-        }
+        if (_probeCache.blurMask < 0 && _blurMaskReqId === 0)
+            probeBlurMask()
         return _probeCache.blurMask === 1
     }
 
@@ -103,14 +106,15 @@ QtObject {
 
     function detectNativeLiquid() {
         _probeCache.blurMask = -1
-        try {
-            nativeLiquidSupported = String(HyprlandRequest.request(
-                Hyprland.requestSocketPath,
-                "getoption decoration:lerp_liquid:enabled")).indexOf("bool:") >= 0
-        } catch (e) {
-            nativeLiquidSupported = false
+        if (_detectReqId > 0)
+            HyprlandRequest.cancel(_detectReqId)
+        if (_blurMaskReqId > 0) {
+            HyprlandRequest.cancel(_blurMaskReqId)
+            _blurMaskReqId = 0
         }
-        _detectGen++
+        _detectReqId = HyprlandRequest.requestAsync(
+            Hyprland.requestSocketPath,
+            "getoption decoration:lerp_liquid:enabled")
     }
 
     function applyNativeLiquid() {
@@ -130,29 +134,80 @@ QtObject {
             + ", dark = " + (nativeDark ? "true" : "false")
             + " } } }) end")
     }
-    onNativeLiquidChanged: root.applyNativeLiquid()
-    onHyprBlurSizeChanged: root.applyHyprBlur()
-    onHyprBlurPassesChanged: root.applyHyprBlur()
-    onNativeMaterialChanged: root.applyNativeLiquid()
-    onNativeBlurPxChanged: root.applyNativeLiquid()
-    onLiquidChanged: root.applyNativeLiquid()
-    onOpacityChanged: root.applyNativeLiquid()
-    onNativeDarkChanged: root.applyNativeLiquid()
-    onNativeTintColorChanged: root.applyNativeLiquid()
-    onNativeSaturationChanged: root.applyNativeLiquid()
-    onRimChanged: root.applyNativeLiquid()
-    onGrainChanged: root.applyNativeLiquid()
-    onBlurChanged: root.applyNativeLiquid()
+
+    function scheduleBlur() {
+        root._blurDirty = true
+        syncTimer.restart()
+    }
+
+    function scheduleLiquid() {
+        root._liquidDirty = true
+        syncTimer.restart()
+    }
+
+    function flushCompositor() {
+        var doBlur = root._blurDirty
+        var doLiquid = root._liquidDirty
+        root._blurDirty = false
+        root._liquidDirty = false
+        if (doBlur)
+            root.applyHyprBlur()
+        if (doLiquid)
+            root.applyNativeLiquid()
+    }
+
+    property Timer syncTimer: Timer {
+        id: syncTimer
+        interval: 16
+        onTriggered: root.flushCompositor()
+    }
+
+    onNativeLiquidChanged: root.scheduleLiquid()
+    onHyprBlurSizeChanged: root.scheduleBlur()
+    onHyprBlurPassesChanged: root.scheduleBlur()
+    onNativeMaterialChanged: root.scheduleLiquid()
+    onNativeBlurPxChanged: root.scheduleLiquid()
+    onLiquidChanged: root.scheduleLiquid()
+    onOpacityChanged: root.scheduleLiquid()
+    onNativeDarkChanged: root.scheduleLiquid()
+    onNativeTintColorChanged: root.scheduleLiquid()
+    onNativeSaturationChanged: root.scheduleLiquid()
+    onRimChanged: root.scheduleLiquid()
+    onGrainChanged: root.scheduleLiquid()
+    onBlurChanged: root.scheduleLiquid()
 
     function syncCompositor() {
         root.detectNativeLiquid()
-        root.applyHyprBlur()
-        root.applyNativeLiquid()
+        root.scheduleBlur()
+        root.scheduleLiquid()
+    }
+
+    property Connections hyprlandReplies: Connections {
+        target: HyprlandRequest
+        function onFinished(requestId, reply, ok) {
+            if (requestId === root._detectReqId) {
+                root._detectReqId = 0
+                root.nativeLiquidSupported = ok && String(reply).indexOf("bool:") >= 0
+                root._detectGen++
+                if (root.nativeLiquidSupported) {
+                    root.probeBlurMask()
+                    root.scheduleBlur()
+                    root.scheduleLiquid()
+                }
+                return
+            }
+            if (requestId === root._blurMaskReqId) {
+                root._blurMaskReqId = 0
+                root._probeCache.blurMask = (ok && String(reply).indexOf("blur_mask=1") >= 0) ? 1 : 0
+                root._detectGen++
+            }
+        }
     }
 
     property Connections settingsReload: Connections {
         target: Settings
-        function onGenerationChanged() { root.applyNativeLiquid() }
+        function onGlassChanged() { root.scheduleLiquid() }
+        function onBarChanged() { root.scheduleLiquid() }
     }
 
     Component.onCompleted: root.syncCompositor()

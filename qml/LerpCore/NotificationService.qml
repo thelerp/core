@@ -71,7 +71,7 @@ Scope {
 
     Connections {
         target: Settings
-        function onGenerationChanged() { attachTimer.restart(); }
+        function onNotificationsChanged() { attachTimer.restart(); }
         function onReadyChanged() { attachTimer.restart(); }
     }
 
@@ -116,12 +116,12 @@ Scope {
 
     function readSettings() {
         if (!Settings.ready) return false;
-        var on = Settings.get("bar", "notificationsEnabled") !== false;
+        var on = Settings.get("notifications", "notificationsEnabled") !== false;
         if (s.wantEnabled !== on) {
             s.wantEnabled = on;
             if (!on) { s.refs = ({}); s.dropToasts(); }
         }
-        var d = Settings.get("bar", "notifDnd") === true;
+        var d = Settings.get("notifications", "notifDnd") === true;
         if (s.dnd !== d) s.dnd = d;
         return true;
     }
@@ -145,7 +145,7 @@ Scope {
         var d = v === true;
         if (s.dnd === d) return;
         s.dnd = d;
-        Settings.patch("bar", { notifDnd: d });
+        Settings.patch("notifications", { notifDnd: d });
     }
 
     function setOpen(v) {

@@ -2,9 +2,9 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 
-// The object a plugin entry receives as `ctx`: shared settings, runtime state,
-// in-memory cross-surface store, i18n helper, and the plugin's own surfaces.
-// Only trusted, first-party entries get the host facade.
+// Per-plugin context (`ctx`): settings, runtime state, cross-surface store, i18n, and surfaces.
+// QML plugins run in-process as trusted native extensions (protected by safe-mode crash recovery
+// and error circuit breakers, not OS sandboxing); only first-party entries receive `host`.
 QtObject {
     id: ctx
 
@@ -43,6 +43,7 @@ QtObject {
         var code = raw.split(".")[0].split("@")[0].split("_")[0].toLowerCase();
         return code || "en";
     }
+    // Declarative API-surface hints gating ctx.system/ctx.notify, not a security boundary.
     readonly property var capabilities: {
         var declared = ctx.manifest && Array.isArray(ctx.manifest.capabilities) ? ctx.manifest.capabilities : [];
         return Object.freeze(declared.slice());

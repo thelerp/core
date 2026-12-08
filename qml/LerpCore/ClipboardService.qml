@@ -13,10 +13,11 @@ Scope {
     id: root
 
     readonly property var barCfg: Settings.bar || ({})
+    readonly property var spotlightCfg: Settings.spotlight || ({})
     readonly property bool barEnabled: barCfg.barEnabled !== false
-    readonly property bool clipHistory: barCfg.clipHistory !== false
-    readonly property bool clipAutoPaste: barCfg.clipAutoPaste !== false
-    readonly property var emojiRecent: Array.isArray(barCfg.emojiRecent) ? barCfg.emojiRecent : []
+    readonly property bool clipHistory: spotlightCfg.clipHistory !== false
+    readonly property bool clipAutoPaste: spotlightCfg.clipAutoPaste !== false
+    readonly property var emojiRecent: Array.isArray(spotlightCfg.emojiRecent) ? spotlightCfg.emojiRecent : []
     readonly property bool use24h: barCfg.use24h !== false
     readonly property bool clipWanted: clipHistory && barEnabled && Settings.ready
 
@@ -409,7 +410,7 @@ find /usr/share /usr/local/share -maxdepth 7 -type f \\( -path '*/annotations/en
     }
 
     function setAutoPaste(on) {
-        Settings.patch("bar", { clipAutoPaste: !!on });
+        Settings.patch("spotlight", { clipAutoPaste: !!on });
     }
 
     function ensure() {
@@ -550,7 +551,7 @@ find /usr/share /usr/local/share -maxdepth 7 -type f \\( -path '*/annotations/en
         for (var i = 0; i < emojiRecent.length && next.length < 24; i++) {
             if (String(emojiRecent[i]) !== glyph) next.push(emojiRecent[i]);
         }
-        Settings.patch("bar", { emojiRecent: next });
+        Settings.patch("spotlight", { emojiRecent: next });
         Quickshell.execDetached(["sh", "-c", 'printf %s "$1" | wl-copy', "sh", glyph]);
         if (clipAutoPaste) pasteSoon();
     }

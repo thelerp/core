@@ -13,6 +13,15 @@ Scope {
     property int index: 0
     property string label: "EN"
     property string main: ""
+    property int _devicesReqId: 0
+    // Socket2 `capslock>>0|1` tracks global state across unfocused apps; falls back to CapsLock.
+    property bool _capsSocket2Seen: false
+    property bool _capsDevicesSeen: false
+    property bool _capsState: false
+    readonly property bool capsLock: (service._capsSocket2Seen || service._capsDevicesSeen)
+        ? service._capsState
+        : CapsLock.active
+    readonly property bool capsLockAvailable: service._capsSocket2Seen || service._capsDevicesSeen || CapsLock.available
 
     readonly property var names: ({
         "us": "English (US)",
@@ -221,12 +230,17 @@ Scope {
         layouts = entries;
         setActive(chosen ? String(chosen.active_keymap || "") : "",
                   chosen ? chosen.active_layout_index : undefined);
+        if (chosen && typeof chosen.capsLock === "boolean") {
+            service._capsDevicesSeen = true;
+            if (!service._capsSocket2Seen)
+                service._capsState = chosen.capsLock;
+        }
     }
 
     function refresh() {
-        try {
-            applyDevices(HyprlandRequest.request(Hyprland.requestSocketPath, "j/devices"));
-        } catch (error) {}
+        if (service._devicesReqId > 0)
+            HyprlandRequest.cancel(service._devicesReqId);
+        service._devicesReqId = HyprlandRequest.requestAsync(Hyprland.requestSocketPath, "j/devices");
     }
 
     function switchTo(position) {
@@ -237,9 +251,7 @@ Scope {
         var normalised = ((target % count) + count) % count;
         index = normalised;
         label = shortLabel(layouts[normalised].code);
-        try {
-            HyprlandRequest.request(Hyprland.requestSocketPath, "switchxkblayout all " + normalised);
-        } catch (error) {}
+        HyprlandRequest.requestAsync(Hyprland.requestSocketPath, "switchxkblayout all " + normalised);
         reconcile.restart();
     }
 
@@ -248,10 +260,30 @@ Scope {
         switchTo(index + (isFinite(delta) ? delta : 1));
     }
 
+    Connections {
+        target: HyprlandRequest
+        function onFinished(requestId, reply, ok) {
+            if (requestId !== service._devicesReqId) return;
+            service._devicesReqId = 0;
+            if (!ok) return;
+            try {
+                service.applyDevices(reply);
+            } catch (error) {}
+        }
+    }
+
     Timer {
         id: reconcile
         interval: 120
         onTriggered: service.refresh()
+    }
+
+    Connections {
+        target: CapsLock
+        function onActiveChanged() {
+            if (!service._capsSocket2Seen)
+                service._capsState = CapsLock.active;
+        }
     }
 
     Connections {
@@ -265,6 +297,12 @@ Scope {
                 if (comma < 0) return;
                 service.setActive(data.slice(comma + 1).trim());
                 reconcile.restart();
+            } else if (event.name === "capslock") {
+                var raw = String(event.data || "").trim();
+                if (raw === "1" || raw === "0") {
+                    service._capsSocket2Seen = true;
+                    service._capsState = (raw === "1");
+                }
             } else if (event.name === "configreloaded") {
                 service.refresh();
             }

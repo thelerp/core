@@ -10,7 +10,8 @@ Item {
 
     // Accessors are read from these names only, never from an arbitrary IPC-supplied name.
     readonly property var sectionRoster: [
-        "appearance", "bar", "dock", "glass", "widgets", "tokens", "plugins", "titlebars"
+        "appearance", "bar", "dock", "glass", "widgets", "tokens", "plugins", "titlebars",
+        "input", "power", "notifications", "spotlight", "system"
     ]
 
     function _hasSection(name) {
@@ -65,6 +66,15 @@ Item {
             if (payload === null || Array.isArray(payload) || typeof payload !== "object")
                 return false;
             return Settings.patch(section, payload);
+        }
+
+        function patchBatch(patches: string): bool {
+            var decoded = root._decode(patches);
+            if (!decoded.ok) return false;
+            var payload = decoded.value;
+            if (payload === null || Array.isArray(payload) || typeof payload !== "object")
+                return false;
+            return Settings.patchBatch(payload);
         }
 
         function set(section: string, key: string, value: string): bool {

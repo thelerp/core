@@ -9,13 +9,14 @@ Scope {
     id: root
 
     readonly property string defaultClassRegex: "^(steam_app_\\d+|gamescope|org\\.vinegarhq\\.sober|sober|robloxplayer.*|minecraft.*|com\\.mojang.*|lutris|heroic|.*\\.exe|osu!?|cs2|dota2|hl2_linux|factorio|terraria.*|stardew.*)$"
-    readonly property bool gamingMode: (Settings.bar || ({})).gamingMode === true
-    readonly property bool gamingAuto: (Settings.bar || ({})).gamingAuto !== false
+    readonly property bool gamingMode: (Settings.system || ({})).gamingMode === true
+    readonly property bool gamingAuto: (Settings.system || ({})).gamingAuto !== false
     property bool gamingAutoActive: false
     readonly property bool gaming: gamingMode || gamingAutoActive
-    readonly property string gamingClassRegex: (Settings.bar && Settings.bar.gamingClassRegex) ? String(Settings.bar.gamingClassRegex) : defaultClassRegex
+    readonly property string gamingClassRegex: (Settings.system && Settings.system.gamingClassRegex) ? String(Settings.system.gamingClassRegex) : defaultClassRegex
     readonly property string gamingScript: Paths.config("hypr-lerp/scripts/lerp-gaming.sh")
     property bool gamingApplied: false
+    property int _probeReqId: 0
 
     readonly property var gameClassRe: {
         try {
@@ -27,7 +28,7 @@ Scope {
     }
 
     function setGamingMode(on) {
-        Settings.patch("bar", { gamingMode: !!on });
+        Settings.patch("system", { gamingMode: !!on });
     }
 
     function toggle() {
@@ -35,14 +36,27 @@ Scope {
     }
 
     function probeGamingWindow() {
-        var w = {};
-        try {
-            w = JSON.parse(HyprlandRequest.request(Hyprland.requestSocketPath, "j/activewindow") || "{}");
-        } catch (e) {
-            w = {};
+        if (root._probeReqId > 0)
+            HyprlandRequest.cancel(root._probeReqId);
+        root._probeReqId = HyprlandRequest.requestAsync(Hyprland.requestSocketPath, "j/activewindow");
+    }
+
+    Connections {
+        target: HyprlandRequest
+        function onFinished(requestId, reply, ok) {
+            if (requestId !== root._probeReqId) return;
+            root._probeReqId = 0;
+            var w = {};
+            if (ok) {
+                try {
+                    w = JSON.parse(reply || "{}");
+                } catch (e) {
+                    w = {};
+                }
+            }
+            var cls = w["class"] || w.initialClass || "";
+            root.gamingAutoActive = root.gamingAuto && (w.fullscreen > 0 || w.fullscreen === true) && root.gameClassRe.test(cls);
         }
-        var cls = w["class"] || w.initialClass || "";
-        root.gamingAutoActive = root.gamingAuto && (w.fullscreen > 0 || w.fullscreen === true) && root.gameClassRe.test(cls);
     }
 
     onGamingChanged: gamingApply.restart()

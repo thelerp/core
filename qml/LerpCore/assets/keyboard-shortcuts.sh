@@ -69,7 +69,7 @@ BUILTINS = [
     _b("win.close", "Windows", "Close Window", "SUPER + W", "hl.dsp.window.close()"),
     _b("win.close_alt", "Windows", "Close Window (Alternate)", "SUPER + Q", "hl.dsp.window.close()"),
     _b("win.float", "Windows", "Toggle Floating Window", "SUPER + CTRL + T", 'hl.dsp.window.float({ action = "toggle" })'),
-    _b("win.workspace_mode", "Windows", "Toggle Workspace Tiling", "SUPER + T", 'hl.dsp.exec_cmd("hyprctl eval \'hl.plugin.hyprdecor.toggle_workspace_mode()\'")'),
+    _b("win.workspace_mode", "Windows", "Toggle Workspace Tiling", "SUPER + T", 'hl.dsp.exec_cmd("hyprctl eval \'hl.lerp.decor.toggle_workspace_mode()\'")'),
     _b("win.split", "Windows", "Toggle Split Direction", "SUPER + J", 'hl.dsp.layout("togglesplit")'),
 
     _b("app.terminal", "Keyboard", "Open Terminal", "SUPER + Return", 'hl.dsp.exec_cmd("sh -c \'for t in ${LERP_TERMINAL:-} kitty foot alacritty wezterm ghostty konsole; do [ -n \\"$t\\" ] && command -v \\"$t\\" >/dev/null 2>&1 && exec \\"$t\\"; done\'")'),

@@ -2,11 +2,11 @@ pragma Singleton
 
 import QtQuick
 import Quickshell
-import Quickshell.Io
 import Quickshell.Networking
+import LerpSystem
 
-// Wi-Fi state and actions come from Quickshell.Networking. The only helper process
-// is one `ip` read for IPv4 addresses. Nothing here is persisted.
+// Wi-Fi state and actions come from Quickshell.Networking; IPv4 lookup and rfkill
+// run in-process via LerpSystem.NetworkHelpers. Nothing here is persisted.
 Scope {
     id: root
 
@@ -82,9 +82,15 @@ Scope {
         return rows;
     }
 
-    property var addresses: ({})
-    readonly property string wifiIp: root.addressFor(root.wifiDevice)
-    readonly property string wiredIp: root.addressFor(root.wiredDevice)
+    property int addressRevision: 0
+    readonly property string wifiIp: {
+        root.addressRevision;
+        return root.addressFor(root.wifiDevice);
+    }
+    readonly property string wiredIp: {
+        root.addressRevision;
+        return root.addressFor(root.wiredDevice);
+    }
 
     property bool scanning: false
     property string busy: ""
@@ -132,24 +138,6 @@ Scope {
         }
     }
 
-    Process {
-        id: addressProcess
-        command: ["ip", "-4", "-o", "addr", "show", "scope", "global"]
-        stdout: StdioCollector {
-            id: addressOutput
-            onStreamFinished: {
-                var map = {};
-                var lines = String(addressOutput.text || "").split("\n");
-                var pattern = /^\s*\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)\/\d+/;
-                for (var i = 0; i < lines.length; i++) {
-                    var match = pattern.exec(lines[i]);
-                    if (match) map[match[1]] = match[2];
-                }
-                root.addresses = map;
-            }
-        }
-    }
-
     function valueOfModel(model) {
         if (!model) return [];
         if (Array.isArray(model)) return model;
@@ -178,7 +166,7 @@ Scope {
 
     function addressFor(device) {
         if (!device || !device.name) return "";
-        return String(root.addresses[device.name] || "");
+        return NetworkHelpers.ipv4Address(String(device.name));
     }
 
     // One watcher per device for address invalidation.
@@ -250,11 +238,14 @@ Scope {
         function onValuesChanged() { root.refreshAddresses(); }
     }
 
-    Component.onCompleted: root.refreshAddresses()
+    Component.onCompleted: {
+        root.airplane = NetworkHelpers.rfkillBlocked("wlan")
+            && (!BluetoothService.adapter || NetworkHelpers.rfkillBlocked("bluetooth"));
+        root.refreshAddresses();
+    }
 
     function refreshAddresses() {
-        if (addressProcess.running) return;
-        addressProcess.running = true;
+        root.addressRevision++;
     }
 
     function scanWifi() {
@@ -296,7 +287,8 @@ Scope {
     function toggleAirplane() {
         if (root.airplane) {
             root.airplane = false;
-            AppHelpers.sh("rfkill unblock all");
+            if (!NetworkHelpers.setRfkill("all", false))
+                AppHelpers.sh("rfkill unblock all");
             root.setWifiOn(root.preAirWifi);
             BluetoothService.setPowered(root.preAirBt);
         } else {
@@ -304,7 +296,8 @@ Scope {
             root.preAirBt = BluetoothService.on;
             root.airplane = true;
             BluetoothService.stopScan();
-            AppHelpers.sh("rfkill block all");
+            if (!NetworkHelpers.setRfkill("all", true))
+                AppHelpers.sh("rfkill block all");
             root.setWifiOn(false);
             BluetoothService.setPowered(false);
         }

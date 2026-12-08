@@ -14,9 +14,11 @@ Scope {
     id: s
 
     readonly property var barCfg: Settings.bar || ({})
-    readonly property var appUsage: barCfg.appUsage || Object.create(null)
-    readonly property string terminal: String(barCfg.terminal || "").trim() !== "" ? String(barCfg.terminal) : "kitty"
-    readonly property string filesCmd: String(barCfg.filesCmd || "") || "xdg-open \"$HOME\""
+    readonly property var spotlightCfg: Settings.spotlight || ({})
+    readonly property var systemCfg: Settings.system || ({})
+    readonly property var appUsage: State.appUsage || Object.create(null)
+    readonly property string terminal: String(systemCfg.terminal || "").trim() !== "" ? String(systemCfg.terminal) : "kitty"
+    readonly property string filesCmd: String(systemCfg.filesCmd || "") || "xdg-open \"$HOME\""
     readonly property var activeTl: ToplevelManager.activeToplevel
     readonly property string activeAppId: activeTl && activeTl.appId ? String(activeTl.appId) : ""
 
@@ -30,16 +32,31 @@ Scope {
     }
 
     property var activeWin: null
+    property int _activeReqId: 0
     onActiveTlChanged: s.refreshActive()
 
     function refreshActive() {
-        var reply = HyprlandRequest.request(Hyprland.requestSocketPath, "j/activewindow")
-        var parsed = null
-        try {
-            parsed = JSON.parse(reply)
-        } catch (failure) {
+        if (s._activeReqId > 0)
+            HyprlandRequest.cancel(s._activeReqId)
+        s._activeReqId = HyprlandRequest.requestAsync(Hyprland.requestSocketPath, "j/activewindow")
+    }
+
+    Connections {
+        target: HyprlandRequest
+        function onFinished(requestId, reply, ok) {
+            if (requestId !== s._activeReqId) return
+            s._activeReqId = 0
+            if (!ok) {
+                s.activeWin = null
+                return
+            }
+            var parsed = null
+            try {
+                parsed = JSON.parse(reply)
+            } catch (failure) {
+            }
+            s.activeWin = parsed && parsed.address ? parsed : null
         }
-        activeWin = parsed && parsed.address ? parsed : null
     }
 
     function needle(query) {
@@ -196,7 +213,7 @@ Scope {
         }
         var prev = Object.prototype.hasOwnProperty.call(usage, entry.id) ? Number(usage[entry.id]) : 0
         usage[entry.id] = (isFinite(prev) ? prev : 0) + 1
-        Settings.patch("bar", { appUsage: usage })
+        State.set("appUsage", usage)
         launchPending = entry
         launchTimer.restart()
     }
@@ -429,12 +446,12 @@ Scope {
 
     function homeItems(query) {
         var raw = String(query || "")
-        var allowApps = barCfg.spotlightApps !== false
-        var allowFiles = barCfg.spotlightFiles !== false
-        var allowCalc = barCfg.spotlightCalc !== false
-        var allowActions = barCfg.spotlightActions !== false
-        var allowWindows = barCfg.spotlightWindows !== false
-        var allowWeb = barCfg.spotlightWeb !== false
+        var allowApps = spotlightCfg.spotlightApps !== false
+        var allowFiles = spotlightCfg.spotlightFiles !== false
+        var allowCalc = spotlightCfg.spotlightCalc !== false
+        var allowActions = spotlightCfg.spotlightActions !== false
+        var allowWindows = spotlightCfg.spotlightWindows !== false
+        var allowWeb = spotlightCfg.spotlightWeb !== false
         var fileMatch = /^\s*(?:file|find)\s+/i.exec(raw)
         if (fileMatch) {
             if (!allowFiles) return []
