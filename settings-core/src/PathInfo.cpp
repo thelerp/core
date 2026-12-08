@@ -1,6 +1,7 @@
 #include "PathInfo.h"
 
 #include "FileUtils.h"
+#include "PosixHelpers.h"
 
 #include <QColor>
 #include <QCryptographicHash>
@@ -9,20 +10,27 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
+#include <QImageReader>
 #include <QMimeDatabase>
 #include <QMimeType>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QTemporaryFile>
 #include <QTimer>
+#include <QXmlStreamReader>
 #include <QtEndian>
 
 #include <algorithm>
+#include <cerrno>
+#include <cmath>
 #include <fcntl.h>
 #include <limits>
 #include <pwd.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <zlib.h>
 
 namespace {
@@ -31,8 +39,127 @@ constexpr int kLargeSize = 256;
 constexpr int kMaxRunning = 2;
 constexpr int kTimeoutMs = 20000;
 constexpr qsizetype kMaxInflatedBytes = 16 * 1024 * 1024;
+constexpr qint64 kMaxXbelBytes = 8 * 1024 * 1024;
+constexpr int kMaxToneSampleDim = 256;
+constexpr qint64 kMaxToneFileBytes = 64 * 1024 * 1024;
+constexpr int kMaxToneImageDim = 16384;
+constexpr qint64 kMaxToneImagePixels = 64000000;
 
 const char *const kSizeDirs[] = {"xx-large", "x-large", "large", "normal"};
+
+QString resolveXdgDataHome()
+{
+    const QString envVal = qEnvironmentVariable("XDG_DATA_HOME").trimmed();
+    if (!envVal.isEmpty() && QDir::isAbsolutePath(envVal))
+        return QDir::cleanPath(envVal);
+    return QDir::cleanPath(QDir::homePath() + QStringLiteral("/.local/share"));
+}
+
+int hexNibble(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F')
+        return 10 + (c - 'A');
+    return -1;
+}
+
+QString decodeFileUrl(const QString &href)
+{
+    if (!href.startsWith(QLatin1String("file://")))
+        return {};
+
+    QString rest = href.mid(7);
+    const qsizetype qPos = rest.indexOf(QLatin1Char('?'));
+    const qsizetype hPos = rest.indexOf(QLatin1Char('#'));
+    qsizetype cut = -1;
+    if (qPos >= 0 && hPos >= 0)
+        cut = std::min(qPos, hPos);
+    else if (qPos >= 0)
+        cut = qPos;
+    else if (hPos >= 0)
+        cut = hPos;
+    if (cut >= 0)
+        rest.truncate(cut);
+
+    if (rest.startsWith(QLatin1String("localhost/")))
+        rest = rest.mid(9);
+    if (!rest.startsWith(QLatin1Char('/')))
+        return {};
+
+    for (const QChar ch : rest) {
+        const char16_t u = ch.unicode();
+        if (u == 0 || u == '\n' || u == '\r')
+            return {};
+    }
+
+    const QByteArray utf8 = rest.toUtf8();
+    QByteArray decoded;
+    decoded.reserve(utf8.size());
+    for (qsizetype i = 0; i < utf8.size(); ++i) {
+        const char c = utf8.at(i);
+        if (c == '%' && i + 2 < utf8.size()) {
+            const int hi = hexNibble(utf8.at(i + 1));
+            const int lo = hexNibble(utf8.at(i + 2));
+            if (hi >= 0 && lo >= 0) {
+                const int code = (hi << 4) | lo;
+                if (code == 0 || code == '\n' || code == '\r' || code == '/')
+                    return {};
+                decoded.append(static_cast<char>(code));
+                i += 2;
+                continue;
+            }
+        }
+        decoded.append(c);
+    }
+
+    const QString path = QFile::decodeName(decoded);
+    if (!path.startsWith(QLatin1Char('/')))
+        return {};
+    return QDir::cleanPath(path);
+}
+
+qint64 parseXbelTimestamp(QStringView raw)
+{
+    const QString text = raw.toString().trimmed();
+    if (text.isEmpty())
+        return 0;
+    QDateTime dt = QDateTime::fromString(text, Qt::ISODateWithMs);
+    if (!dt.isValid())
+        dt = QDateTime::fromString(text, Qt::ISODate);
+    if (!dt.isValid())
+        return 0;
+    const qint64 secs = dt.toSecsSinceEpoch();
+    return secs > 0 ? secs : 0;
+}
+
+bool isExcludedRecentPath(const QString &path)
+{
+    if (path.endsWith(QLatin1String(".part"))
+        || path.endsWith(QLatin1String(".crdownload"))
+        || path.endsWith(QLatin1String(".tmp"))
+        || path.endsWith(QLatin1String(".swp"))) {
+        return true;
+    }
+    if (path.contains(QLatin1String("/.cache/"))
+        || path.contains(QLatin1String("/.local/share/Trash/"))) {
+        return true;
+    }
+    return false;
+}
+
+QVariantMap invalidToneResult()
+{
+    return {
+        {QStringLiteral("valid"), false},
+        {QStringLiteral("luma"), 0.0},
+        {QStringLiteral("value"), 0.0},
+        {QStringLiteral("spread"), 0.0},
+        {QStringLiteral("tone"), QString()},
+    };
+}
 
 QString cacheRoot()
 {
@@ -612,6 +739,284 @@ QString PathInfo::writeSolidColorPng(const QString &hex) const
     if (!FileUtils::savePngAtomic(image, targetPath))
         return {};
     return targetPath;
+}
+
+QVariantList PathInfo::recentFiles(int limit, const QString &xbelPath) const
+{
+    if (limit <= 0)
+        return {};
+
+    const QString resolvedPath = xbelPath.isEmpty()
+        ? (resolveXdgDataHome() + QStringLiteral("/recently-used.xbel"))
+        : xbelPath;
+    if (resolvedPath.isEmpty())
+        return {};
+
+    const QByteArray native = QFile::encodeName(resolvedPath);
+    int fd = -1;
+    do {
+        fd = ::open(native.constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0)
+        return {};
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0
+        || !S_ISREG(st.st_mode)
+        || st.st_size < 0
+        || st.st_size > kMaxXbelBytes) {
+        ::close(fd);
+        return {};
+    }
+
+    QByteArray raw;
+    if (st.st_size > 0)
+        raw.reserve(static_cast<qsizetype>(st.st_size));
+
+    char chunk[16384];
+    for (;;) {
+        const ssize_t n = ::read(fd, chunk, sizeof(chunk));
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            ::close(fd);
+            return {};
+        }
+        if (n == 0)
+            break;
+        if (raw.size() + static_cast<qsizetype>(n) > kMaxXbelBytes) {
+            ::close(fd);
+            return {};
+        }
+        raw.append(chunk, static_cast<qsizetype>(n));
+    }
+    ::close(fd);
+    if (raw.isEmpty())
+        return {};
+
+    struct RecentEntry {
+        qint64 epoch = 0;
+        QString kind;
+        QString path;
+    };
+
+    constexpr auto kBookmarkNs = "http://www.freedesktop.org/standards/desktop-bookmarks";
+
+    QList<RecentEntry> entries;
+    QXmlStreamReader xml(raw);
+    while (!xml.atEnd() && !xml.hasError()) {
+        if (xml.readNext() != QXmlStreamReader::StartElement)
+            continue;
+        if (xml.name() != QLatin1String("bookmark"))
+            continue;
+
+        const QXmlStreamAttributes attrs = xml.attributes();
+        qint64 epoch = parseXbelTimestamp(attrs.value(QLatin1String("visited")));
+        if (epoch <= 0)
+            epoch = parseXbelTimestamp(attrs.value(QLatin1String("modified")));
+        if (epoch <= 0)
+            epoch = parseXbelTimestamp(attrs.value(QLatin1String("added")));
+        const QString href = attrs.value(QLatin1String("href")).toString();
+
+        bool isPrivate = false;
+        int depth = 1;
+        while (depth > 0 && !xml.atEnd() && !xml.hasError()) {
+            const auto token = xml.readNext();
+            if (token == QXmlStreamReader::StartElement) {
+                ++depth;
+                if (xml.name() == QLatin1String("private")
+                    && (xml.namespaceUri() == QLatin1String(kBookmarkNs)
+                        || xml.qualifiedName() == QLatin1String("bookmark:private"))) {
+                    isPrivate = true;
+                }
+            } else if (token == QXmlStreamReader::EndElement) {
+                --depth;
+            }
+        }
+        if (xml.hasError() || isPrivate || epoch <= 0)
+            continue;
+
+        const QString path = decodeFileUrl(href);
+        if (path.isEmpty() || isExcludedRecentPath(path))
+            continue;
+
+        const QFileInfo fi(path);
+        if (!fi.exists())
+            continue;
+
+        QString kind;
+        if (fi.isDir())
+            kind = QStringLiteral("d");
+        else if (fi.isFile())
+            kind = QStringLiteral("f");
+        else
+            continue;
+
+        entries.append(RecentEntry{epoch, kind, path});
+    }
+
+    std::sort(entries.begin(), entries.end(), [](const RecentEntry &a, const RecentEntry &b) {
+        if (a.epoch != b.epoch)
+            return a.epoch > b.epoch;
+        return a.path < b.path;
+    });
+
+    QVariantList out;
+    out.reserve(std::min<qsizetype>(entries.size(), limit));
+    QSet<QString> seen;
+    for (const RecentEntry &entry : entries) {
+        if (seen.contains(entry.path))
+            continue;
+        seen.insert(entry.path);
+        out << QVariantMap{
+            {QStringLiteral("t"), entry.epoch},
+            {QStringLiteral("kind"), entry.kind},
+            {QStringLiteral("path"), entry.path},
+        };
+        if (out.size() >= limit)
+            break;
+    }
+    return out;
+}
+
+QVariantMap PathInfo::sampleImageTone(const QString &imagePath,
+                                      double yFraction,
+                                      double heightFraction) const
+{
+    if (imagePath.isEmpty())
+        return invalidToneResult();
+    if (!std::isfinite(yFraction) || !std::isfinite(heightFraction))
+        return invalidToneResult();
+    if (heightFraction <= 0.0 || yFraction >= 1.0)
+        return invalidToneResult();
+
+    const QByteArray native = QFile::encodeName(imagePath);
+    int fd = -1;
+    do {
+        fd = ::open(native.constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0)
+        return invalidToneResult();
+
+    struct stat st{};
+    const bool validFile = (::fstat(fd, &st) == 0)
+        && S_ISREG(st.st_mode)
+        && st.st_size > 0
+        && st.st_size <= kMaxToneFileBytes;
+    if (!validFile) {
+        ::close(fd);
+        return invalidToneResult();
+    }
+
+    const double yf = std::clamp(yFraction, 0.0, 1.0);
+    const double hf = std::clamp(heightFraction, 0.0, 1.0);
+    const QString cacheKey = QStringLiteral("%1|%2|%3|%4|%5|%6")
+                                 .arg(imagePath)
+                                 .arg(static_cast<qint64>(st.st_mtim.tv_sec))
+                                 .arg(static_cast<qint64>(st.st_mtim.tv_nsec))
+                                 .arg(static_cast<qint64>(st.st_size))
+                                 .arg(qRound(yf * 10000.0))
+                                 .arg(qRound(hf * 10000.0));
+    static QMutex toneCacheMutex;
+    static QHash<QString, QVariantMap> toneCache;
+    static QStringList toneCacheOrder;
+    {
+        QMutexLocker lock(&toneCacheMutex);
+        if (auto it = toneCache.constFind(cacheKey); it != toneCache.constEnd()) {
+            const QVariantMap cached = it.value();
+            lock.unlock();
+            ::close(fd);
+            return cached;
+        }
+    }
+
+    QFile file;
+    if (!file.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
+        ::close(fd);
+        return invalidToneResult();
+    }
+
+    QImageReader reader(&file);
+    reader.setAutoTransform(true);
+    if (!reader.canRead())
+        return invalidToneResult();
+
+    const QSize origSize = reader.size();
+    if (!origSize.isValid()
+        || origSize.width() <= 0 || origSize.height() <= 0
+        || origSize.width() > kMaxToneImageDim || origSize.height() > kMaxToneImageDim
+        || static_cast<qint64>(origSize.width()) * origSize.height() > kMaxToneImagePixels) {
+        return invalidToneResult();
+    }
+    if (origSize.width() > kMaxToneSampleDim || origSize.height() > kMaxToneSampleDim) {
+        QSize target = origSize.scaled(kMaxToneSampleDim, kMaxToneSampleDim, Qt::KeepAspectRatio);
+        target.setWidth(std::max(1, target.width()));
+        target.setHeight(std::max(1, target.height()));
+        reader.setScaledSize(target);
+    }
+
+    QImage image = reader.read();
+    if (image.isNull() || image.width() <= 0 || image.height() <= 0)
+        return invalidToneResult();
+
+    if (image.width() > kMaxToneSampleDim || image.height() > kMaxToneSampleDim) {
+        image = image.scaled(kMaxToneSampleDim, kMaxToneSampleDim,
+                             Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+    if (image.format() != QImage::Format_RGB888)
+        image = image.convertToFormat(QImage::Format_RGB888);
+
+    const int width = image.width();
+    const int height = image.height();
+    const int y0 = std::clamp(static_cast<int>(std::floor(yf * height)), 0, height - 1);
+    const int y1 = std::clamp(static_cast<int>(std::ceil((yf + hf) * height)), y0 + 1, height);
+
+    double sumL = 0.0;
+    double sumL2 = 0.0;
+    qint64 count = 0;
+    for (int y = y0; y < y1; ++y) {
+        const uchar *row = image.constScanLine(y);
+        for (int x = 0; x < width; ++x) {
+            const double r = static_cast<double>(row[x * 3]);
+            const double g = static_cast<double>(row[x * 3 + 1]);
+            const double b = static_cast<double>(row[x * 3 + 2]);
+            const double l = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+            sumL += l;
+            sumL2 += l * l;
+            ++count;
+        }
+    }
+    if (count <= 0)
+        return invalidToneResult();
+
+    const double invCount = 1.0 / static_cast<double>(count);
+    const double luma = std::clamp(sumL * invCount, 0.0, 1.0);
+    const double variance = std::max(0.0, sumL2 * invCount - luma * luma);
+    const double spread = std::clamp(std::sqrt(variance), 0.0, 0.5);
+
+    const QVariantMap result = {
+        {QStringLiteral("valid"), true},
+        {QStringLiteral("luma"), luma},
+        {QStringLiteral("value"), luma},
+        {QStringLiteral("spread"), spread},
+        {QStringLiteral("tone"), luma >= 0.5 ? QStringLiteral("light") : QStringLiteral("dark")},
+    };
+    {
+        QMutexLocker lock(&toneCacheMutex);
+        constexpr qsizetype kMaxToneCacheEntries = 32;
+        if (!toneCache.contains(cacheKey)) {
+            if (toneCacheOrder.size() >= kMaxToneCacheEntries)
+                toneCache.remove(toneCacheOrder.takeFirst());
+            toneCacheOrder.append(cacheKey);
+        }
+        toneCache.insert(cacheKey, result);
+    }
+    return result;
+}
+
+bool PathInfo::ensureDir(const QString &path, int mode) const
+{
+    return LerpPosix::ensureOwnedDir(path, static_cast<mode_t>(mode & 0777));
 }
 
 void PathInfo::requestThumbnail(const QString &path)

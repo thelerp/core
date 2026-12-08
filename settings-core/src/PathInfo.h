@@ -20,6 +20,9 @@ class QProcess;
 //   listStack(dir, limit)  -> [{ name, path, isDir, isImage }, ...]
 //   scanDesktopEntries(dirs, options) -> [{ path, id, name, exec, icon, flatpak, mimeType }, ...]
 //   writeSolidColorPng(hex) -> cached 64x64 solid-colour PNG path, or "" on error
+//   recentFiles(limit, xbelPath) -> [{ t, kind: "d"|"f", path }, ...]
+//   sampleImageTone(imagePath, yFraction, heightFraction) -> { valid, luma, value, spread, tone }
+//   ensureDir(path, mode)  -> creates directory hierarchy and enforces permissions
 //   requestThumbnail(path) -> thumbnailReady(path, thumb) once a preview exists
 //
 // Follows the freedesktop Thumbnail Managing Standard the way GIO/Nautilus do:
@@ -44,6 +47,11 @@ public:
     Q_INVOKABLE QVariantList scanDesktopEntries(const QStringList &dirs = {},
                                                 const QVariantMap &options = {}) const;
     Q_INVOKABLE QString writeSolidColorPng(const QString &hex) const;
+    Q_INVOKABLE QVariantList recentFiles(int limit = 40, const QString &xbelPath = QString()) const;
+    Q_INVOKABLE QVariantMap sampleImageTone(const QString &imagePath,
+                                            double yFraction = 0.0,
+                                            double heightFraction = 0.08) const;
+    Q_INVOKABLE bool ensureDir(const QString &path, int mode = 0700) const;
     Q_INVOKABLE void requestThumbnail(const QString &path);
 
     struct Thumbnailer {

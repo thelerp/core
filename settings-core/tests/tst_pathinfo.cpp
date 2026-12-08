@@ -14,6 +14,8 @@
 #include <QTest>
 #include <QtEndian>
 
+#include <sys/stat.h>
+
 // LerpFiles.PathInfo: native file facts for the Dock's pinned files and folders.
 class TestPathInfo : public QObject
 {
@@ -33,6 +35,9 @@ private slots:
     void listStackListsEntriesWithLimit();
     void scanDesktopEntriesFiltersAndDeduplicates();
     void writeSolidColorPngValidatesAndWritesRgb();
+    void recentFilesParsesXbelAndSkipsUntimed();
+    void sampleImageToneMeasuresLightAndDark();
+    void ensureDirCreatesWithModeAndRejectsSymlink();
 
 private:
     QTemporaryDir m_home;
@@ -378,6 +383,193 @@ void TestPathInfo::writeSolidColorPngValidatesAndWritesRgb()
     };
     for (const QString &bad : invalid)
         QCOMPARE(info.writeSolidColorPng(bad), QString());
+}
+
+void TestPathInfo::recentFilesParsesXbelAndSkipsUntimed()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+
+    auto makeFile = [&](const QString &relPath, const QByteArray &data = "x") -> QString {
+        const QString full = temp.filePath(relPath);
+        if (!QDir().mkpath(QFileInfo(full).absolutePath()))
+            return {};
+        QFile f(full);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            return {};
+        f.write(data);
+        return QDir::cleanPath(full);
+    };
+
+    const QString reportFile = makeFile(QStringLiteral("report.txt"), "report");
+    QVERIFY(!reportFile.isEmpty());
+    const QString projectsDir = QDir::cleanPath(temp.filePath(QStringLiteral("Projects")));
+    QVERIFY(QDir().mkpath(projectsDir));
+    const QString spacedFile = makeFile(QStringLiteral("my doc.txt"), "doc");
+    QVERIFY(!spacedFile.isEmpty());
+    const QString untimedFile = makeFile(QStringLiteral("untimed.txt"), "no timestamp");
+    QVERIFY(!untimedFile.isEmpty());
+    const QString partFile = makeFile(QStringLiteral("download.bin.part"), "partial");
+    QVERIFY(!partFile.isEmpty());
+    const QString trashFile = makeFile(QStringLiteral(".local/share/Trash/files/trashed.txt"), "old");
+    QVERIFY(!trashFile.isEmpty());
+    const QString privateFile = makeFile(QStringLiteral("secret.txt"), "private");
+    QVERIFY(!privateFile.isEmpty());
+    const QString fragFile = makeFile(QStringLiteral("doc.txt"), "fragment");
+    QVERIFY(!fragFile.isEmpty());
+    const QString encodedSlashFile = makeFile(QStringLiteral("sub/encoded.txt"), "slash");
+    QVERIFY(!encodedSlashFile.isEmpty());
+    const QString missingFile = QDir::cleanPath(temp.filePath(QStringLiteral("does-not-exist.txt")));
+
+    const QString tReportStr = QStringLiteral("2025-02-10T12:00:00Z");
+    const QString tDirStr = QStringLiteral("2025-02-11T08:30:00Z");
+    const QString tFragStr = QStringLiteral("2025-02-11T10:00:00Z");
+    const QString tSpacedOldStr = QStringLiteral("2025-02-01T00:00:00Z");
+    const QString tSpacedNewStr = QStringLiteral("2025-02-12T09:00:00Z");
+
+    const qint64 tReport = QDateTime::fromString(tReportStr, Qt::ISODate).toSecsSinceEpoch();
+    const qint64 tDir = QDateTime::fromString(tDirStr, Qt::ISODate).toSecsSinceEpoch();
+    const qint64 tFrag = QDateTime::fromString(tFragStr, Qt::ISODate).toSecsSinceEpoch();
+    const qint64 tSpacedNew = QDateTime::fromString(tSpacedNewStr, Qt::ISODate).toSecsSinceEpoch();
+
+    const QString spacedHref = QStringLiteral("file://")
+        + QDir::cleanPath(temp.path()) + QStringLiteral("/my%20doc.txt");
+    const QString fragHref = QStringLiteral("file://") + fragFile + QStringLiteral("#page=2");
+    const QString encodedSlashHref = QStringLiteral("file://")
+        + QDir::cleanPath(temp.path()) + QStringLiteral("/sub%2Fencoded.txt");
+
+    const QString xbelXml = QStringLiteral(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<xbel version=\"1.0\" xmlns:bookmark=\"http://www.freedesktop.org/standards/desktop-bookmarks\">\n"
+        "  <bookmark href=\"file://%1\" visited=\"%2\"/>\n"
+        "  <bookmark href=\"file://%3\" modified=\"%4\"/>\n"
+        "  <bookmark href=\"%5\" visited=\"%6\"/>\n"
+        "  <bookmark href=\"%5\" added=\"%7\"/>\n"
+        "  <bookmark href=\"file://%8\"/>\n"
+        "  <bookmark href=\"file://%9\" visited=\"2025-02-13T00:00:00Z\"/>\n"
+        "  <bookmark href=\"file://%10\" visited=\"2025-02-13T01:00:00Z\"/>\n"
+        "  <bookmark href=\"file://%11\" visited=\"2025-02-13T02:00:00Z\"/>\n"
+        "  <bookmark href=\"file://%12\" visited=\"2025-02-13T03:00:00Z\">\n"
+        "    <info><metadata owner=\"http://freedesktop.org\"><bookmark:private/></metadata></info>\n"
+        "  </bookmark>\n"
+        "  <bookmark href=\"%13\" visited=\"%14\"/>\n"
+        "  <bookmark href=\"%15\" visited=\"2025-02-13T04:00:00Z\"/>\n"
+        "</xbel>\n")
+        .arg(reportFile, tReportStr, projectsDir, tDirStr, spacedHref, tSpacedOldStr,
+             tSpacedNewStr, untimedFile, partFile)
+        .arg(trashFile, missingFile, privateFile, fragHref, tFragStr, encodedSlashHref);
+
+    const QString xbelPath = makeFile(QStringLiteral("recently-used.xbel"), xbelXml.toUtf8());
+
+    PathInfo info;
+    const QVariantList results = info.recentFiles(40, xbelPath);
+    QCOMPARE(results.size(), 4);
+
+    const QVariantMap first = results.at(0).toMap();
+    QCOMPARE(first.value(QStringLiteral("t")).toLongLong(), tSpacedNew);
+    QCOMPARE(first.value(QStringLiteral("kind")).toString(), QStringLiteral("f"));
+    QCOMPARE(first.value(QStringLiteral("path")).toString(), spacedFile);
+
+    const QVariantMap second = results.at(1).toMap();
+    QCOMPARE(second.value(QStringLiteral("t")).toLongLong(), tFrag);
+    QCOMPARE(second.value(QStringLiteral("kind")).toString(), QStringLiteral("f"));
+    QCOMPARE(second.value(QStringLiteral("path")).toString(), fragFile);
+
+    const QVariantMap third = results.at(2).toMap();
+    QCOMPARE(third.value(QStringLiteral("t")).toLongLong(), tDir);
+    QCOMPARE(third.value(QStringLiteral("kind")).toString(), QStringLiteral("d"));
+    QCOMPARE(third.value(QStringLiteral("path")).toString(), projectsDir);
+
+    const QVariantMap fourth = results.at(3).toMap();
+    QCOMPARE(fourth.value(QStringLiteral("t")).toLongLong(), tReport);
+    QCOMPARE(fourth.value(QStringLiteral("kind")).toString(), QStringLiteral("f"));
+    QCOMPARE(fourth.value(QStringLiteral("path")).toString(), reportFile);
+
+    const QVariantList limited = info.recentFiles(2, xbelPath);
+    QCOMPARE(limited.size(), 2);
+    QCOMPARE(limited.at(0).toMap().value(QStringLiteral("path")).toString(), spacedFile);
+    QCOMPARE(limited.at(1).toMap().value(QStringLiteral("path")).toString(), fragFile);
+
+    QVERIFY(info.recentFiles(0, xbelPath).isEmpty());
+}
+
+void TestPathInfo::sampleImageToneMeasuresLightAndDark()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+
+    QImage img(64, 64, QImage::Format_RGB888);
+    for (int y = 0; y < 64; ++y) {
+        const QColor color = (y < 32) ? QColor(255, 255, 255) : QColor(0, 0, 0);
+        for (int x = 0; x < 64; ++x)
+            img.setPixelColor(x, y, color);
+    }
+
+    const QString imgPath = temp.filePath(QStringLiteral("split.png"));
+    QVERIFY(img.save(imgPath, "PNG"));
+
+    PathInfo info;
+    const QVariantMap top = info.sampleImageTone(imgPath, 0.0, 0.25);
+    QCOMPARE(top.value(QStringLiteral("valid")).toBool(), true);
+    QCOMPARE(top.value(QStringLiteral("tone")).toString(), QStringLiteral("light"));
+    QVERIFY(top.value(QStringLiteral("luma")).toDouble() > 0.9);
+    QVERIFY(top.value(QStringLiteral("value")).toDouble() > 0.9);
+    QVERIFY(top.value(QStringLiteral("spread")).toDouble() < 0.05);
+
+    const QVariantMap bottom = info.sampleImageTone(imgPath, 0.75, 0.25);
+    QCOMPARE(bottom.value(QStringLiteral("valid")).toBool(), true);
+    QCOMPARE(bottom.value(QStringLiteral("tone")).toString(), QStringLiteral("dark"));
+    QVERIFY(bottom.value(QStringLiteral("luma")).toDouble() < 0.1);
+    QVERIFY(bottom.value(QStringLiteral("value")).toDouble() < 0.1);
+    QVERIFY(bottom.value(QStringLiteral("spread")).toDouble() < 0.05);
+
+    const QVariantMap full = info.sampleImageTone(imgPath, 0.0, 1.0);
+    QCOMPARE(full.value(QStringLiteral("valid")).toBool(), true);
+    QVERIFY(full.value(QStringLiteral("spread")).toDouble() > 0.4);
+
+    QCOMPARE(info.sampleImageTone(QString(), 0.0, 0.25).value(QStringLiteral("valid")).toBool(), false);
+    QCOMPARE(info.sampleImageTone(temp.filePath(QStringLiteral("missing.png")), 0.0, 0.25)
+                 .value(QStringLiteral("valid")).toBool(),
+             false);
+    QCOMPARE(info.sampleImageTone(imgPath, 0.0, 0.0).value(QStringLiteral("valid")).toBool(), false);
+    QCOMPARE(info.sampleImageTone(imgPath, 1.0, 0.25).value(QStringLiteral("valid")).toBool(), false);
+}
+
+void TestPathInfo::ensureDirCreatesWithModeAndRejectsSymlink()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+
+    PathInfo info;
+    const QString nested = temp.filePath(QStringLiteral("nested/deep/private"));
+    QVERIFY(info.ensureDir(nested, 0700));
+
+    struct stat st{};
+    const QByteArray nativeNested = QFile::encodeName(nested);
+    QCOMPARE(::lstat(nativeNested.constData(), &st), 0);
+    QVERIFY(S_ISDIR(st.st_mode));
+    QCOMPARE(static_cast<int>(st.st_mode & 0777), 0700);
+
+    QVERIFY(info.ensureDir(nested, 0750));
+    QCOMPARE(::lstat(nativeNested.constData(), &st), 0);
+    QCOMPARE(static_cast<int>(st.st_mode & 0777), 0750);
+
+    const QString realTarget = temp.filePath(QStringLiteral("real-dir"));
+    QVERIFY(QDir().mkpath(realTarget));
+    const QString linkPath = temp.filePath(QStringLiteral("symlink-dir"));
+    QVERIFY(QFile::link(realTarget, linkPath));
+    QCOMPARE(info.ensureDir(linkPath, 0700), false);
+
+    const QString regFile = temp.filePath(QStringLiteral("regular.txt"));
+    QFile f(regFile);
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write("data");
+    f.close();
+    QCOMPARE(info.ensureDir(regFile, 0700), false);
+    QCOMPARE(info.ensureDir(QString(), 0700), false);
+    QCOMPARE(info.ensureDir(QStringLiteral("/"), 0700), false);
+    QCOMPARE(info.ensureDir(QStringLiteral("relative/dir"), 0700), false);
+    QCOMPARE(info.ensureDir(QStringLiteral("/tmp/../etc/lerp-test"), 0700), false);
 }
 
 QTEST_GUILESS_MAIN(TestPathInfo)
