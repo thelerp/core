@@ -8,6 +8,7 @@ import Quickshell.Hyprland
 import Quickshell.Io
 import Quickshell.Wayland
 import LerpSystem
+import "." as Core
 import "lib/I18n.js" as I18n
 
 Scope {
@@ -16,7 +17,7 @@ Scope {
     readonly property var barCfg: Settings.bar || ({})
     readonly property var spotlightCfg: Settings.spotlight || ({})
     readonly property var systemCfg: Settings.system || ({})
-    readonly property var appUsage: State.appUsage || Object.create(null)
+    readonly property var appUsage: Core.State.appUsage || Object.create(null)
     readonly property string terminal: String(systemCfg.terminal || "").trim() !== "" ? String(systemCfg.terminal) : "kitty"
     readonly property string filesCmd: String(systemCfg.filesCmd || "") || "xdg-open \"$HOME\""
     readonly property var activeTl: ToplevelManager.activeToplevel
@@ -213,7 +214,7 @@ Scope {
         }
         var prev = Object.prototype.hasOwnProperty.call(usage, entry.id) ? Number(usage[entry.id]) : 0
         usage[entry.id] = (isFinite(prev) ? prev : 0) + 1
-        State.set("appUsage", usage)
+        Core.State.set("appUsage", usage)
         launchPending = entry
         launchTimer.restart()
     }
