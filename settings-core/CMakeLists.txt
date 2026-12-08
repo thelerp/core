@@ -152,6 +152,8 @@ lerp_stage_qml_backing(lerpplugins)
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
     pkg_check_modules(WAYLAND_CLIENT QUIET IMPORTED_TARGET wayland-client)
+    pkg_check_modules(GIO QUIET IMPORTED_TARGET gio-2.0)
+    pkg_check_modules(LIBPULSE QUIET IMPORTED_TARGET libpulse)
 endif()
 find_program(WAYLAND_SCANNER wayland-scanner)
 
@@ -199,6 +201,17 @@ qt_add_qml_module(lerpsystem
         src/ProcessInfo.h
         src/BackdropShape.cpp
         src/BackdropShape.h
+        src/DBusHelpers.h
+        src/GSettingsBridge.cpp
+        src/GSettingsBridge.h
+        src/SystemInfo.cpp
+        src/SystemInfo.h
+        src/SystemdBridge.cpp
+        src/SystemdBridge.h
+        src/AccountsBridge.cpp
+        src/AccountsBridge.h
+        src/NetworkBridge.cpp
+        src/NetworkBridge.h
         ${LERP_BLUR_PROTO_SOURCES}
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/qml/LerpSystem"
 )
@@ -207,6 +220,14 @@ target_link_libraries(lerpsystem PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::DBus
 if(TARGET PkgConfig::WAYLAND_CLIENT)
     target_compile_definitions(lerpsystem PRIVATE LERP_HAVE_WAYLAND_CLIENT=1)
     target_link_libraries(lerpsystem PRIVATE PkgConfig::WAYLAND_CLIENT)
+endif()
+if(TARGET PkgConfig::GIO)
+    target_compile_definitions(lerpsystem PRIVATE LERP_HAVE_GIO=1)
+    target_link_libraries(lerpsystem PRIVATE PkgConfig::GIO)
+endif()
+if(TARGET PkgConfig::LIBPULSE)
+    target_compile_definitions(lerpsystem PRIVATE LERP_HAVE_PULSE=1)
+    target_link_libraries(lerpsystem PRIVATE PkgConfig::LIBPULSE)
 endif()
 if(LERP_BLUR_PROTO_SOURCES)
     target_compile_definitions(lerpsystem PRIVATE LERP_HAVE_BLUR_PROTOCOL=1)
