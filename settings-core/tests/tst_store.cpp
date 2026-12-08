@@ -72,6 +72,10 @@ private slots:
     void destructorFlushesPendingWrites();
     void readOnlyDBusSuppressesStaleInotifyAndFallsBack();
     void dbusOwnerReclaimsAfterPreviousExits();
+    void systemBaseLayerOverridesDefaultsAndSurvivesReset();
+    void modifiedTrackingAndSystemBaseComparison();
+    void systemBaseRejectsSymlinkAndOversizedFiles();
+    void reloadPicksUpUpdatedSystemBaseWhenNoUserFileExists();
 };
 
 void TestStore::missingFileUsesDefaultsAndDoesNotWrite()
@@ -1007,6 +1011,335 @@ void TestStore::dbusOwnerReclaimsAfterPreviousExits()
         return reply.type() == QDBusMessage::ReplyMessage
             && reply.arguments().value(0).toString() == QStringLiteral("39");
     }(), 2000);
+}
+
+void TestStore::systemBaseLayerOverridesDefaultsAndSurvivesReset()
+{
+    StoreFixture fixture;
+    QVERIFY(fixture.isValid());
+
+    QTemporaryDir sysDir;
+    QVERIFY(sysDir.isValid());
+    const QString sysPath = sysDir.filePath(QStringLiteral("system-config.json"));
+
+    const bool hadSysEnv = qEnvironmentVariableIsSet("LERP_SYSTEM_CONFIG");
+    const QByteArray oldSysEnv = qgetenv("LERP_SYSTEM_CONFIG");
+    auto restoreSysEnv = qScopeGuard([&]() {
+        if (hadSysEnv)
+            qputenv("LERP_SYSTEM_CONFIG", oldSysEnv);
+        else
+            qunsetenv("LERP_SYSTEM_CONFIG");
+    });
+
+    const QJsonObject sysConfig = {
+        {QStringLiteral("bar"), QJsonObject{{QStringLiteral("barHeight"), 36}}},
+        {QStringLiteral("dock"), QJsonObject{{QStringLiteral("iconSize"), 64}}},
+        {QStringLiteral("glass"), QJsonObject{{QStringLiteral("style"), QStringLiteral("frost")}}},
+    };
+    QVERIFY(StoreFixture::writeJson(sysPath, sysConfig));
+    QFile sysFileBefore(sysPath);
+    QVERIFY(sysFileBefore.open(QIODevice::ReadOnly));
+    const QByteArray sysBytesBefore = sysFileBefore.readAll();
+    sysFileBefore.close();
+
+    qputenv("LERP_SYSTEM_CONFIG", sysPath.toLocal8Bit());
+
+    {
+        SettingsStore store;
+        QCOMPARE(store.systemConfigPath(), sysPath);
+        QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 36);
+        QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("showSeconds")).toBool(), false);
+        QCOMPARE(store.get(QStringLiteral("dock"), QStringLiteral("iconSize")).toInt(), 64);
+        QCOMPARE(store.get(QStringLiteral("glass"), QStringLiteral("style")).toString(),
+                 QStringLiteral("frost"));
+        QCOMPARE(store.defaults(QStringLiteral("bar")).value(QStringLiteral("barHeight")).toInt(),
+                 36);
+        QCOMPARE(store.defaults(QStringLiteral("dock")).value(QStringLiteral("iconSize")).toInt(),
+                 64);
+        QCOMPARE(store.defaults(QStringLiteral("glass")).value(QStringLiteral("style")).toString(),
+                 QStringLiteral("frost"));
+    }
+
+    // User config overrides system base; reset restores back to system base without mutating it.
+    QVERIFY(StoreFixture::writeJson(
+        fixture.configPath(),
+        QJsonObject{{QStringLiteral("_version"), 1},
+                    {QStringLiteral("bar"), QJsonObject{{QStringLiteral("barHeight"), 42}}}}));
+
+    {
+        SettingsStore store;
+        QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 42);
+        QCOMPARE(store.get(QStringLiteral("dock"), QStringLiteral("iconSize")).toInt(), 64);
+        QCOMPARE(store.get(QStringLiteral("glass"), QStringLiteral("style")).toString(),
+                 QStringLiteral("frost"));
+
+        QVERIFY(store.reset(QStringLiteral("bar")));
+        QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 36);
+        QCOMPARE(store.defaults(QStringLiteral("bar")).value(QStringLiteral("barHeight")).toInt(),
+                 36);
+        store.flush();
+
+        const QJsonObject savedUser = StoreFixture::readJson(fixture.configPath());
+        QCOMPARE(savedUser.value(QStringLiteral("bar"))
+                     .toObject()
+                     .value(QStringLiteral("barHeight"))
+                     .toInt(),
+                 36);
+    }
+
+    QFile sysFileAfter(sysPath);
+    QVERIFY(sysFileAfter.open(QIODevice::ReadOnly));
+    QCOMPARE(sysFileAfter.readAll(), sysBytesBefore);
+    sysFileAfter.close();
+
+    // Invalid values and unknown keys in system base are coerced or ignored safely.
+    QVERIFY(QFile::remove(fixture.configPath()));
+    const QJsonObject badSysConfig = {
+        {QStringLiteral("bar"),
+         QJsonObject{{QStringLiteral("barHeight"), 999},
+                     {QStringLiteral("unknownSystemKey"), QStringLiteral("ignore-me")}}},
+        {QStringLiteral("dock"), 123},
+        {QStringLiteral("glass"),
+         QJsonObject{{QStringLiteral("style"), QStringLiteral("bogus")},
+                     {QStringLiteral("opacity"), true}}},
+    };
+    QVERIFY(StoreFixture::writeJson(sysPath, badSysConfig));
+
+    {
+        SettingsStore store;
+        QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 48);
+        QCOMPARE(store.defaults(QStringLiteral("bar")).value(QStringLiteral("barHeight")).toInt(),
+                 48);
+        QVERIFY(!store.defaults(QStringLiteral("bar")).contains(QStringLiteral("unknownSystemKey")));
+        QVERIFY(!store.bar().contains(QStringLiteral("unknownSystemKey")));
+        QCOMPARE(store.get(QStringLiteral("dock"), QStringLiteral("iconSize")).toInt(), 52);
+        QCOMPARE(store.get(QStringLiteral("glass"), QStringLiteral("style")).toString(),
+                 QStringLiteral("liquid"));
+        QCOMPARE(store.get(QStringLiteral("glass"), QStringLiteral("opacity")).toDouble(), 0.42);
+        QCOMPARE(diagnosticsWithCode(store, QStringLiteral("config.range")).size(), 1);
+        QCOMPARE(diagnosticsWithCode(store, QStringLiteral("config.enum")).size(), 1);
+        QCOMPARE(diagnosticsWithCode(store, QStringLiteral("config.type")).size(), 2);
+    }
+
+    // Malformed system base JSON falls back cleanly to embedded defaults.
+    QVERIFY(StoreFixture::writeBytes(sysPath, QByteArrayLiteral("{broken")));
+    {
+        SettingsStore store;
+        QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 28);
+        QCOMPARE(diagnosticsWithCode(store, QStringLiteral("system.parse")).size(), 1);
+    }
+}
+
+void TestStore::modifiedTrackingAndSystemBaseComparison()
+{
+    StoreFixture fixture;
+    QVERIFY(fixture.isValid());
+
+    QTemporaryDir sysDir;
+    QVERIFY(sysDir.isValid());
+    const QString sysPath = sysDir.filePath(QStringLiteral("system-config.json"));
+
+    const bool hadSysEnv = qEnvironmentVariableIsSet("LERP_SYSTEM_CONFIG");
+    const QByteArray oldSysEnv = qgetenv("LERP_SYSTEM_CONFIG");
+    auto restoreSysEnv = qScopeGuard([&]() {
+        if (hadSysEnv)
+            qputenv("LERP_SYSTEM_CONFIG", oldSysEnv);
+        else
+            qunsetenv("LERP_SYSTEM_CONFIG");
+    });
+
+    // Point to a non-existent system config so embedded defaults are tested hermetically.
+    qputenv("LERP_SYSTEM_CONFIG", sysPath.toLocal8Bit());
+
+    {
+        SettingsStore store;
+        QVERIFY(store.modifiedSummary().isEmpty());
+        QVERIFY(store.modifiedKeys(QStringLiteral("bar")).isEmpty());
+        QVERIFY(store.modifiedKeys(QStringLiteral("nonexistent")).isEmpty());
+        QCOMPARE(store.isModified(QStringLiteral("bar"), QStringLiteral("barHeight")), false);
+        QCOMPARE(store.isModified(QStringLiteral("bar"), QStringLiteral("unknownKey")), false);
+        QCOMPARE(store.isModified(QStringLiteral("nonexistent"), QStringLiteral("barHeight")),
+                 false);
+
+        QVERIFY(store.set(QStringLiteral("bar"), QStringLiteral("barHeight"), 34));
+        QCOMPARE(store.isModified(QStringLiteral("bar"), QStringLiteral("barHeight")), true);
+        QCOMPARE(store.modifiedKeys(QStringLiteral("bar")),
+                 QStringList{QStringLiteral("barHeight")});
+        QVariantMap summary = store.modifiedSummary();
+        QCOMPARE(summary.size(), 1);
+        QCOMPARE(summary.value(QStringLiteral("bar")).toStringList(),
+                 QStringList{QStringLiteral("barHeight")});
+
+        QVERIFY(store.set(QStringLiteral("dock"), QStringLiteral("iconSize"), 68));
+        summary = store.modifiedSummary();
+        QCOMPARE(summary.size(), 2);
+        QCOMPARE(summary.value(QStringLiteral("dock")).toStringList(),
+                 QStringList{QStringLiteral("iconSize")});
+
+        // Setting a key back to its default clears its modified status.
+        QVERIFY(store.set(QStringLiteral("bar"), QStringLiteral("barHeight"), 28));
+        QCOMPARE(store.isModified(QStringLiteral("bar"), QStringLiteral("barHeight")), false);
+        QVERIFY(store.modifiedKeys(QStringLiteral("bar")).isEmpty());
+        summary = store.modifiedSummary();
+        QCOMPARE(summary.size(), 1);
+        QVERIFY(!summary.contains(QStringLiteral("bar")));
+        QVERIFY(summary.contains(QStringLiteral("dock")));
+
+        // Resetting a section clears its modified status.
+        QVERIFY(store.reset(QStringLiteral("dock")));
+        QCOMPARE(store.isModified(QStringLiteral("dock"), QStringLiteral("iconSize")), false);
+        QVERIFY(store.modifiedKeys(QStringLiteral("dock")).isEmpty());
+        QVERIFY(store.modifiedSummary().isEmpty());
+    }
+
+    // Values matching the system base layer must NOT be reported as modified.
+    QVERIFY(StoreFixture::writeJson(
+        sysPath,
+        QJsonObject{{QStringLiteral("bar"), QJsonObject{{QStringLiteral("barHeight"), 36}}},
+                    {QStringLiteral("dock"), QJsonObject{{QStringLiteral("iconSize"), 64}}}}));
+    QVERIFY(StoreFixture::writeJson(
+        fixture.configPath(),
+        QJsonObject{{QStringLiteral("_version"), 1},
+                    {QStringLiteral("bar"), QJsonObject{{QStringLiteral("barHeight"), 36}}},
+                    {QStringLiteral("dock"), QJsonObject{{QStringLiteral("iconSize"), 72}}}}));
+
+    {
+        SettingsStore store;
+        QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 36);
+        QCOMPARE(store.isModified(QStringLiteral("bar"), QStringLiteral("barHeight")), false);
+        QVERIFY(store.modifiedKeys(QStringLiteral("bar")).isEmpty());
+
+        QCOMPARE(store.isModified(QStringLiteral("dock"), QStringLiteral("iconSize")), true);
+        QCOMPARE(store.modifiedSummary().size(), 1);
+        QCOMPARE(store.modifiedSummary().value(QStringLiteral("dock")).toStringList(),
+                 QStringList{QStringLiteral("iconSize")});
+
+        // Setting barHeight to the embedded default (28) differs from system base (36) -> modified.
+        QVERIFY(store.set(QStringLiteral("bar"), QStringLiteral("barHeight"), 28));
+        QCOMPARE(store.isModified(QStringLiteral("bar"), QStringLiteral("barHeight")), true);
+        QCOMPARE(store.modifiedKeys(QStringLiteral("bar")),
+                 QStringList{QStringLiteral("barHeight")});
+
+        // Resetting restores system base (36) and clears modified status.
+        QVERIFY(store.reset(QStringLiteral("bar")));
+        QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 36);
+        QCOMPARE(store.isModified(QStringLiteral("bar"), QStringLiteral("barHeight")), false);
+        QVERIFY(store.modifiedKeys(QStringLiteral("bar")).isEmpty());
+    }
+}
+
+void TestStore::systemBaseRejectsSymlinkAndOversizedFiles()
+{
+    StoreFixture fixture;
+    QVERIFY(fixture.isValid());
+
+    QTemporaryDir sysDir;
+    QVERIFY(sysDir.isValid());
+
+    const bool hadSysEnv = qEnvironmentVariableIsSet("LERP_SYSTEM_CONFIG");
+    const QByteArray oldSysEnv = qgetenv("LERP_SYSTEM_CONFIG");
+    auto restoreSysEnv = qScopeGuard([&]() {
+        if (hadSysEnv)
+            qputenv("LERP_SYSTEM_CONFIG", oldSysEnv);
+        else
+            qunsetenv("LERP_SYSTEM_CONFIG");
+    });
+
+    // Symlinked system base config must be rejected (O_NOFOLLOW) with a diagnostic.
+    const QString realTarget = sysDir.filePath(QStringLiteral("real-system.json"));
+    const QString symlinkPath = sysDir.filePath(QStringLiteral("symlink-system.json"));
+    QVERIFY(StoreFixture::writeJson(
+        realTarget,
+        QJsonObject{{QStringLiteral("bar"), QJsonObject{{QStringLiteral("barHeight"), 40}}}}));
+    QVERIFY(QFile::link(realTarget, symlinkPath));
+
+    qputenv("LERP_SYSTEM_CONFIG", symlinkPath.toLocal8Bit());
+    {
+        SettingsStore store;
+        QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 28);
+        QCOMPARE(store.defaults(QStringLiteral("bar")).value(QStringLiteral("barHeight")).toInt(),
+                 28);
+        const QVariantList diags = diagnosticsWithCode(store, QStringLiteral("system.parse"));
+        QCOMPARE(diags.size(), 1);
+        QVERIFY(!diags.first().toMap().value(QStringLiteral("message")).toString().isEmpty());
+    }
+
+    // Oversized (>2 MiB) system base config must be rejected with a diagnostic and fall back.
+    const QString hugePath = sysDir.filePath(QStringLiteral("huge-system.json"));
+    QByteArray hugePayload = QByteArrayLiteral("{\"bar\":{\"barHeight\":40}}");
+    hugePayload.append(QByteArray((2 * 1024 * 1024) + 64, ' '));
+    QVERIFY(StoreFixture::writeBytes(hugePath, hugePayload));
+
+    qputenv("LERP_SYSTEM_CONFIG", hugePath.toLocal8Bit());
+    {
+        SettingsStore store;
+        QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 28);
+        QCOMPARE(store.defaults(QStringLiteral("bar")).value(QStringLiteral("barHeight")).toInt(),
+                 28);
+        const QVariantList diags = diagnosticsWithCode(store, QStringLiteral("system.parse"));
+        QCOMPARE(diags.size(), 1);
+        QVERIFY(diags.first()
+                    .toMap()
+                    .value(QStringLiteral("message"))
+                    .toString()
+                    .contains(QStringLiteral("2 MiB")));
+    }
+}
+
+void TestStore::reloadPicksUpUpdatedSystemBaseWhenNoUserFileExists()
+{
+    StoreFixture fixture;
+    QVERIFY(fixture.isValid());
+
+    QTemporaryDir sysDir;
+    QVERIFY(sysDir.isValid());
+    const QString sysPath = sysDir.filePath(QStringLiteral("system-config.json"));
+
+    const bool hadSysEnv = qEnvironmentVariableIsSet("LERP_SYSTEM_CONFIG");
+    const QByteArray oldSysEnv = qgetenv("LERP_SYSTEM_CONFIG");
+    auto restoreSysEnv = qScopeGuard([&]() {
+        if (hadSysEnv)
+            qputenv("LERP_SYSTEM_CONFIG", oldSysEnv);
+        else
+            qunsetenv("LERP_SYSTEM_CONFIG");
+    });
+
+    QVERIFY(StoreFixture::writeJson(
+        sysPath,
+        QJsonObject{{QStringLiteral("bar"), QJsonObject{{QStringLiteral("barHeight"), 36}}},
+                    {QStringLiteral("dock"), QJsonObject{{QStringLiteral("iconSize"), 60}}}}));
+    qputenv("LERP_SYSTEM_CONFIG", sysPath.toLocal8Bit());
+
+    SettingsStore store;
+    QCOMPARE(QFile::exists(fixture.configPath()), false);
+    QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 36);
+    QCOMPARE(store.get(QStringLiteral("dock"), QStringLiteral("iconSize")).toInt(), 60);
+    QCOMPARE(store.isModified(QStringLiteral("bar"), QStringLiteral("barHeight")), false);
+    QCOMPARE(store.isModified(QStringLiteral("dock"), QStringLiteral("iconSize")), false);
+    QVERIFY(store.modifiedSummary().isEmpty());
+
+    // Update LERP_SYSTEM_CONFIG while no user config.json exists, then reload().
+    QVERIFY(StoreFixture::writeJson(
+        sysPath,
+        QJsonObject{{QStringLiteral("bar"), QJsonObject{{QStringLiteral("barHeight"), 40}}},
+                    {QStringLiteral("dock"), QJsonObject{{QStringLiteral("iconSize"), 68}}}}));
+
+    QSignalSpy barSpy(&store, &SettingsStore::barChanged);
+    QSignalSpy dockSpy(&store, &SettingsStore::dockChanged);
+    QSignalSpy changedSpy(&store, &SettingsStore::changed);
+    QVERIFY(store.reload());
+
+    QCOMPARE(QFile::exists(fixture.configPath()), false);
+    QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 40);
+    QCOMPARE(store.get(QStringLiteral("dock"), QStringLiteral("iconSize")).toInt(), 68);
+    QCOMPARE(store.defaults(QStringLiteral("bar")).value(QStringLiteral("barHeight")).toInt(), 40);
+    QCOMPARE(store.defaults(QStringLiteral("dock")).value(QStringLiteral("iconSize")).toInt(), 68);
+    QCOMPARE(store.isModified(QStringLiteral("bar"), QStringLiteral("barHeight")), false);
+    QCOMPARE(store.isModified(QStringLiteral("dock"), QStringLiteral("iconSize")), false);
+    QVERIFY(store.modifiedSummary().isEmpty());
+    QCOMPARE(barSpy.count(), 1);
+    QCOMPARE(dockSpy.count(), 1);
+    QCOMPARE(changedSpy.count(), 1);
 }
 
 QTEST_GUILESS_MAIN(TestStore)

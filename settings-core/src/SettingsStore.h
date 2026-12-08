@@ -47,6 +47,7 @@ class SettingsStore : public QObject
 
     Q_PROPERTY(QString configHome READ configHome CONSTANT)
     Q_PROPERTY(QString path READ path CONSTANT)
+    Q_PROPERTY(QString systemConfigPath READ systemConfigPath CONSTANT)
     Q_PROPERTY(bool ready READ ready NOTIFY readyChanged)
     Q_PROPERTY(int generation READ generation NOTIFY generationChanged)
     Q_PROPERTY(int schemaVersion READ schemaVersion CONSTANT)
@@ -72,6 +73,7 @@ public:
 
     QString configHome() const;
     QString path() const;
+    QString systemConfigPath() const;
     bool ready() const;
     int generation() const;
     int schemaVersion() const;
@@ -87,6 +89,9 @@ public:
     Q_INVOKABLE void flush();
 
     Q_INVOKABLE QVariantMap defaults(const QString &section) const;
+    Q_INVOKABLE bool isModified(const QString &section, const QString &key) const;
+    Q_INVOKABLE QStringList modifiedKeys(const QString &section) const;
+    Q_INVOKABLE QVariantMap modifiedSummary() const;
 
     // Per-monitor overlays: global values, overridden by
     // $XDG_CONFIG_HOME/lerp/monitors/<name>/config.json. Only keys that are
@@ -131,6 +136,8 @@ private:
     bool canForwardDBus() const;
     void sendDBusAsync(const QString &method, const QVariantList &args);
 
+    void loadSystemBase();
+    QVariantMap effectiveDefaults(const QString &section) const;
     void loadFromDisk(bool initial, bool fromExternalWatch = false);
     void resetToDefaults();
     void applyObject(const QJsonObject &object, bool *changed);
@@ -176,7 +183,9 @@ private:
 
     QString m_configHome;
     QString m_path;
+    QString m_systemConfigPath;
     bool m_readOnly = false;
+    QHash<QString, QVariantMap> m_effectiveDefaults;
     QHash<QString, QVariantMap> m_values;
     QHash<QString, QVariantMap> m_quarantineSections;
     QHash<QString, QSet<QString>> m_dirtyKeys;
@@ -200,6 +209,7 @@ private:
     QHash<QString, QVariantMap> m_forScreenCache;
     QTimer m_retryTimer;
     int m_retryAttempts = 0;
+    bool m_seenUserFile = false;
     bool m_ready = false;
     int m_generation = 0;
 };

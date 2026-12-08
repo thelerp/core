@@ -6,6 +6,12 @@
 
 namespace SettingsCore {
 
+constexpr qint64 kMaxConfigFileBytes = 2 * 1024 * 1024;
+
+bool readBoundedRegularFile(const QString &path, qint64 maxBytes, bool noFollow,
+                            QByteArray *out, QString *error,
+                            bool *existsOut = nullptr);
+
 // Deterministic two-space indented JSON (sorted QJsonObject keys).
 QString toJson(const QJsonObject &object, int indent = 2);
 

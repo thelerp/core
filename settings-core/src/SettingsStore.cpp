@@ -35,6 +35,14 @@ QString xdgConfigHome()
     return QDir::homePath() + QStringLiteral("/.config");
 }
 
+QString resolveSystemConfigPath()
+{
+    const QString fromEnv = qEnvironmentVariable("LERP_SYSTEM_CONFIG").trimmed();
+    if (!fromEnv.isEmpty())
+        return fromEnv;
+    return QStringLiteral("/etc/lerp/config.json");
+}
+
 QString resolveDBusServiceName()
 {
     const QByteArray override = qgetenv("LERP_SETTINGS_DBUS_SERVICE");
@@ -193,6 +201,7 @@ SettingsStore::SettingsStore(QObject *parent)
     : QObject(parent)
     , m_configHome(xdgConfigHome())
     , m_path(m_configHome + QStringLiteral("/lerp/config.json"))
+    , m_systemConfigPath(resolveSystemConfigPath())
     , m_readOnly(qgetenv("LERP_SETTINGS_READ_ONLY") == "1")
     , m_dbusService(resolveDBusServiceName())
 {
@@ -209,6 +218,7 @@ SettingsStore::SettingsStore(QObject *parent)
     connect(m_file, &SettingsFile::saveFinished, this,
             [this](bool ok, const QString &message) {
                 if (ok) {
+                    m_seenUserFile = true;
                     m_dirtyKeys.clear();
                     m_resetSections.clear();
                 } else {
@@ -216,7 +226,6 @@ SettingsStore::SettingsStore(QObject *parent)
                 }
             });
 
-    resetToDefaults();
     loadFromDisk(true, false);
     initDBus();
 }
@@ -392,6 +401,7 @@ QVariantMap SettingsStore::system() const { return m_values.value(QStringLiteral
 
 QString SettingsStore::configHome() const { return m_configHome; }
 QString SettingsStore::path() const { return m_path; }
+QString SettingsStore::systemConfigPath() const { return m_systemConfigPath; }
 bool SettingsStore::ready() const { return m_ready; }
 int SettingsStore::generation() const { return m_generation; }
 int SettingsStore::schemaVersion() const { return Defaults::instance().schemaVersion(); }
@@ -428,7 +438,7 @@ bool SettingsStore::applySectionPatch(const QString &section, const QVariantMap 
 
     bool accepted = false;
     QVariantMap &current = m_values[section];
-    const QVariantMap defaults = Defaults::instance().section(section);
+    const QVariantMap defaults = effectiveDefaults(section);
 
     for (auto it = values.cbegin(); it != values.cend(); ++it) {
         const QString key = it.key();
@@ -534,7 +544,7 @@ bool SettingsStore::reset(const QString &section)
 
     const QVariantMap oldValues = m_values.value(section);
     const QVariantMap oldQuarantine = m_quarantineSections.value(section);
-    const QVariantMap nextValues = Defaults::instance().section(section);
+    const QVariantMap nextValues = effectiveDefaults(section);
 
     m_values.insert(section, nextValues);
     m_quarantineSections.remove(section);
@@ -610,11 +620,60 @@ void SettingsStore::flush()
     m_file->flush();
 }
 
-QVariantMap SettingsStore::defaults(const QString &section) const
+QVariantMap SettingsStore::effectiveDefaults(const QString &section) const
 {
+    if (const auto it = m_effectiveDefaults.constFind(section);
+        it != m_effectiveDefaults.cend()) {
+        return it.value();
+    }
     if (!Defaults::instance().contains(section))
         return {};
     return Defaults::instance().section(section);
+}
+
+QVariantMap SettingsStore::defaults(const QString &section) const
+{
+    return effectiveDefaults(section);
+}
+
+bool SettingsStore::isModified(const QString &section, const QString &key) const
+{
+    if (!knownSection(section))
+        return false;
+    const QVariantMap defs = effectiveDefaults(section);
+    if (!defs.contains(key))
+        return false;
+    const QVariantMap current = m_values.value(section);
+    if (!current.contains(key))
+        return false;
+    return !variantValuesEqual(current.value(key), defs.value(key));
+}
+
+QStringList SettingsStore::modifiedKeys(const QString &section) const
+{
+    if (!knownSection(section))
+        return {};
+    const QVariantMap defs = effectiveDefaults(section);
+    const QVariantMap current = m_values.value(section);
+    QStringList out;
+    for (auto it = defs.cbegin(); it != defs.cend(); ++it) {
+        if (!current.contains(it.key()))
+            continue;
+        if (!variantValuesEqual(current.value(it.key()), it.value()))
+            out.append(it.key());
+    }
+    return out;
+}
+
+QVariantMap SettingsStore::modifiedSummary() const
+{
+    QVariantMap summary;
+    for (const QString &section : Defaults::instance().sections()) {
+        const QStringList keys = modifiedKeys(section);
+        if (!keys.isEmpty())
+            summary.insert(section, keys);
+    }
+    return summary;
 }
 
 QVariantMap SettingsStore::forScreen(const QString &section,
@@ -798,12 +857,11 @@ bool SettingsStore::updateOverlayFingerprintForPath(const QString &path,
 
 QByteArray SettingsStore::overlayFingerprint(const QString &path) const
 {
-    QFile file(path);
-    if (!file.exists())
-        return QByteArrayLiteral("missing");
-    if (!file.open(QIODevice::ReadOnly))
-        return QByteArrayLiteral("unreadable");
-    return QByteArrayLiteral("file:") + file.readAll();
+    QByteArray bytes;
+    bool exists = false;
+    if (!readBoundedRegularFile(path, kMaxConfigFileBytes, false, &bytes, nullptr, &exists))
+        return exists ? QByteArrayLiteral("unreadable") : QByteArrayLiteral("missing");
+    return QByteArrayLiteral("file:") + bytes;
 }
 
 void SettingsStore::watchOverlay(const QString &screenName, const QString &path)
@@ -873,6 +931,77 @@ QString SettingsStore::monitorPath(const QString &screenName) const
         + QStringLiteral("/config.json");
 }
 
+void SettingsStore::loadSystemBase()
+{
+    m_effectiveDefaults.clear();
+    const Defaults &embedded = Defaults::instance();
+    for (const QString &section : embedded.sections())
+        m_effectiveDefaults.insert(section, embedded.section(section));
+
+    if (m_systemConfigPath.isEmpty())
+        return;
+
+    QByteArray bytes;
+    QString error;
+    bool exists = false;
+    if (!readBoundedRegularFile(m_systemConfigPath, kMaxConfigFileBytes, true,
+                                &bytes, &error, &exists)) {
+        if (exists)
+            addDiagnostic(QStringLiteral("system.parse"), m_systemConfigPath, error);
+        return;
+    }
+
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson(bytes, &parseError);
+    if (parseError.error != QJsonParseError::NoError) {
+        addDiagnostic(QStringLiteral("system.parse"), m_systemConfigPath,
+                      QStringLiteral("%1 at offset %2")
+                          .arg(parseError.errorString())
+                          .arg(parseError.offset));
+        return;
+    }
+    if (!doc.isObject()) {
+        addDiagnostic(QStringLiteral("system.parse"), m_systemConfigPath,
+                      QStringLiteral("top-level JSON value is not an object"));
+        return;
+    }
+    const QJsonObject raw = doc.object();
+
+    for (const QString &section : embedded.sections()) {
+        if (!raw.contains(section))
+            continue;
+        const QJsonValue sectionValue = raw.value(section);
+        if (!sectionValue.isObject()) {
+            addDiagnostic(QStringLiteral("config.type"),
+                          m_systemConfigPath + QLatin1Char(':') + section,
+                          QStringLiteral("expected an object; ignoring system section"));
+            continue;
+        }
+        const QJsonObject sectionObj = sectionValue.toObject();
+        QVariantMap base = m_effectiveDefaults.value(section);
+        for (auto it = sectionObj.begin(); it != sectionObj.end(); ++it) {
+            const QString &key = it.key();
+            if (!base.contains(key) || !Schema::instance().knows(section, key))
+                continue;
+            bool ok = true;
+            bool normalized = false;
+            QString code;
+            QString message;
+            const QVariant coerced = coerceValue(section, key, it.value().toVariant(),
+                                                 base.value(key), &ok, &normalized,
+                                                 &code, &message);
+            if (!ok || (normalized && !code.isEmpty())) {
+                addDiagnostic(code, m_systemConfigPath + QLatin1Char(':') + section
+                                       + QLatin1Char('.') + key,
+                              message);
+            }
+            if (ok)
+                base.insert(key, coerced);
+        }
+        m_effectiveDefaults.insert(section, base);
+    }
+}
+
 void SettingsStore::loadFromDisk(bool initial, bool fromExternalWatch)
 {
     // Skip delayed inotify flushes while a live D-Bus writer broadcasts newer values.
@@ -881,6 +1010,7 @@ void SettingsStore::loadFromDisk(bool initial, bool fromExternalWatch)
 
     clearDiagnostics();
     m_overlayCache.clear();
+    loadSystemBase();
 
     const QHash<QString, QVariantMap> oldValues = m_values;
     const QHash<QString, QVariantMap> oldQuarantine = m_quarantineSections;
@@ -928,8 +1058,30 @@ void SettingsStore::loadFromDisk(bool initial, bool fromExternalWatch)
 
     if (!exists) {
         m_file->setSavePaused(false);
-        if (initial) {
+        if (initial || !m_seenUserFile) {
+            const bool pending = !initial && m_file->hasPendingSave();
+            const QJsonObject local =
+                (pending && !m_dirtyKeys.isEmpty()) ? buildObject() : QJsonObject();
             resetToDefaults();
+            if (pending) {
+                if (!m_dirtyKeys.isEmpty()) {
+                    QJsonObject merged = buildObject();
+                    for (auto it = m_dirtyKeys.cbegin(); it != m_dirtyKeys.cend(); ++it) {
+                        QJsonObject target = merged.value(it.key()).toObject();
+                        const QJsonObject source = local.value(it.key()).toObject();
+                        for (const QString &key : it.value()) {
+                            if (source.contains(key))
+                                target.insert(key, source.value(key));
+                            else
+                                target.remove(key);
+                        }
+                        merged.insert(it.key(), target);
+                    }
+                    bool ignored = false;
+                    applyObject(merged, &ignored);
+                }
+                scheduleSave();
+            }
         } else {
             addDiagnostic(QStringLiteral("config.missing"), m_path,
                           QStringLiteral("config.json disappeared; keeping the current values"));
@@ -937,6 +1089,8 @@ void SettingsStore::loadFromDisk(bool initial, bool fromExternalWatch)
         finish(!initial);
         return;
     }
+
+    m_seenUserFile = true;
 
     const bool pending = m_file->hasPendingSave();
     const QJsonObject local = pending ? buildObject() : QJsonObject();
@@ -975,7 +1129,7 @@ void SettingsStore::resetToDefaults()
     m_quarantineSections.clear();
     m_topQuarantine.clear();
     for (const QString &section : Defaults::instance().sections())
-        m_values.insert(section, Defaults::instance().section(section));
+        m_values.insert(section, effectiveDefaults(section));
 }
 
 void SettingsStore::applyObject(const QJsonObject &object, bool *changed)
@@ -987,7 +1141,7 @@ void SettingsStore::applyObject(const QJsonObject &object, bool *changed)
 
     for (const QString &section : defaults.sections()) {
         if (!object.contains(section)) {
-            values.insert(section, defaults.section(section));
+            values.insert(section, effectiveDefaults(section));
             continue;
         }
         QVariantMap sectionQuarantine;
@@ -998,7 +1152,7 @@ void SettingsStore::applyObject(const QJsonObject &object, bool *changed)
         } else {
             addDiagnostic(QStringLiteral("config.type"), section,
                           QStringLiteral("expected an object; section reset to defaults"));
-            values.insert(section, defaults.section(section));
+            values.insert(section, effectiveDefaults(section));
             *changed = true;
         }
         if (!sectionQuarantine.isEmpty())
@@ -1020,7 +1174,7 @@ QVariantMap SettingsStore::parseSection(const QString &section,
                                         const QJsonObject &raw,
                                         QVariantMap *quarantine, bool *changed)
 {
-    const QVariantMap defaults = Defaults::instance().section(section);
+    const QVariantMap defaults = effectiveDefaults(section);
     QVariantMap out;
 
     for (auto it = defaults.begin(); it != defaults.end(); ++it) {

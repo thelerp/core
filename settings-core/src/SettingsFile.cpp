@@ -2,7 +2,6 @@
 
 #include "Json.h"
 
-#include <QFile>
 #include <QFileInfo>
 #include <QLoggingCategory>
 
@@ -126,9 +125,10 @@ void SettingsFile::onWatcherChanged()
 {
     updateWatches();
 
-    QFile file(m_path);
-    if (!file.exists()) {
-        if (m_seenFile) {
+    QByteArray bytes;
+    bool exists = false;
+    if (!readBoundedRegularFile(m_path, kMaxConfigFileBytes, false, &bytes, nullptr, &exists)) {
+        if (!exists && m_seenFile) {
             m_seenFile = false;
             m_lastWritten.clear();
             emit externalChange();
@@ -136,10 +136,6 @@ void SettingsFile::onWatcherChanged()
         return;
     }
 
-    if (!file.open(QIODevice::ReadOnly))
-        return;
-
-    const QByteArray bytes = file.readAll();
     // Ignore self-write echo from the last atomic commit.
     const bool sameAsLastWrite = !m_lastWritten.isEmpty() && bytes == m_lastWritten;
     m_seenFile = true;

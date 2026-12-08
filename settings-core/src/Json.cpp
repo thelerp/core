@@ -10,8 +10,23 @@
 #include <QSaveFile>
 #include <QStringList>
 
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 namespace SettingsCore {
 namespace {
+
+QString formatMaxSizeError(qint64 maxBytes)
+{
+    constexpr qint64 kMiB = 1024 * 1024;
+    if (maxBytes > 0 && (maxBytes % kMiB) == 0)
+        return QStringLiteral("file exceeds maximum size of %1 MiB").arg(maxBytes / kMiB);
+    return QStringLiteral("file exceeds maximum size of %1 bytes").arg(maxBytes);
+}
 
 QString encodeScalar(const QJsonValue &value)
 {
@@ -80,6 +95,107 @@ void writeValue(QString &out, const QJsonValue &value, int indent, int level)
 
 } // namespace
 
+bool readBoundedRegularFile(const QString &path, qint64 maxBytes, bool noFollow,
+                            QByteArray *out, QString *error, bool *existsOut)
+{
+    if (out)
+        out->clear();
+    if (error)
+        error->clear();
+    if (existsOut)
+        *existsOut = false;
+
+    if (maxBytes < 0) {
+        if (error)
+            *error = QStringLiteral("invalid maximum file size");
+        return false;
+    }
+
+    const QByteArray encoded = QFile::encodeName(path);
+    int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
+    if (noFollow)
+        flags |= O_NOFOLLOW;
+
+    int fd = -1;
+    do {
+        fd = ::open(encoded.constData(), flags);
+    } while (fd < 0 && errno == EINTR);
+
+    if (fd < 0) {
+        const int err = errno;
+        if (err == ENOENT || err == ENOTDIR)
+            return false;
+        if (existsOut)
+            *existsOut = true;
+        if (error)
+            *error = QString::fromLocal8Bit(std::strerror(err));
+        return false;
+    }
+
+    if (existsOut)
+        *existsOut = true;
+
+    struct stat st;
+    if (::fstat(fd, &st) != 0) {
+        const int err = errno;
+        ::close(fd);
+        if (error)
+            *error = QString::fromLocal8Bit(std::strerror(err));
+        return false;
+    }
+
+    if (!S_ISREG(st.st_mode)) {
+        ::close(fd);
+        if (error)
+            *error = QStringLiteral("not a regular file");
+        return false;
+    }
+
+    if (st.st_size > maxBytes) {
+        ::close(fd);
+        if (error)
+            *error = formatMaxSizeError(maxBytes);
+        return false;
+    }
+
+    QByteArray data;
+    if (st.st_size > 0)
+        data.reserve(static_cast<qsizetype>(st.st_size));
+
+    char buf[16384];
+    while (data.size() <= maxBytes) {
+        const qsizetype remaining = static_cast<qsizetype>(maxBytes + 1) - data.size();
+        const size_t toRead = static_cast<size_t>(
+            std::min<qsizetype>(remaining, static_cast<qsizetype>(sizeof(buf))));
+        ssize_t n = 0;
+        do {
+            n = ::read(fd, buf, toRead);
+        } while (n < 0 && errno == EINTR);
+
+        if (n < 0) {
+            const int err = errno;
+            ::close(fd);
+            if (error)
+                *error = QString::fromLocal8Bit(std::strerror(err));
+            return false;
+        }
+        if (n == 0)
+            break;
+        data.append(buf, static_cast<qsizetype>(n));
+    }
+    ::close(fd);
+
+    if (data.size() > maxBytes) {
+        if (error)
+            *error = formatMaxSizeError(maxBytes);
+        return false;
+    }
+
+    if (out)
+        *out = std::move(data);
+    return true;
+}
+
 QString toJson(const QJsonObject &object, int indent)
 {
     QString out;
@@ -93,16 +209,12 @@ bool readJsonObject(const QString &filePath, QJsonObject *object, QString *error
     *object = QJsonObject();
     error->clear();
 
-    QFile file(filePath);
-    if (!file.exists())
+    QByteArray bytes;
+    if (!readBoundedRegularFile(filePath, kMaxConfigFileBytes, false, &bytes, error))
         return false;
-    if (!file.open(QIODevice::ReadOnly)) {
-        *error = file.errorString();
-        return false;
-    }
 
     QJsonParseError parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    const QJsonDocument document = QJsonDocument::fromJson(bytes, &parseError);
     if (parseError.error != QJsonParseError::NoError) {
         *error = QStringLiteral("%1 at offset %2")
                      .arg(parseError.errorString())

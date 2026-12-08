@@ -69,6 +69,10 @@ QtObject {
     function forScreen(section, screenName) { return root.toJs(SettingsStore.forScreen(section, screenName)); }
     function setForScreen(section, screenName, key, value) { return SettingsStore.setForScreen(section, screenName, key, value); }
 
+    function isModified(section, key) { return SettingsStore.isModified(section, key); }
+    function modifiedKeys(section) { return root.toJs(SettingsStore.modifiedKeys(section)); }
+    function modifiedSummary() { return root.toJs(SettingsStore.modifiedSummary()); }
+
     function defaults(section) { return root.toJs(SettingsStore.defaults(section)); }
     function defaultsBar() { return root.toJs(SettingsStore.defaults("bar")); }
     function defaultsDock() { return root.toJs(SettingsStore.defaults("dock")); }
