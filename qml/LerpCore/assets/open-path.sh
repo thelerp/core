@@ -37,27 +37,37 @@ fi
 
 case "${target,,}" in
     *.appimage)
-        if [ ! -x "$target" ] && ! chmod u+x "$target"; then
-            notify_user "Can't run AppImage" "Failed to make $target executable"
-            exit 1
+        if [ -x "$target" ]; then
+            if ! command -v fusermount3 >/dev/null 2>&1 && ! command -v fusermount >/dev/null 2>&1; then
+                export APPIMAGE_EXTRACT_AND_RUN=1
+            fi
+            dir="$(dirname "$target")"
+            base="$(basename "$target")"
+            cd "$dir" || exit 1
+            setsid "./$base" >/dev/null 2>&1 </dev/null &
+            pid=$!
+            sleep 0.5
+            if ! kill -0 "$pid" 2>/dev/null && ! wait "$pid"; then
+                notify_user "Can't run AppImage" "$target exited unexpectedly"
+                exit 1
+            fi
+            exit 0
         fi
-        if ! command -v fusermount3 >/dev/null 2>&1 && ! command -v fusermount >/dev/null 2>&1; then
-            export APPIMAGE_EXTRACT_AND_RUN=1
+        if open_with_system "$target"; then
+            exit 0
         fi
-        dir="$(dirname "$target")"
-        base="$(basename "$target")"
-        cd "$dir" || exit 1
-        setsid "./$base" >/dev/null 2>&1 </dev/null &
-        pid=$!
-        sleep 0.5
-        if ! kill -0 "$pid" 2>/dev/null && ! wait "$pid"; then
-            notify_user "Can't run AppImage" "$target exited unexpectedly"
-            exit 1
-        fi
-        exit 0
+        notify_user "Can't run AppImage" "$target is not marked executable"
+        exit 1
         ;;
     *.desktop)
-        if command -v gio >/dev/null 2>&1; then
+        trusted=0
+        if [ -x "$target" ]; then
+            trusted=1
+        elif command -v gio >/dev/null 2>&1 \
+            && gio info -a metadata::trusted "$target" 2>/dev/null | grep -Eq 'metadata::trusted:[[:space:]]*true([[:space:]]|$)'; then
+            trusted=1
+        fi
+        if [ "$trusted" -eq 1 ] && command -v gio >/dev/null 2>&1; then
             if gio launch "$target" >/dev/null 2>&1; then
                 exit 0
             fi

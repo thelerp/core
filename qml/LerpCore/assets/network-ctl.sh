@@ -14,7 +14,67 @@ wifi_dev() {
 }
 
 unescape_nm() {
-    printf '%s' "$1" | sed 's/\\:/:/g; s/\\\\/\\/g'
+    NM_RAW="$1" awk 'BEGIN {
+        s = ENVIRON["NM_RAW"]
+        out = ""
+        n = length(s)
+        for (i = 1; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (c == "\\" && i < n) {
+                i++
+                out = out substr(s, i, 1)
+            } else {
+                out = out c
+            }
+        }
+        printf "%s", out
+    }'
+}
+
+nm_find_field() {
+    # Match terse nmcli rows where literal colons are backslash-escaped.
+    NM_MATCH_COL=$1 NM_TARGET=$2 NM_OUT_COL=$3 NM_FILTER_COL=${4:-0} NM_FILTER_VAL=${5:-} awk '
+        function split_nm(line, out,    i, n, c, field, idx) {
+            delete out
+            idx = 1
+            field = ""
+            n = length(line)
+            for (i = 1; i <= n; i++) {
+                c = substr(line, i, 1)
+                if (c == "\\" && i < n) {
+                    i++
+                    field = field substr(line, i, 1)
+                } else if (c == ":") {
+                    out[idx++] = field
+                    field = ""
+                } else {
+                    field = field c
+                }
+            }
+            out[idx] = field
+            return idx
+        }
+        {
+            split_nm($0, f)
+            mc = ENVIRON["NM_MATCH_COL"] + 0
+            fc = ENVIRON["NM_FILTER_COL"] + 0
+            oc = ENVIRON["NM_OUT_COL"] + 0
+            if (f[mc] == ENVIRON["NM_TARGET"] && (fc == 0 || f[fc] == ENVIRON["NM_FILTER_VAL"])) {
+                print f[oc]
+                exit
+            }
+        }
+    '
+}
+
+wifi_dev_for_connection() {
+    nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device 2>/dev/null \
+        | nm_find_field 4 "$1" 1 2 wifi
+}
+
+active_dev_for_connection() {
+    nmcli -t -f NAME,DEVICE connection show --active 2>/dev/null \
+        | nm_find_field 1 "$1" 2
 }
 
 nm_con() {
@@ -168,8 +228,7 @@ EOF
             printf 'hw_mac=%s\nactive_mac=%s\n' "${hw:-$perm}" "${perm:-$hw}"
         fi
 
-        dev=$(nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device 2>/dev/null \
-            | awk -F: -v n="$name" '$2=="wifi" && $4==n {print $1; exit}')
+        dev=$(wifi_dev_for_connection "$name")
         if [ -n "$dev" ]; then
             printf 'device=%s\n' "$dev"
             nmcli -t -f IP4.ADDRESS,IP4.GATEWAY,IP4.DNS,IP4.DOMAIN,IP6.ADDRESS,IP6.GATEWAY device show "$dev" 2>/dev/null || true
@@ -330,8 +389,7 @@ EOF
     wifi-renew)
         need_nmcli
         name=${1:?missing connection name}
-        dev=$(nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device 2>/dev/null \
-            | awk -F: -v n="$name" '$2=="wifi" && $4==n {print $1; exit}')
+        dev=$(wifi_dev_for_connection "$name")
         if [ -n "$dev" ]; then
             nmcli device reapply "$dev" || nmcli connection up id "$name"
         else
@@ -416,7 +474,7 @@ EOF
         nmcli -g connection.id connection show id "$name" >/dev/null 2>&1 || exit 1
         vdata=$(nm_con vpn.data "$name")
         remote=$(printf '%s' "$vdata" | sed -n 's/.*remote[[:space:]]*=[[:space:]]*\([^,]*\).*/\1/p')
-        dev=$(nmcli -t -f NAME,DEVICE connection show --active 2>/dev/null | awk -F: -v n="$name" '$1==n {print $2; exit}')
+        dev=$(active_dev_for_connection "$name")
         ip=""
         if [ -n "$dev" ] && [ "$dev" != "--" ]; then
             ip=$(nmcli -t -f IP4.ADDRESS device show "$dev" 2>/dev/null | head -n 1 | cut -d: -f2- | cut -d/ -f1 || true)

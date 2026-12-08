@@ -32,3 +32,49 @@ gs_ok() {
 json_escape() {
     printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\r\n'
 }
+
+lua_str() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+shell_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+lerp_runtime_dir() {
+    if [ -n "${1:-}" ]; then
+        printf '%s' "$1"
+        return 0
+    fi
+    if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+        printf '%s' "$XDG_RUNTIME_DIR"
+        return 0
+    fi
+    _rd="${XDG_CACHE_HOME:-$HOME/.cache}/lerp/runtime"
+    mkdir -p -- "$_rd" 2>/dev/null || true
+    chmod 700 -- "$_rd" 2>/dev/null || true
+    printf '%s' "$_rd"
+}
+
+hypr_json_bool() {
+    _raw=$(cat)
+    if command -v jq >/dev/null 2>&1; then
+        printf '%s' "$_raw" | jq -r '
+            if (.bool | type) == "boolean" then (if .bool then "true" else "false" end)
+            elif (.int | type) == "number" then (if .int != 0 then "true" else "false" end)
+            else empty end
+        ' 2>/dev/null || true
+        return 0
+    fi
+    _v=$(printf '%s\n' "$_raw" | sed -n 's/.*"bool"[[:space:]]*:[[:space:]]*\(true\|false\).*/\1/p' | head -n 1)
+    if [ -n "$_v" ]; then
+        printf '%s\n' "$_v"
+        return 0
+    fi
+    _v=$(printf '%s\n' "$_raw" | sed -n 's/.*"int"[[:space:]]*:[[:space:]]*\(-\?[0-9][0-9]*\).*/\1/p' | head -n 1)
+    case "$_v" in
+        '') ;;
+        0) printf 'false\n' ;;
+        *) printf 'true\n' ;;
+    esac
+}

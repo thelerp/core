@@ -1,5 +1,19 @@
 #!/bin/sh
 
+HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=_common.sh
+. "$HERE/_common.sh"
+
+is_recorder_pid() {
+    case "${1:-}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    case "$(cat "/proc/$1/comm" 2>/dev/null)" in
+        wf-recorder|gpu-screen-reco*) return 0 ;;
+    esac
+    return 1
+}
+
 cmd_orphans() {
     { pgrep -x wf-recorder 2>/dev/null; pgrep -x gpu-screen-reco 2>/dev/null; } | while IFS= read -r pid; do
         [ -n "$pid" ] || continue
@@ -11,11 +25,13 @@ cmd_orphans() {
 }
 
 cmd_stop() {
-    runtime=${1:-${XDG_RUNTIME_DIR:-/tmp}}
+    runtime=$(lerp_runtime_dir "${1:-}")
     pidfile="$runtime/lerp-recorder.pid"
     sent=0
     [ -f "$pidfile" ] && while IFS= read -r pid; do
-        [ -n "$pid" ] && kill -INT "$pid" 2>/dev/null && sent=1
+        if is_recorder_pid "$pid" && kill -INT "$pid" 2>/dev/null; then
+            sent=1
+        fi
     done < "$pidfile"
     if [ "$sent" != 1 ]; then
         pkill -INT -x gpu-screen-reco 2>/dev/null || true
@@ -25,7 +41,7 @@ cmd_stop() {
 }
 
 cmd_cleanup() {
-    runtime=${1:-${XDG_RUNTIME_DIR:-/tmp}}
+    runtime=$(lerp_runtime_dir "${1:-}")
     multi=$2
     target=$3
     code=$4
@@ -64,7 +80,7 @@ cmd_cleanup() {
 }
 
 cmd_record() {
-    runtime=${1:-${XDG_RUNTIME_DIR:-/tmp}}
+    runtime=$(lerp_runtime_dir "${1:-}")
     target=$2
     outputs=$3
     audio=$4
@@ -77,7 +93,7 @@ cmd_record() {
     [ -w "$folder" ] || { echo "Cannot write to recording folder: $folder" >> "$log"; exit 1; }
     if [ -f "$pidfile" ]; then
         while IFS= read -r oldpid; do
-            case "$(cat "/proc/$oldpid/comm" 2>/dev/null)" in wf-recorder|gpu-screen-reco*) kill -INT "$oldpid" 2>/dev/null ;; esac
+            is_recorder_pid "$oldpid" && kill -INT "$oldpid" 2>/dev/null || true
         done < "$pidfile"
         sleep 0.6
         : > "$pidfile"
@@ -116,7 +132,7 @@ cmd_record() {
     command -v setpriv >/dev/null 2>&1 && has_setpriv=1
 
     stop_all() {
-        [ -f "$pidfile" ] && while IFS= read -r s; do [ -n "$s" ] && kill -INT "$s" 2>/dev/null; done < "$pidfile"
+        [ -f "$pidfile" ] && while IFS= read -r s; do is_recorder_pid "$s" && kill -INT "$s" 2>/dev/null || true; done < "$pidfile"
         exit 130
     }
     run_bg() {

@@ -5,11 +5,24 @@ usage() {
     exit 2
 }
 
-CACHE="${XDG_RUNTIME_DIR:-/tmp}/lerp-ddc-displays"
+HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=_common.sh
+. "$HERE/_common.sh"
+
+CACHE_DIR=$(lerp_runtime_dir)
+CACHE="$CACHE_DIR/lerp-ddc-displays"
 
 detect_ddc_displays() {
     if [ ! -s "$CACHE" ]; then
-        ddcutil detect --brief 2>/dev/null | awk '/^Display [0-9]+/ { print $2 }' > "$CACHE"
+        mkdir -p -- "$CACHE_DIR" 2>/dev/null || return 1
+        tmp=$(mktemp "$CACHE_DIR/.lerp-ddc-displays.XXXXXX" 2>/dev/null) || return 1
+        if ddcutil detect --brief 2>/dev/null | awk '/^Display [0-9]+/ { print $2 }' > "$tmp"; then
+            chmod 600 "$tmp" 2>/dev/null || true
+            mv -f -- "$tmp" "$CACHE" || { rm -f -- "$tmp"; return 1; }
+        else
+            rm -f -- "$tmp"
+            return 1
+        fi
     fi
 }
 
@@ -80,7 +93,8 @@ cmd_set() {
             exit 1
         fi
         pids=""
-        while IFS= read -r disp; do
+        while IFS= read -r raw_disp; do
+            disp=$(printf '%s' "$raw_disp" | tr -cd '0-9')
             [ -n "$disp" ] || continue
             ddcutil --display "$disp" setvcp 10 "$v" --noverify --sleep-multiplier .1 >/dev/null 2>&1 &
             pids="$pids $!"

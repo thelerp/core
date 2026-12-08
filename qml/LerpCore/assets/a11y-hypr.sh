@@ -1,5 +1,5 @@
 #!/bin/sh
-# Hyprland accessibility helper; applies live via hyprctl keyword/setcursor and
+# Hyprland accessibility helper; applies live via hyprctl eval/setcursor and
 # persists to $XDG_STATE_HOME/lerp/a11y.env for 85-accessibility.lua.
 set -eu
 
@@ -15,8 +15,8 @@ hypr_ok() {
     timeout 2 hyprctl -j getoption cursor:zoom_factor >/dev/null 2>&1
 }
 
-hypr_kw() {
-    timeout 2 hyprctl keyword "$@" >/dev/null 2>&1
+hypr_eval() {
+    timeout 2 hyprctl eval "$1" >/dev/null 2>&1
 }
 
 hypr_opt() {
@@ -29,6 +29,13 @@ json_field() {
     else
         sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\?\([^\",}]*\)\"\?.*/\1/p" | head -n 1
     fi
+}
+
+json_bool_01() {
+    case "$(hypr_json_bool)" in
+        true) printf '1\n' ;;
+        false) printf '0\n' ;;
+    esac
 }
 
 cmd_status() {
@@ -51,7 +58,7 @@ cmd_status() {
     if hypr_ok; then
         zf=$(hypr_opt cursor:zoom_factor | json_field float)
         [ -n "$zf" ] || zf=1.0
-        zr=$(hypr_opt cursor:zoom_rigid | json_field int)
+        zr=$(hypr_opt cursor:zoom_rigid | json_bool_01)
         [ -n "$zr" ] || zr=0
         sh_path=$(hypr_opt decoration:screen_shader | json_field str)
         bs=$(hypr_opt general:border_size | json_field int)
@@ -91,21 +98,21 @@ EOF
 cmd_zoom_set() {
     val=$(awk -v v="${1:-1.0}" 'BEGIN { if (v < 1.0) v = 1.0; if (v > 8.0) v = 8.0; printf "%.2f", v }')
     hypr_ok || exit 1
-    hypr_kw cursor:zoom_factor "$val"
+    hypr_eval "hl.config({ cursor = { zoom_factor = $val } })"
 }
 
 cmd_zoom_step() {
     hypr_ok || exit 1
     cur=$(hypr_opt cursor:zoom_factor | json_field float)
     next=$(awk -v c="${cur:-1.0}" -v d="${1:-0.25}" 'BEGIN { n = c + d; if (n < 1.0) n = 1.0; if (n > 8.0) n = 8.0; printf "%.2f", n }')
-    hypr_kw cursor:zoom_factor "$next"
+    hypr_eval "hl.config({ cursor = { zoom_factor = $next } })"
 }
 
 cmd_zoom_toggle() {
     hypr_ok || exit 1
     cur=$(hypr_opt cursor:zoom_factor | json_field float)
     next=$(awk -v c="${cur:-1.0}" 'BEGIN { printf (c > 1.05 ? "1.00" : "2.00") }')
-    hypr_kw cursor:zoom_factor "$next"
+    hypr_eval "hl.config({ cursor = { zoom_factor = $next } })"
 }
 
 cmd_zoom_rigid() {
@@ -113,7 +120,7 @@ cmd_zoom_rigid() {
     [ "$on" = "1" ] && b=true || b=false
     state_set zoom_rigid "$on"
     if hypr_ok; then
-        hypr_kw cursor:zoom_rigid "$b"
+        hypr_eval "hl.config({ cursor = { zoom_rigid = $b } })"
     fi
 }
 
@@ -126,21 +133,22 @@ cmd_zoom_binds() {
     state_set zoom_mod "$mod"
 
     hypr_ok || return 0
-    for b in "ALT SUPER, 8" "ALT SUPER, equal" "ALT SUPER, minus"; do
-        hypr_kw unbind "$b" || true
+    for b in "ALT + SUPER + 8" "ALT + SUPER + equal" "ALT + SUPER + minus"; do
+        hypr_eval "hl.unbind(\"$b\")" || true
     done
     for m in "$old_mod" CTRL ALT SUPER; do
-        hypr_kw unbind "$m, mouse_up" || true
-        hypr_kw unbind "$m, mouse_down" || true
+        hypr_eval "hl.unbind(\"$m + mouse_up\")" || true
+        hypr_eval "hl.unbind(\"$m + mouse_down\")" || true
     done
+    helper_esc=$(lua_str "$(shell_quote "$HERE/a11y-hypr.sh")")
     if [ "$kbd" = "1" ]; then
-        hypr_kw bind "ALT SUPER, 8, exec, sh '$HERE/a11y-hypr.sh' zoom-toggle" || true
-        hypr_kw bind "ALT SUPER, equal, exec, sh '$HERE/a11y-hypr.sh' zoom-step 0.5" || true
-        hypr_kw bind "ALT SUPER, minus, exec, sh '$HERE/a11y-hypr.sh' zoom-step -0.5" || true
+        hypr_eval "hl.bind(\"ALT + SUPER + 8\", hl.dsp.exec_cmd(\"sh $helper_esc zoom-toggle\"))" || true
+        hypr_eval "hl.bind(\"ALT + SUPER + equal\", hl.dsp.exec_cmd(\"sh $helper_esc zoom-step 0.5\"))" || true
+        hypr_eval "hl.bind(\"ALT + SUPER + minus\", hl.dsp.exec_cmd(\"sh $helper_esc zoom-step -0.5\"))" || true
     fi
     if [ "$scroll" = "1" ]; then
-        hypr_kw bind "$mod, mouse_up, exec, sh '$HERE/a11y-hypr.sh' zoom-step 0.25" || true
-        hypr_kw bind "$mod, mouse_down, exec, sh '$HERE/a11y-hypr.sh' zoom-step -0.25" || true
+        hypr_eval "hl.bind(\"$mod + mouse_up\", hl.dsp.exec_cmd(\"sh $helper_esc zoom-step 0.25\"))" || true
+        hypr_eval "hl.bind(\"$mod + mouse_down\", hl.dsp.exec_cmd(\"sh $helper_esc zoom-step -0.25\"))" || true
     fi
 }
 
@@ -148,11 +156,12 @@ cmd_shader_set() {
     case "${1:-off}" in
         smart) state_set invert 1; state_set invert_mode smart; shader="$HERE/a11y-invert-smart.glsl" ;;
         classic) state_set invert 1; state_set invert_mode classic; shader="$HERE/a11y-invert.glsl" ;;
-        off) state_set invert 0; shader="[[EMPTY]]" ;;
+        off) state_set invert 0; shader="" ;;
         *) exit 2 ;;
     esac
     if hypr_ok; then
-        hypr_kw decoration:screen_shader "$shader"
+        shader_esc=$(lua_str "$shader")
+        hypr_eval "hl.config({ decoration = { screen_shader = \"$shader_esc\" } })"
     fi
 }
 
@@ -171,13 +180,9 @@ cmd_borders_set() {
     state_set show_borders "$on"
     hypr_ok || return 0
     if [ "$on" = "1" ]; then
-        hypr_kw general:border_size 2 || true
-        hypr_kw general:col.active_border "rgba(ffffffcc)" || true
-        hypr_kw general:col.inactive_border "rgba(ffffff55)" || true
+        hypr_eval 'hl.config({ general = { border_size = 2, ["col.active_border"] = "rgba(ffffffcc)", ["col.inactive_border"] = "rgba(ffffff55)" } })' || true
     else
-        hypr_kw general:border_size 1 || true
-        hypr_kw general:col.active_border "rgba(ffffff2a)" || true
-        hypr_kw general:col.inactive_border "rgba(ffffff1c)" || true
+        hypr_eval 'hl.config({ general = { border_size = 1, ["col.active_border"] = "rgba(ffffff2a)", ["col.inactive_border"] = "rgba(ffffff1c)" } })' || true
     fi
 }
 

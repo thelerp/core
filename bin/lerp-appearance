@@ -3,7 +3,11 @@
 
 set -u
 
-STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/lerp"
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    STATE_DIR="$XDG_RUNTIME_DIR/lerp"
+else
+    STATE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/lerp/runtime"
+fi
 STATE_FILE="$STATE_DIR/appearance.state"
 
 print_help() {
@@ -29,17 +33,42 @@ die() {
     exit 1
 }
 
+valid_bool() {
+    case "${1:-}" in
+        true | false) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+valid_int() {
+    [[ "${1:-}" =~ ^-?[0-9]+$ ]]
+}
+
+valid_float() {
+    [[ "${1:-}" =~ ^-?([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]]
+}
+
 state_get() {
     [ -f "$STATE_FILE" ] && [ -r "$STATE_FILE" ] || return 1
     local line
-    line=$(grep -m1 "^${1}=" "$STATE_FILE" 2>/dev/null)
+    line=$(grep -m1 "^${1}=" "$STATE_FILE" 2>/dev/null) || return 1
     printf '%s\n' "${line#*=}"
+}
+
+state_get_bool() {
+    local val
+    if val=$(state_get "$1"); then
+        valid_bool "$val" || die "invalid saved $1 state: $val"
+        printf '%s\n' "$val"
+    else
+        printf '%s\n' "$2"
+    fi
 }
 
 state_update() {
     local key=$1 mode=$2 value=${3:-} tmp
     if [ "$mode" = set ]; then
-        mkdir -p "$STATE_DIR" || return 1
+        (umask 077 && mkdir -p "$STATE_DIR") || return 1
     elif [ ! -f "$STATE_FILE" ]; then
         return 0
     fi
@@ -109,9 +138,9 @@ do_reduce_motion() {
 
     case "$mode" in
         on)
-            sa=$(state_get animations) || sa=true
-            sb=$(state_get blur) || sb=true
-            sc=$(state_get shadow) || sc=true
+            sa=$(state_get_bool animations true) || exit $?
+            sb=$(state_get_bool blur true) || exit $?
+            sc=$(state_get_bool shadow true) || exit $?
             apply_expr "hl.config({ animations = { enabled = $sa } })"
             apply_expr "hl.config({ decoration = { blur = { enabled = $sb } } })"
             apply_expr "hl.config({ decoration = { shadow = { enabled = $sc } } })"
@@ -140,9 +169,12 @@ do_reduce_motion() {
 
 gaps_restore() {
     local gi go bs
-    gi=$(state_get gaps_in) || gi=${LERP_GAPS_IN:-4}
-    go=$(state_get gaps_out) || go=${LERP_GAPS_OUT:-8}
-    bs=$(state_get border_size) || bs=${LERP_BORDER_SIZE:-2}
+    if ! gi=$(state_get gaps_in); then gi=${LERP_GAPS_IN:-4}; fi
+    if ! go=$(state_get gaps_out); then go=${LERP_GAPS_OUT:-8}; fi
+    if ! bs=$(state_get border_size); then bs=${LERP_BORDER_SIZE:-2}; fi
+    valid_int "$gi" || die "invalid gaps_in value: $gi"
+    valid_int "$go" || die "invalid gaps_out value: $go"
+    valid_int "$bs" || die "invalid border_size value: $bs"
     apply_expr "hl.config({ general = { gaps_in = $gi, gaps_out = $go, border_size = $bs } })"
 }
 
@@ -211,8 +243,10 @@ do_corners() {
                 printf 'corners theme (no saved rounding)\n'
                 return 0
             fi
+            valid_int "$saved_rounding" || die "invalid saved rounding value: $saved_rounding"
             saved_power=$(state_get rounding_power) || saved_power=
             if [ -n "$saved_power" ]; then
+                valid_float "$saved_power" || die "invalid saved rounding_power value: $saved_power"
                 apply_expr "hl.config({ decoration = { rounding = $saved_rounding, rounding_power = $saved_power } })"
             else
                 apply_expr "hl.config({ decoration = { rounding = $saved_rounding } })"

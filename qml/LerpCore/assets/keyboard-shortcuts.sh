@@ -140,7 +140,7 @@ def write_state_and_lua(state):
         ov = overrides.get(b["id"])
         if not ov:
             continue
-        enabled = ov.get("enabled", True) is not False
+        enabled = ov.get("enabled", b["defaultEnabled"]) is not False
         chord = str(ov.get("chord", b["defaultChord"])).strip()
         if chord != b["defaultChord"] or not enabled:
             lines.append(f"pcall(hl.unbind, {lua_str(b['defaultChord'])})")
@@ -306,7 +306,8 @@ def main():
             if old_chord and old_chord != b["defaultChord"]:
                 live.append(f"pcall(hl.unbind, {lua_str(old_chord)})")
             live.append(f"pcall(hl.unbind, {lua_str(b['defaultChord'])})")
-            live.append(f"hl.bind({lua_str(b['defaultChord'])}, {b['lua']})")
+            if b["defaultEnabled"]:
+                live.append(f"hl.bind({lua_str(b['defaultChord'])}, {b['lua']})")
         state["overrides"] = {}
         write_state_and_lua(state)
         hypr_eval("; ".join(live))

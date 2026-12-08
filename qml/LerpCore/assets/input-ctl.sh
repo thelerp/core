@@ -13,6 +13,10 @@ hypr_live() {
 
 hypr_get() {
     hypr_live || return 1
+    if [ "$2" = "bool" ]; then
+        hyprctl getoption "$1" -j 2>/dev/null | hypr_json_bool
+        return 0
+    fi
     case "$2" in
         str)   pat='s/.*"str"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' ;;
         int)   pat='s/.*"int"[[:space:]]*:[[:space:]]*\(-\?[0-9][0-9]*\).*/\1/p' ;;
@@ -27,9 +31,6 @@ hypr_apply_lua() {
         return 1
     fi
     hyprctl eval "$1" >/dev/null 2>&1 && return 0
-    if [ -n "${2:-}" ]; then
-        hyprctl keyword "$2" "${3:-}" >/dev/null 2>&1 && return 0
-    fi
     printf 'Failed to apply Hyprland input option\n' >&2
     return 1
 }
@@ -72,7 +73,7 @@ cmd_status() {
     [ -n "$kb_options" ] || kb_options=$(read_lua_input_str "kb_options" 2>/dev/null || true)
 
     left_handed="false"
-    [ "$(hypr_get "input:left_handed" int 2>/dev/null || true)" = "1" ] && left_handed="true"
+    [ "$(hypr_get "input:left_handed" bool 2>/dev/null || true)" = "true" ] && left_handed="true"
 
     scroll_factor=$(hypr_get "input:scroll_factor" float 2>/dev/null || true)
     [ -n "$scroll_factor" ] || scroll_factor="1.0"
@@ -82,10 +83,10 @@ cmd_status() {
     [ -n "$accel_profile" ] || accel_profile="flat"
 
     clickfinger="true"
-    [ "$(hypr_get "input:touchpad:clickfinger_behavior" int 2>/dev/null || true)" = "0" ] && clickfinger="false"
+    [ "$(hypr_get "input:touchpad:clickfinger_behavior" bool 2>/dev/null || true)" = "false" ] && clickfinger="false"
 
     tap_and_drag="true"
-    [ "$(hypr_get "input:touchpad:tap-and-drag" int 2>/dev/null || true)" = "0" ] && tap_and_drag="false"
+    [ "$(hypr_get "input:touchpad:tap-and-drag" bool 2>/dev/null || true)" = "false" ] && tap_and_drag="false"
 
     swipe_dist=$(hypr_get "gestures:workspace_swipe_distance" int 2>/dev/null || true)
     [ -n "$swipe_dist" ] || swipe_dist="700"
@@ -150,7 +151,7 @@ cmd_set_layout() {
     case "$val" in
         ''|*[!a-zA-Z0-9_,+-]*) printf 'Invalid keyboard layout value\n' >&2; exit 2 ;;
     esac
-    hypr_apply_lua "hl.config({ input = { kb_layout = \"$val\" } })" "input:kb_layout" "$val"
+    hypr_apply_lua "hl.config({ input = { kb_layout = \"$val\" } })"
 }
 
 cmd_set_options() {
@@ -158,7 +159,7 @@ cmd_set_options() {
     case "$val" in
         *[!a-zA-Z0-9_,:+-]*) printf 'Invalid XKB options value\n' >&2; exit 2 ;;
     esac
-    hypr_apply_lua "hl.config({ input = { kb_options = \"$val\" } })" "input:kb_options" "$val"
+    hypr_apply_lua "hl.config({ input = { kb_options = \"$val\" } })"
 }
 
 cmd_set_mouse() {
@@ -166,17 +167,17 @@ cmd_set_mouse() {
     case "$key" in
         left_handed)
             case "$val" in
-                true|false) hypr_apply_lua "hl.config({ input = { left_handed = $val } })" "input:left_handed" "$val" ;;
+                true|false) hypr_apply_lua "hl.config({ input = { left_handed = $val } })" ;;
                 *) exit 2 ;;
             esac
             ;;
         scroll_factor)
             case "$val" in ''|*[!0-9.]*) exit 2 ;; esac
-            hypr_apply_lua "hl.config({ input = { scroll_factor = $val } })" "input:scroll_factor" "$val"
+            hypr_apply_lua "hl.config({ input = { scroll_factor = $val } })"
             ;;
         accel_profile)
             case "$val" in
-                flat|adaptive|"") hypr_apply_lua "hl.config({ input = { accel_profile = \"$val\" } })" "input:accel_profile" "$val" ;;
+                flat|adaptive|"") hypr_apply_lua "hl.config({ input = { accel_profile = \"$val\" } })" ;;
                 *) exit 2 ;;
             esac
             ;;
@@ -189,19 +190,19 @@ cmd_set_touchpad() {
     case "$key" in
         clickfinger_behavior)
             case "$val" in
-                true|false) hypr_apply_lua "hl.config({ input = { touchpad = { clickfinger_behavior = $val } } })" "input:touchpad:clickfinger_behavior" "$val" ;;
+                true|false) hypr_apply_lua "hl.config({ input = { touchpad = { clickfinger_behavior = $val } } })" ;;
                 *) exit 2 ;;
             esac
             ;;
         tap_and_drag)
             case "$val" in
-                true|false) hypr_apply_lua "hl.config({ input = { touchpad = { tap_and_drag = $val } } })" "input:touchpad:tap-and-drag" "$val" ;;
+                true|false) hypr_apply_lua "hl.config({ input = { touchpad = { tap_and_drag = $val } } })" ;;
                 *) exit 2 ;;
             esac
             ;;
         workspace_swipe_distance)
             case "$val" in ''|*[!0-9]*) exit 2 ;; esac
-            hypr_apply_lua "hl.config({ gestures = { workspace_swipe_distance = $val } })" "gestures:workspace_swipe_distance" "$val"
+            hypr_apply_lua "hl.config({ gestures = { workspace_swipe_distance = $val } })"
             ;;
         workspace_swipe)
             mkdir -p "$cfg_home/lerp"
