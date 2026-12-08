@@ -64,8 +64,14 @@ struct Thumbnails::Private
         int cursor = 0;
     };
 
+    struct Waiter {
+        int id = 0;
+        int pos = 0;
+        QString src;
+    };
+
     struct Route {
-        QList<QPair<int, int>> waiters;   // (request id, position)
+        QList<Waiter> waiters;
         QTimer *timer = nullptr;
     };
 
@@ -81,29 +87,33 @@ struct Thumbnails::Private
     {
         if (!pathInfo) {
             pathInfo = new PathInfo(q);
-            QObject::connect(pathInfo, &PathInfo::thumbnailReady, q, &Thumbnails::routedThumbnail);
+            QObject::connect(pathInfo, &PathInfo::thumbnailReady, q, &Thumbnails::routedThumbnail,
+                             Qt::QueuedConnection);
+            QObject::connect(pathInfo, &PathInfo::thumbnailFailed, q, &Thumbnails::routedThumbnailFailed,
+                             Qt::QueuedConnection);
         }
         return pathInfo;
     }
 
     void addRoute(int id, int pos, const QString &src)
     {
-        auto &route = routes[src];
-        route.waiters.append({id, pos});
+        const QString key = QFileInfo(src).absoluteFilePath();
+        auto &route = routes[key];
+        route.waiters.append({id, pos, src});
         if (route.timer)
             return;
 
         route.timer = new QTimer(q);
         route.timer->setSingleShot(true);
         QObject::connect(route.timer, &QTimer::timeout, q,
-                         [this, src]() { resolveRoute(src, src); });
+                         [this, key]() { resolveRoute(key, QString()); });
         route.timer->start(routeTimeoutMs());
-        info()->requestThumbnail(src);
+        info()->requestThumbnail(key);
     }
 
-    void resolveRoute(const QString &src, const QString &thumb)
+    void resolveRoute(const QString &key, const QString &thumb)
     {
-        auto it = routes.find(src);
+        auto it = routes.find(key);
         if (it == routes.end())
             return;
         const Route route = std::move(*it);
@@ -112,8 +122,8 @@ struct Thumbnails::Private
             route.timer->stop();
             route.timer->deleteLater();
         }
-        for (const auto &[id, pos] : route.waiters)
-            q->deliver(id, pos, thumb);
+        for (const Waiter &w : route.waiters)
+            q->deliver(w.id, w.pos, thumb.isEmpty() ? w.src : thumb);
     }
 };
 
@@ -276,7 +286,7 @@ void Thumbnails::cancel(int id)
     if (id <= 0 || d->requests.remove(id) == 0)
         return;
     for (auto &route : d->routes)
-        route.waiters.removeIf([id](const auto &w) { return w.first == id; });
+        route.waiters.removeIf([id](const auto &w) { return w.id == id; });
 }
 
 void Thumbnails::deliver(int id, int pos, const QString &thumb)
@@ -318,5 +328,10 @@ void Thumbnails::drain(int id)
 void Thumbnails::routedThumbnail(const QString &path, const QString &thumb)
 {
     if (!thumb.isEmpty())
-        d->resolveRoute(path, thumb);
+        d->resolveRoute(QFileInfo(path).absoluteFilePath(), thumb);
+}
+
+void Thumbnails::routedThumbnailFailed(const QString &path)
+{
+    d->resolveRoute(QFileInfo(path).absoluteFilePath(), QString());
 }

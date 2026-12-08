@@ -12,7 +12,11 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QScopeGuard>
 #include <QSignalSpy>
+#include <QTemporaryDir>
+
+#include <memory>
 
 using namespace SettingsCore;
 
@@ -65,6 +69,9 @@ private slots:
     void perSectionAndKeySignalsAreSelective();
     void patchBatchAppliesMultipleSectionsAtomically();
     void dbusServiceAndReadOnlyClientSync();
+    void destructorFlushesPendingWrites();
+    void readOnlyDBusSuppressesStaleInotifyAndFallsBack();
+    void dbusOwnerReclaimsAfterPreviousExits();
 };
 
 void TestStore::missingFileUsesDefaultsAndDoesNotWrite()
@@ -888,6 +895,118 @@ void TestStore::dbusServiceAndReadOnlyClientSync()
     // Client reset forwards over D-Bus and syncs back.
     QVERIFY(client.reset(QStringLiteral("dock")));
     QTRY_COMPARE_WITH_TIMEOUT(client.get(QStringLiteral("dock"), QStringLiteral("iconSize")).toInt(), 52, 2000);
+}
+
+void TestStore::destructorFlushesPendingWrites()
+{
+    StoreFixture fixture;
+    QVERIFY(fixture.isValid());
+
+    {
+        SettingsStore store;
+        QVERIFY(store.set(QStringLiteral("bar"), QStringLiteral("barHeight"), 41));
+        QCOMPARE(QFile::exists(fixture.configPath()), false);
+    }
+
+    QVERIFY(QFile::exists(fixture.configPath()));
+    const QJsonObject saved = StoreFixture::readJson(fixture.configPath());
+    QCOMPARE(saved.value(QStringLiteral("bar")).toObject().value(QStringLiteral("barHeight")).toInt(), 41);
+}
+
+void TestStore::readOnlyDBusSuppressesStaleInotifyAndFallsBack()
+{
+    if (!QDBusConnection::sessionBus().isConnected())
+        QSKIP("session D-Bus is unavailable");
+
+    StoreFixture clientFixture;
+    QVERIFY(clientFixture.isValid());
+
+    QTemporaryDir serverDir;
+    QVERIFY(serverDir.isValid());
+
+    const QString serviceName = QStringLiteral("org.lerp.Settings.TestRace.p%1")
+        .arg(QCoreApplication::applicationPid());
+    qputenv("LERP_SETTINGS_DBUS_SERVICE", serviceName.toLocal8Bit());
+    auto envCleanup = qScopeGuard([&]() {
+        qunsetenv("LERP_SETTINGS_DBUS_SERVICE");
+        qunsetenv("LERP_SETTINGS_READ_ONLY");
+        qputenv("XDG_CONFIG_HOME", clientFixture.root().toLocal8Bit());
+    });
+
+    // Server uses an isolated config root so writing to clientFixture.configPath() simulates
+    // a delayed disk flush reaching client inotify without re-broadcasting from the server.
+    qputenv("XDG_CONFIG_HOME", serverDir.path().toLocal8Bit());
+    auto server = std::make_unique<SettingsStore>();
+
+    qputenv("XDG_CONFIG_HOME", clientFixture.root().toLocal8Bit());
+    qputenv("LERP_SETTINGS_READ_ONLY", "1");
+    SettingsStore client;
+    qunsetenv("LERP_SETTINGS_READ_ONLY");
+
+    QVERIFY(server->set(QStringLiteral("bar"), QStringLiteral("barHeight"), 44));
+    QTRY_COMPARE_WITH_TIMEOUT(client.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 44, 2000);
+
+    // Delayed stale disk write of V1 (30) must NOT revert newer D-Bus V2 (44).
+    QSignalSpy barSpy(&client, &SettingsStore::barChanged);
+    QVERIFY(StoreFixture::writeJson(
+        clientFixture.configPath(),
+        QJsonObject{{QStringLiteral("_version"), 1},
+                    {QStringLiteral("bar"), QJsonObject{{QStringLiteral("barHeight"), 30}}}}));
+    QTest::qWait(250);
+    QCOMPARE(client.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 44);
+    QCOMPARE(barSpy.count(), 0);
+
+    // Once the D-Bus owner exits, inotify fallback reloads external disk edits again.
+    server.reset();
+    QTest::qWait(100);
+    QVERIFY(StoreFixture::writeJson(
+        clientFixture.configPath(),
+        QJsonObject{{QStringLiteral("_version"), 1},
+                    {QStringLiteral("bar"), QJsonObject{{QStringLiteral("barHeight"), 36}}}}));
+    QTRY_COMPARE_WITH_TIMEOUT(client.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 36, 3000);
+}
+
+void TestStore::dbusOwnerReclaimsAfterPreviousExits()
+{
+    if (!QDBusConnection::sessionBus().isConnected())
+        QSKIP("session D-Bus is unavailable");
+
+    StoreFixture fixture;
+    QVERIFY(fixture.isValid());
+
+    const QString serviceName = QStringLiteral("org.lerp.Settings.TestReclaim.p%1")
+        .arg(QCoreApplication::applicationPid());
+    const QString connName = QStringLiteral("lerp-test-prev-owner");
+    QDBusConnection prevBus = QDBusConnection::connectToBus(QDBusConnection::SessionBus, connName);
+    if (!prevBus.isConnected() || !prevBus.registerService(serviceName)) {
+        QDBusConnection::disconnectFromBus(connName);
+        QSKIP("could not claim temporary D-Bus name on second connection");
+    }
+
+    auto cleanup = qScopeGuard([&]() {
+        qunsetenv("LERP_SETTINGS_DBUS_SERVICE");
+        if (prevBus.isConnected())
+            prevBus.unregisterService(serviceName);
+        QDBusConnection::disconnectFromBus(connName);
+    });
+
+    qputenv("LERP_SETTINGS_DBUS_SERVICE", serviceName.toLocal8Bit());
+    SettingsStore server;
+    QVERIFY(server.set(QStringLiteral("bar"), QStringLiteral("barHeight"), 39));
+
+    // Previous owner still holds the name; releasing it must let server reclaim automatically.
+    prevBus.unregisterService(serviceName);
+    QDBusConnection::disconnectFromBus(connName);
+
+    QTRY_VERIFY_WITH_TIMEOUT([&]() {
+        QDBusMessage msg = QDBusMessage::createMethodCall(
+            serviceName, QStringLiteral("/org/lerp/Settings"),
+            QStringLiteral("org.lerp.Settings"), QStringLiteral("Get"));
+        msg << QStringLiteral("bar") << QStringLiteral("barHeight");
+        const QDBusMessage reply = QDBusConnection::sessionBus().call(msg, QDBus::Block, 500);
+        return reply.type() == QDBusMessage::ReplyMessage
+            && reply.arguments().value(0).toString() == QStringLiteral("39");
+    }(), 2000);
 }
 
 QTEST_GUILESS_MAIN(TestStore)

@@ -581,11 +581,17 @@ QVariantList PathInfo::scanDesktopEntries(const QStringList &dirs,
 void PathInfo::requestThumbnail(const QString &path)
 {
     const QFileInfo fi(path);
-    if (!fi.isFile())
+    const QString key = path.isEmpty() ? path : fi.absoluteFilePath();
+    if (!fi.isFile()) {
+        emit thumbnailFailed(key);
         return;
-    const QString key = fi.absoluteFilePath();
-    if (m_inFlight.contains(key) || m_failed.contains(key))
+    }
+    if (m_inFlight.contains(key))
         return;
+    if (m_failed.contains(key)) {
+        emit thumbnailFailed(key);
+        return;
+    }
     const QString existing = sharedThumbnail(key);
     if (!existing.isEmpty()) {
         emit thumbnailReady(key, existing);
@@ -606,6 +612,7 @@ void PathInfo::requestThumbnail(const QString &path)
     }
     if (job.candidates.isEmpty()) {
         m_failed.insert(key);
+        emit thumbnailFailed(key);
         return;
     }
     m_inFlight.insert(key);
@@ -682,9 +689,11 @@ void PathInfo::finishJob(QProcess *process, const Job &job, const QString &tmp, 
         return;
     }
     m_inFlight.remove(job.path);
-    if (saved.isEmpty())
+    if (saved.isEmpty()) {
         m_failed.insert(job.path);
-    else
+        emit thumbnailFailed(job.path);
+    } else {
         emit thumbnailReady(job.path, saved);
+    }
     pump();
 }

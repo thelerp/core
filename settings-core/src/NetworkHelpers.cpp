@@ -7,6 +7,7 @@
 #include <QLoggingCategory>
 #include <QNetworkAddressEntry>
 #include <QNetworkInterface>
+#include <QSocketNotifier>
 
 #include <cerrno>
 #include <fcntl.h>
@@ -77,11 +78,81 @@ QString readTrimmedFile(const QString &path)
     return QString::fromUtf8(file.readAll()).trimmed();
 }
 
+enum class RfkillDrain { Ok, Closed };
+
+RfkillDrain drainRfkillEvents(int fd, bool *gotEvent = nullptr)
+{
+    rfkill_event event{};
+    for (;;) {
+        const ssize_t n = ::read(fd, &event, sizeof(event));
+        if (n == static_cast<ssize_t>(sizeof(event))) {
+            if (gotEvent)
+                *gotEvent = true;
+            continue;
+        }
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                return RfkillDrain::Ok;
+            return RfkillDrain::Closed;
+        }
+        return n == 0 ? RfkillDrain::Closed : RfkillDrain::Ok;
+    }
+}
+
 } // namespace
 
 NetworkHelpers::NetworkHelpers(QObject *parent)
     : QObject(parent)
 {
+    initRfkillWatch();
+}
+
+NetworkHelpers::~NetworkHelpers()
+{
+    if (m_rfkillNotifier) {
+        m_rfkillNotifier->setEnabled(false);
+        delete m_rfkillNotifier;
+        m_rfkillNotifier = nullptr;
+    }
+    if (m_rfkillFd >= 0) {
+        ::close(m_rfkillFd);
+        m_rfkillFd = -1;
+    }
+}
+
+void NetworkHelpers::initRfkillWatch()
+{
+    const QString override = qEnvironmentVariable("LERP_RFKILL_DEV");
+    const QString devPath = override.isEmpty() ? QStringLiteral("/dev/rfkill") : override;
+    const QByteArray nativePath = QFile::encodeName(devPath);
+    const int fd = ::open(nativePath.constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        qCInfo(lcNetworkHelpers) << "cannot watch" << devPath << "errno:" << errno;
+        return;
+    }
+
+    // Drain initial kernel snapshot so only subsequent changes emit rfkillChanged.
+    drainRfkillEvents(fd);
+
+    m_rfkillFd = fd;
+    m_rfkillNotifier = new QSocketNotifier(m_rfkillFd, QSocketNotifier::Read, this);
+    connect(m_rfkillNotifier, &QSocketNotifier::activated,
+            this, &NetworkHelpers::handleRfkillReadable);
+}
+
+void NetworkHelpers::handleRfkillReadable()
+{
+    if (m_rfkillFd < 0)
+        return;
+
+    bool gotEvent = false;
+    if (drainRfkillEvents(m_rfkillFd, &gotEvent) == RfkillDrain::Closed && m_rfkillNotifier)
+        m_rfkillNotifier->setEnabled(false);
+
+    if (gotEvent)
+        emit rfkillChanged();
 }
 
 QString NetworkHelpers::ipv4Address(const QString &interfaceName) const

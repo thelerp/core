@@ -19,6 +19,7 @@ private slots:
     void setPatchRemovePersistAtomically();
     void readOnlyModeRejectsWrites();
     void externalEditReloadsAndMergesPending();
+    void destructorFlushesPendingWrites();
 };
 
 void TestStateStore::missingFileStartsEmptyAndDoesNotWrite()
@@ -123,6 +124,22 @@ void TestStateStore::externalEditReloadsAndMergesPending()
     const QJsonObject saved = StoreFixture::readJson(fixture.statePath());
     QCOMPARE(saved.value(QStringLiteral("a")).toInt(), 10);
     QCOMPARE(saved.value(QStringLiteral("b")).toInt(), 20);
+}
+
+void TestStateStore::destructorFlushesPendingWrites()
+{
+    StoreFixture fixture;
+    QVERIFY(fixture.isValid());
+
+    {
+        StateStore state;
+        QVERIFY(state.set(QStringLiteral("appUsage"), QVariantMap{{QStringLiteral("kitty"), 9}}));
+        QCOMPARE(QFile::exists(fixture.statePath()), false);
+    }
+
+    QVERIFY(QFile::exists(fixture.statePath()));
+    const QJsonObject saved = StoreFixture::readJson(fixture.statePath());
+    QCOMPARE(saved.value(QStringLiteral("appUsage")).toObject().value(QStringLiteral("kitty")).toInt(), 9);
 }
 
 QTEST_GUILESS_MAIN(TestStateStore)

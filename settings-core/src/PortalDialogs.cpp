@@ -6,6 +6,7 @@
 #include <QDBusObjectPath>
 #include <QDBusPendingCall>
 #include <QDBusPendingCallWatcher>
+#include <QDBusServiceWatcher>
 #include <QDir>
 #include <QFile>
 #include <QLoggingCategory>
@@ -119,6 +120,7 @@ int PortalDialogs::pickFolder(const QString &title, const QString &startDir)
     }
 
     const QString service = portalServiceName();
+    ensureServiceWatcher(service);
     const QString token =
         QStringLiteral("lerp_pick_%1_%2").arg(QCoreApplication::applicationPid()).arg(id);
     const QString predictedPath = expectedRequestPath(bus, token);
@@ -212,6 +214,35 @@ void PortalDialogs::onRequestResponse(const QDBusMessage &message)
     bool pickedOk = false;
     const QString localPath = localPathFromPortalResults(response, results, &pickedOk);
     finishRequest(id, localPath, pickedOk);
+}
+
+void PortalDialogs::ensureServiceWatcher(const QString &service)
+{
+    if (service.isEmpty())
+        return;
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected())
+        return;
+    if (!m_serviceWatcher) {
+        m_serviceWatcher = new QDBusServiceWatcher(
+            service, bus, QDBusServiceWatcher::WatchForUnregistration, this);
+        connect(m_serviceWatcher, &QDBusServiceWatcher::serviceUnregistered,
+                this, &PortalDialogs::onPortalServiceUnregistered);
+        return;
+    }
+    if (!m_serviceWatcher->watchedServices().contains(service))
+        m_serviceWatcher->addWatchedService(service);
+}
+
+void PortalDialogs::onPortalServiceUnregistered(const QString &service)
+{
+    QList<int> orphanedIds;
+    for (auto it = m_pending.cbegin(); it != m_pending.cend(); ++it) {
+        if (it.value().service == service)
+            orphanedIds.append(it.key());
+    }
+    for (int id : orphanedIds)
+        finishRequest(id, {}, false);
 }
 
 void PortalDialogs::unsubscribe(const PendingRequest &req)

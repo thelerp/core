@@ -202,8 +202,8 @@ bool ThemeSync::syncDesktopTheme(bool dark, const QString &gtkTheme,
     QList<QPair<QString, QString>> gtk4Entries = {
         {QStringLiteral("gtk-application-prefer-dark-theme"), darkFlag},
     };
-    if (!gtkTheme.isEmpty())
-        gtk3Entries.append({QStringLiteral("gtk-theme-name"), gtkTheme});
+    if (!resolvedGtk.isEmpty())
+        gtk3Entries.append({QStringLiteral("gtk-theme-name"), resolvedGtk});
     if (!effectiveIcon.isEmpty()) {
         gtk3Entries.append({QStringLiteral("gtk-icon-theme-name"), effectiveIcon});
         gtk4Entries.append({QStringLiteral("gtk-icon-theme-name"), effectiveIcon});

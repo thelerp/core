@@ -9,9 +9,11 @@
 #include "SystemInhibitor.h"
 #include "ThemeSync.h"
 
+#include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusContext>
 #include <QDBusMessage>
+#include <QDBusMetaType>
 #include <QDBusObjectPath>
 #include <QDBusUnixFileDescriptor>
 #include <QDBusVariant>
@@ -38,6 +40,33 @@
 
 #include <vector>
 
+struct FakeSessionEntry
+{
+    QString id;
+    quint32 uid = 0;
+    QString user;
+    QString seat;
+    QDBusObjectPath path;
+};
+Q_DECLARE_METATYPE(FakeSessionEntry)
+Q_DECLARE_METATYPE(QList<FakeSessionEntry>)
+
+QDBusArgument &operator<<(QDBusArgument &arg, const FakeSessionEntry &e)
+{
+    arg.beginStructure();
+    arg << e.id << e.uid << e.user << e.seat << e.path;
+    arg.endStructure();
+    return arg;
+}
+
+const QDBusArgument &operator>>(const QDBusArgument &arg, FakeSessionEntry &e)
+{
+    arg.beginStructure();
+    arg >> e.id >> e.uid >> e.user >> e.seat >> e.path;
+    arg.endStructure();
+    return arg;
+}
+
 class FakeLogin1 : public QObject, protected QDBusContext
 {
     Q_OBJECT
@@ -50,8 +79,14 @@ public:
     QString mode;
     bool failNext = false;
     bool denySleep = false;
+    QList<FakeSessionEntry> sessions;
 
 public slots:
+    QList<FakeSessionEntry> ListSessions() const
+    {
+        return sessions;
+    }
+
     QDBusUnixFileDescriptor Inhibit(const QString &what, const QString &who,
                                     const QString &why, const QString &mode)
     {
@@ -149,6 +184,7 @@ public:
     uint nextResponse = 0;
     QStringList nextUris;
     bool failNext = false;
+    bool hangNext = false;
 
 public slots:
     QDBusObjectPath OpenFile(const QString &parentWindow, const QString &title,
@@ -166,6 +202,10 @@ public slots:
         const QString token = options.value(QStringLiteral("handle_token")).toString();
         const QString reqPath = QStringLiteral("/org/freedesktop/portal/desktop/request/test/%1")
             .arg(token.isEmpty() ? QStringLiteral("default") : token);
+        if (hangNext) {
+            hangNext = false;
+            return QDBusObjectPath(reqPath);
+        }
         const uint resp = nextResponse;
         const QStringList uris = nextUris;
 
@@ -211,6 +251,8 @@ private slots:
     void backlightEmptyOverrideUsesDefaultRoot();
     void backlightSetBrightnessViaLogind();
     void backlightSetBrightnessFailureSignal();
+    void backlightPrioritizesRawOverPlatformAndFirmware();
+    void backlightResolvesSessionSysfsAndWake();
     void logindInhibitor();
     void logindInhibitorFailure();
     void logindInhibitorAccessDeniedFallback();
@@ -1009,6 +1051,106 @@ void TestSystem::backlightSetBrightnessFailureSignal()
     QVERIFY(!failSpy.at(0).at(1).toString().isEmpty());
 }
 
+void TestSystem::backlightPrioritizesRawOverPlatformAndFirmware()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+
+    QVERIFY(makeDevice(temp.path(), QStringLiteral("acpi_video0")));
+    QVERIFY(writeAttribute(temp.path(), QStringLiteral("acpi_video0"), QStringLiteral("type"), "firmware\n"));
+    QVERIFY(writeAttribute(temp.path(), QStringLiteral("acpi_video0"), QStringLiteral("max_brightness"), "100\n"));
+    QVERIFY(writeAttribute(temp.path(), QStringLiteral("acpi_video0"), QStringLiteral("actual_brightness"), "20\n"));
+
+    QVERIFY(makeDevice(temp.path(), QStringLiteral("thinkpad_screen")));
+    QVERIFY(writeAttribute(temp.path(), QStringLiteral("thinkpad_screen"), QStringLiteral("type"), "platform\n"));
+    QVERIFY(writeAttribute(temp.path(), QStringLiteral("thinkpad_screen"), QStringLiteral("max_brightness"), "100\n"));
+    QVERIFY(writeAttribute(temp.path(), QStringLiteral("thinkpad_screen"), QStringLiteral("actual_brightness"), "40\n"));
+
+    QVERIFY(makeDevice(temp.path(), QStringLiteral("intel_backlight")));
+    QVERIFY(writeAttribute(temp.path(), QStringLiteral("intel_backlight"), QStringLiteral("type"), "raw\n"));
+    QVERIFY(writeAttribute(temp.path(), QStringLiteral("intel_backlight"), QStringLiteral("max_brightness"), "100\n"));
+    QVERIFY(writeAttribute(temp.path(), QStringLiteral("intel_backlight"), QStringLiteral("actual_brightness"), "80\n"));
+
+    ScopedBacklightRoot root(temp.path());
+    Brightness brightness;
+    QVERIFY(brightness.available());
+    QCOMPARE(brightness.device(), QStringLiteral("intel_backlight"));
+    QCOMPARE(brightness.percent(), 80);
+
+    // Removing the raw device falls back to platform before firmware even though acpi_video0 sorts earlier.
+    QVERIFY(QDir(temp.filePath(QStringLiteral("intel_backlight"))).removeRecursively());
+    brightness.refresh();
+    QCOMPARE(brightness.device(), QStringLiteral("thinkpad_screen"));
+    QCOMPARE(brightness.percent(), 40);
+}
+
+void TestSystem::backlightResolvesSessionSysfsAndWake()
+{
+    qDBusRegisterMetaType<FakeSessionEntry>();
+    qDBusRegisterMetaType<QList<FakeSessionEntry>>();
+
+    LogindFixture logind;
+    if (!logind.ready())
+        QSKIP("session bus or fake login1 service is unavailable");
+
+    FakeLogin1Session resolvedSession;
+    const QString resolvedPath = QStringLiteral("/org/freedesktop/login1/session/c2");
+    QVERIFY(logind.bus.registerObject(resolvedPath, &resolvedSession, QDBusConnection::ExportAllSlots));
+    auto unregisterResolved = qScopeGuard([&]() { logind.bus.unregisterObject(resolvedPath); });
+
+    logind.fake.sessions = {
+        FakeSessionEntry{QStringLiteral("c1"), static_cast<quint32>(::getuid()),
+                         QStringLiteral("user"), QString(),
+                         QDBusObjectPath(QStringLiteral("/org/freedesktop/login1/session/c1"))},
+        FakeSessionEntry{QStringLiteral("c2"), static_cast<quint32>(::getuid()),
+                         QStringLiteral("user"), QStringLiteral("seat0"),
+                         QDBusObjectPath(resolvedPath)},
+    };
+    logind.fakeSession.failNext = true;
+
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(makeDevice(temp.path(), QStringLiteral("amdgpu_bl0")));
+    QVERIFY(writeAttribute(temp.path(), QStringLiteral("amdgpu_bl0"), QStringLiteral("type"), "raw\n"));
+    QVERIFY(writeAttribute(temp.path(), QStringLiteral("amdgpu_bl0"), QStringLiteral("max_brightness"), "1000\n"));
+    QVERIFY(writeAttribute(temp.path(), QStringLiteral("amdgpu_bl0"), QStringLiteral("actual_brightness"), "500\n"));
+
+    ScopedBacklightRoot root(temp.path());
+    Brightness brightness;
+    QVERIFY(brightness.available());
+    QCOMPARE(brightness.percent(), 50);
+
+    QSignalSpy failSpy(&brightness, &Brightness::setBrightnessFailed);
+    brightness.setBrightness(70);
+    QTRY_VERIFY_WITH_TIMEOUT(resolvedSession.called, 2000);
+    QCOMPARE(resolvedSession.name, QStringLiteral("amdgpu_bl0"));
+    QCOMPARE(resolvedSession.brightness, 700u);
+    QCOMPARE(failSpy.count(), 0);
+
+    // Direct sysfs brightness fallback when both /session/auto and resolved session fail.
+    resolvedSession.failNext = true;
+    const QString brightnessPath = temp.filePath(QStringLiteral("amdgpu_bl0/brightness"));
+    QVERIFY(writeAttribute(temp.path(), QStringLiteral("amdgpu_bl0"), QStringLiteral("brightness"), "500\n"));
+    brightness.setBrightness(35);
+    QTRY_COMPARE_WITH_TIMEOUT([&]() {
+        QFile f(brightnessPath);
+        return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()).trimmed() : QString();
+    }(), QStringLiteral("350"), 2000);
+    QCOMPARE(failSpy.count(), 0);
+
+    // PrepareForSleep(false) re-reads hardware brightness on wake.
+    QSignalSpy changedSpy(&brightness, &Brightness::changed);
+    QVERIFY(writeAttribute(temp.path(), QStringLiteral("amdgpu_bl0"), QStringLiteral("actual_brightness"), "900\n"));
+    QDBusMessage wake = QDBusMessage::createSignal(
+        QStringLiteral("/org/freedesktop/login1"),
+        QStringLiteral("org.freedesktop.login1.Manager"),
+        QStringLiteral("PrepareForSleep"));
+    wake << false;
+    QVERIFY(logind.bus.send(wake));
+    QTRY_COMPARE_WITH_TIMEOUT(brightness.percent(), 90, 2000);
+    QVERIFY(changedSpy.count() >= 1);
+}
+
 void TestSystem::logindInhibitor()
 {
     LogindFixture fixture;
@@ -1115,6 +1257,7 @@ void TestSystem::hyprlandRequestAsync()
 
     const int okId = request.requestAsync(server.path, QStringLiteral("j/clients"));
     QVERIFY(okId > 0);
+    QCOMPARE(spy.count(), 0);
     QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 2000);
     QCOMPARE(spy.at(0).at(0).toInt(), okId);
     QCOMPARE(spy.at(0).at(1).toString(), QStringLiteral("{\"clients\":[]}"));
@@ -1123,18 +1266,37 @@ void TestSystem::hyprlandRequestAsync()
     spy.clear();
     const int emptyId = request.requestAsync(QString(), QStringLiteral("j/clients"));
     QVERIFY(emptyId > okId);
+    QCOMPARE(spy.count(), 0);
     QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 2000);
     QCOMPARE(spy.at(0).at(0).toInt(), emptyId);
     QCOMPARE(spy.at(0).at(1).toString(), QString());
     QCOMPARE(spy.at(0).at(2).toBool(), false);
 
+    // Missing socket must not emit finished() synchronously before requestAsync() returns.
     spy.clear();
+    int seenIdBeforeReturn = -1;
+    auto conn = connect(&request, &HyprlandRequest::finished, this,
+                        [&seenIdBeforeReturn](int id, const QString &, bool) {
+                            seenIdBeforeReturn = id;
+                        });
     const int missingId = request.requestAsync(temp.filePath(QStringLiteral("missing.sock")),
                                                QStringLiteral("j/clients"));
+    QCOMPARE(seenIdBeforeReturn, -1);
+    QCOMPARE(spy.count(), 0);
+    QObject::disconnect(conn);
     QVERIFY(missingId > emptyId);
     QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 2000);
     QCOMPARE(spy.at(0).at(0).toInt(), missingId);
     QCOMPARE(spy.at(0).at(2).toBool(), false);
+
+    // Cancelling an immediate-error request before the 0ms timer fires suppresses finished().
+    spy.clear();
+    const int cancelMissingId = request.requestAsync(temp.filePath(QStringLiteral("missing2.sock")),
+                                                     QStringLiteral("j/clients"));
+    QCOMPARE(spy.count(), 0);
+    request.cancel(cancelMissingId);
+    QTest::qWait(50);
+    QCOMPARE(spy.count(), 0);
 
     spy.clear();
     const int cancelId = request.requestAsync(server.path, QStringLiteral("j/clients"));
@@ -1349,6 +1511,25 @@ void TestSystem::networkHelpersIpv4AndRfkill()
     QVERIFY(!NetworkHelpers::setRfkillDevice(QStringLiteral("invalid"), true, fakeDev));
     QVERIFY(!NetworkHelpers::setRfkillDevice(
         QStringLiteral("all"), false, rfkillRoot.filePath(QStringLiteral("missing-dev"))));
+
+    // Verify live rfkill watcher emits rfkillChanged when an event arrives on the rfkill device.
+    const QString fifoPath = rfkillRoot.filePath(QStringLiteral("rfkill-fifo"));
+    QCOMPARE(::mkfifo(QFile::encodeName(fifoPath).constData(), 0600), 0);
+    // Open dummy write end first so watcher's O_RDONLY|O_NONBLOCK open does not hit EOF immediately.
+    const int writeFd = ::open(QFile::encodeName(fifoPath).constData(), O_RDWR | O_CLOEXEC);
+    QVERIFY(writeFd >= 0);
+    auto closeFifo = qScopeGuard([&]() { ::close(writeFd); });
+
+    ScopedEnvVar envDev("LERP_RFKILL_DEV", fifoPath.toUtf8());
+    NetworkHelpers watcher;
+    QSignalSpy rfkillSpy(&watcher, &NetworkHelpers::rfkillChanged);
+    rfkill_event liveEv{};
+    liveEv.idx = 0;
+    liveEv.type = RFKILL_TYPE_WLAN;
+    liveEv.op = RFKILL_OP_CHANGE;
+    liveEv.soft = 1;
+    QCOMPARE(::write(writeFd, &liveEv, sizeof(liveEv)), static_cast<ssize_t>(sizeof(liveEv)));
+    QTRY_COMPARE_WITH_TIMEOUT(rfkillSpy.count(), 1, 2000);
 }
 
 void TestSystem::themeSyncAtomicIniPreservation()
@@ -1400,7 +1581,8 @@ void TestSystem::themeSyncAtomicIniPreservation()
     QCOMPARE(gtk3Dark.count(QLatin1String("gtk-application-prefer-dark-theme=")), 1);
     QVERIFY(gtk3Dark.contains(QLatin1String("gtk-application-prefer-dark-theme=1\n")));
     QVERIFY(gtk3Dark.contains(QLatin1String("gtk-icon-theme-name=Papirus-Dark\n")));
-    QVERIFY(!gtk3Dark.contains(QLatin1String("gtk-theme-name=")));
+    const QString expectedResolvedDark = ThemeSync::resolveGtkTheme(true, QString());
+    QVERIFY(gtk3Dark.contains(QStringLiteral("gtk-theme-name=%1\n").arg(expectedResolvedDark)));
 
     const QString gtk4Dark = readTextFile(gtk4Path);
     QVERIFY(gtk4Dark.contains(QLatin1String("[Settings]\n")));
@@ -1505,6 +1687,20 @@ void TestSystem::portalDialogsParsingAndDbus()
     QVERIFY(req3 > req2);
     QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 2000);
     QCOMPARE(spy.at(0).at(0).toInt(), req3);
+    QCOMPARE(spy.at(0).at(1).toString(), QString());
+    QCOMPARE(spy.at(0).at(2).toBool(), false);
+
+    // Portal daemon disappearing mid-request must cleanly fail pending dialogs.
+    spy.clear();
+    fakePortal.failNext = false;
+    fakePortal.hangNext = true;
+    const int req4 = dialogs.pickFolder(QStringLiteral("Orphan Folder"));
+    QVERIFY(req4 > req3);
+    QTest::qWait(50);
+    QCOMPARE(spy.count(), 0);
+    bus.unregisterService(serviceName);
+    QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 2000);
+    QCOMPARE(spy.at(0).at(0).toInt(), req4);
     QCOMPARE(spy.at(0).at(1).toString(), QString());
     QCOMPARE(spy.at(0).at(2).toBool(), false);
 }

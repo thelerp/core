@@ -7,6 +7,8 @@
 #include <QVariantMap>
 #include <QtQml/qqmlregistration.h>
 
+class QDBusServiceWatcher;
+
 // LerpSystem.PortalDialogs: async xdg-desktop-portal FileChooser folder picker.
 class PortalDialogs : public QObject
 {
@@ -28,6 +30,7 @@ signals:
 
 private slots:
     void onRequestResponse(const QDBusMessage &message);
+    void onPortalServiceUnregistered(const QString &service);
 
 private:
     struct PendingRequest
@@ -37,10 +40,12 @@ private:
         QString handlePath;
     };
 
+    void ensureServiceWatcher(const QString &service);
     void unsubscribe(const PendingRequest &req);
     void finishRequest(int requestId, const QString &path, bool ok);
 
     int m_nextId = 0;
+    QDBusServiceWatcher *m_serviceWatcher = nullptr;
     QHash<int, PendingRequest> m_pending;
     QHash<QString, int> m_pathToId;
 };

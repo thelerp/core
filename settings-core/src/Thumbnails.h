@@ -47,6 +47,7 @@ private:
     void deliver(int id, int pos, const QString &thumb);
     void drain(int id);
     void routedThumbnail(const QString &path, const QString &thumb);
+    void routedThumbnailFailed(const QString &path);
 
     struct Private;
     std::unique_ptr<Private> d;

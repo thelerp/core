@@ -190,6 +190,7 @@ private:
     QDBusServiceWatcher *m_dbusWatcher = nullptr;
     bool m_dbusObjectRegistered = false;
     bool m_dbusServiceRegistered = false;
+    bool m_dbusSubscribed = false;
     bool m_dbusPeerPresent = false;
     bool m_dbusPeerKnown = false;
 

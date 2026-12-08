@@ -223,6 +223,10 @@ SettingsStore::SettingsStore(QObject *parent)
 
 SettingsStore::~SettingsStore()
 {
+    if (!m_readOnly && m_file) {
+        m_file->disconnect(this);
+        m_file->flush();
+    }
     if (m_dbusServiceRegistered || m_dbusObjectRegistered) {
         QDBusConnection bus = QDBusConnection::sessionBus();
         if (m_dbusServiceRegistered)
@@ -247,6 +251,27 @@ void SettingsStore::initDBus()
                                QDBusConnection::ExportAdaptors)) {
             m_dbusObjectRegistered = true;
             m_dbusServiceRegistered = bus.registerService(m_dbusService);
+            if (!m_dbusServiceRegistered) {
+                m_dbusWatcher = new QDBusServiceWatcher(
+                    m_dbusService, bus,
+                    QDBusServiceWatcher::WatchForUnregistration, this);
+                auto tryClaim = [this]() {
+                    if (m_dbusServiceRegistered || !m_dbusObjectRegistered)
+                        return;
+                    QDBusConnection session = QDBusConnection::sessionBus();
+                    if (!session.isConnected())
+                        return;
+                    if (session.registerService(m_dbusService)) {
+                        m_dbusServiceRegistered = true;
+                        if (m_dbusWatcher) {
+                            m_dbusWatcher->deleteLater();
+                            m_dbusWatcher = nullptr;
+                        }
+                    }
+                };
+                connect(m_dbusWatcher, &QDBusServiceWatcher::serviceUnregistered, this, tryClaim);
+                tryClaim();
+            }
         }
         return;
     }
@@ -264,9 +289,10 @@ void SettingsStore::initDBus()
         m_dbusPeerKnown = true;
     });
 
-    bus.connect(m_dbusService, QString::fromLatin1(kDBusPath),
-                QString::fromLatin1(kDBusInterface), QStringLiteral("SectionChanged"),
-                this, SLOT(onDBusSectionChanged(QString,QString)));
+    m_dbusSubscribed = bus.connect(m_dbusService, QString::fromLatin1(kDBusPath),
+                                   QString::fromLatin1(kDBusInterface),
+                                   QStringLiteral("SectionChanged"),
+                                   this, SLOT(onDBusSectionChanged(QString,QString)));
 
     QDBusMessage msg = QDBusMessage::createMethodCall(
         QStringLiteral("org.freedesktop.DBus"),
@@ -319,6 +345,9 @@ void SettingsStore::onDBusSectionChanged(const QString &section, const QString &
 {
     if (!m_readOnly || !knownSection(section))
         return;
+
+    m_dbusPeerPresent = true;
+    m_dbusPeerKnown = true;
 
     bool ok = false;
     const QJsonObject obj = decodeJsonObject(json, &ok);
@@ -846,6 +875,10 @@ QString SettingsStore::monitorPath(const QString &screenName) const
 
 void SettingsStore::loadFromDisk(bool initial, bool fromExternalWatch)
 {
+    // Skip delayed inotify flushes while a live D-Bus writer broadcasts newer values.
+    if (fromExternalWatch && m_readOnly && m_dbusSubscribed && m_dbusPeerPresent)
+        return;
+
     clearDiagnostics();
     m_overlayCache.clear();
 

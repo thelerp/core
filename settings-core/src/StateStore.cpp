@@ -73,7 +73,13 @@ StateStore::StateStore(QObject *parent)
     loadFromDisk(true);
 }
 
-StateStore::~StateStore() = default;
+StateStore::~StateStore()
+{
+    if (!m_readOnly && m_file) {
+        m_file->disconnect(this);
+        m_file->flush();
+    }
+}
 
 QVariantMap StateStore::appUsage() const
 {

@@ -60,6 +60,7 @@ public:
 
 signals:
     void thumbnailReady(const QString &path, const QString &thumb);
+    void thumbnailFailed(const QString &path);
 
 private:
     struct Job {

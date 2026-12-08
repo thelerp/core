@@ -8,7 +8,7 @@
 Q_LOGGING_CATEGORY(lcHyprlandRequest, "lerp.hyprland.request", QtInfoMsg)
 
 namespace {
-constexpr int kAsyncTimeoutMs = 2000;
+constexpr int kAsyncTimeoutMs = 8000;
 } // namespace
 
 struct HyprlandRequest::PendingRequest
@@ -92,7 +92,9 @@ int HyprlandRequest::requestAsync(const QString &socketPath, const QString &comm
 
     if (socketPath.isEmpty()) {
         qCInfo(lcHyprlandRequest) << "Hyprland IPC socket path is empty";
-        QTimer::singleShot(0, this, [this, id]() { emit finished(id, {}, false); });
+        auto *req = new PendingRequest;
+        m_pending.insert(id, req);
+        QTimer::singleShot(0, this, [this, id]() { completeAsync(id, false, {}); });
         return id;
     }
 
@@ -155,7 +157,13 @@ int HyprlandRequest::requestAsync(const QString &socketPath, const QString &comm
     });
 
     req->timeout->start(kAsyncTimeoutMs);
-    req->socket->connectToServer(socketPath);
+    // Defer connect so immediate socket errors never emit finished() before requestAsync() returns.
+    QTimer::singleShot(0, this, [this, id, socketPath]() {
+        PendingRequest *current = m_pending.value(id);
+        if (!current || !current->socket)
+            return;
+        current->socket->connectToServer(socketPath);
+    });
     return id;
 }
 

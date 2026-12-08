@@ -65,6 +65,7 @@ private slots:
     void exifOrientations();
     void nonPictureUsesSharedPreview();
     void nonPictureRouteTimeout();
+    void nonPictureNoThumbnailerDoesNotStall();
     void suffixGate();
     void cacheDirFollowsEnvironment();
     void staleSharedPreviewIsNotUsed();
@@ -815,6 +816,37 @@ void TestThumbnails::nonPictureRouteTimeout()
     QCOMPARE(ready.at(1).at(0).toString(), text);
     QCOMPARE(ready.at(1).at(1).toString(), text);   // timed out to the source
     QVERIFY(!QFileInfo::exists(Thumbnails::cacheFile(text)));
+}
+
+void TestThumbnails::nonPictureNoThumbnailerDoesNotStall()
+{
+    // Leave LERP_THUMB_ROUTE_TIMEOUT_MS unset (30s default). A non-image with no
+    // thumbnailer at position 0 must fail fast and not head-of-line stall subsequent images.
+    qunsetenv("LERP_THUMB_ROUTE_TIMEOUT_MS");
+    qputenv("XDG_DATA_DIRS", QFile::encodeName(m_home.filePath(QStringLiteral("share"))));
+    const QString text = copyFixture(QStringLiteral("notes.txt"), QStringLiteral("head.txt"));
+    const QString picture = copyFixture(QStringLiteral("gray.png"), QStringLiteral("behind.png"));
+
+    Thumbnails thumbs;
+    QSignalSpy ready(&thumbs, &Thumbnails::thumbnailReady);
+    QElapsedTimer timer;
+    timer.start();
+    thumbs.request({text, picture});
+    QTRY_COMPARE_WITH_TIMEOUT(ready.count(), 2, 3000);
+    QVERIFY2(timer.elapsed() < 3000, "non-picture with no thumbnailer stalled the stream");
+    QCOMPARE(ready.at(0).at(0).toString(), text);
+    QCOMPARE(ready.at(0).at(1).toString(), text);
+    QCOMPARE(ready.at(1).at(0).toString(), picture);
+    QCOMPARE(ready.at(1).at(1).toString(), Thumbnails::cacheFile(picture));
+
+    // A second request for the same failed path (cached in PathInfo::m_failed) also resolves immediately.
+    ready.clear();
+    timer.restart();
+    thumbs.request({text});
+    QTRY_COMPARE_WITH_TIMEOUT(ready.count(), 1, 3000);
+    QVERIFY2(timer.elapsed() < 3000, "repeated request for failed non-picture stalled");
+    QCOMPARE(ready.at(0).at(0).toString(), text);
+    QCOMPARE(ready.at(0).at(1).toString(), text);
 }
 
 void TestThumbnails::suffixGate()

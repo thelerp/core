@@ -1,7 +1,9 @@
 #include "Brightness.h"
 
+#include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusMessage>
+#include <QDBusObjectPath>
 #include <QDBusPendingCall>
 #include <QDBusPendingCallWatcher>
 #include <QDir>
@@ -30,6 +32,67 @@ QString backlightRoot()
 {
     const QString override = qEnvironmentVariable("LERP_BACKLIGHT_ROOT");
     return override.isEmpty() ? QStringLiteral("/sys/class/backlight") : override;
+}
+
+QDBusConnection logindBus()
+{
+    return qEnvironmentVariable("LERP_LOGIND_BUS") == QLatin1String("session")
+        ? QDBusConnection::sessionBus()
+        : QDBusConnection::systemBus();
+}
+
+int backlightTypeRank(const QString &devicePath)
+{
+    QFile file(devicePath + QStringLiteral("/type"));
+    if (!file.open(QIODevice::ReadOnly))
+        return 3;
+    const QString type = QString::fromUtf8(file.readAll()).trimmed().toLower();
+    if (type == QLatin1String("raw"))
+        return 0;
+    if (type == QLatin1String("platform"))
+        return 1;
+    if (type == QLatin1String("firmware"))
+        return 2;
+    return 3;
+}
+
+QString extractSessionPathForUid(const QVariant &argValue, quint32 targetUid)
+{
+    if (!argValue.canConvert<QDBusArgument>())
+        return {};
+    const QDBusArgument listArg = argValue.value<QDBusArgument>();
+    if (listArg.currentType() != QDBusArgument::ArrayType)
+        return {};
+
+    QString bestPath;
+    int bestRank = 3;
+
+    listArg.beginArray();
+    while (!listArg.atEnd()) {
+        QString sessionId;
+        quint32 uid = 0;
+        QString userName;
+        QString seatId;
+        QDBusObjectPath objectPath;
+        listArg.beginStructure();
+        listArg >> sessionId >> uid >> userName >> seatId >> objectPath;
+        listArg.endStructure();
+
+        if (uid != targetUid || objectPath.path().isEmpty())
+            continue;
+        int rank = 2;
+        if (seatId == QLatin1String("seat0"))
+            rank = 0;
+        else if (!seatId.isEmpty())
+            rank = 1;
+
+        if (rank < bestRank) {
+            bestRank = rank;
+            bestPath = objectPath.path();
+        }
+    }
+    listArg.endArray();
+    return bestPath;
 }
 
 std::optional<int> parseInt(const QByteArray &contents)
@@ -73,7 +136,23 @@ Brightness::Brightness(QObject *parent)
                 m_coalesce, qOverload<>(&QTimer::start));
     }
 
+    QDBusConnection bus = logindBus();
+    if (bus.isConnected()) {
+        bus.connect(QStringLiteral("org.freedesktop.login1"),
+                    QStringLiteral("/org/freedesktop/login1"),
+                    QStringLiteral("org.freedesktop.login1.Manager"),
+                    QStringLiteral("PrepareForSleep"),
+                    this,
+                    SLOT(onPrepareForSleep(bool)));
+    }
+
     readBacklight();
+}
+
+void Brightness::onPrepareForSleep(bool active)
+{
+    if (!active)
+        readBacklight();
 }
 
 Brightness::~Brightness()
@@ -181,6 +260,32 @@ void Brightness::refresh()
     readBacklight();
 }
 
+bool Brightness::writeSysfsBrightness(const QString &device, quint32 rawValue) const
+{
+    if (device.isEmpty())
+        return false;
+    const QString path = QDir(backlightRoot()).filePath(device + QStringLiteral("/brightness"));
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::ExistingOnly))
+        return false;
+    const QByteArray payload = QByteArray::number(rawValue) + '\n';
+    const bool ok = file.write(payload) == payload.size() && file.flush();
+    file.close();
+    return ok;
+}
+
+void Brightness::finishSetWithFallback(const QString &device, int clamped, quint32 rawValue,
+                                       const QString &error, bool logFailure)
+{
+    if (writeSysfsBrightness(device, rawValue)) {
+        readBacklight();
+        return;
+    }
+    if (logFailure)
+        qCInfo(lcBrightness) << "logind SetBrightness failed:" << error;
+    emit setBrightnessFailed(clamped, error);
+}
+
 void Brightness::setBrightness(int percent)
 {
     const int clamped = std::clamp(percent, 0, 100);
@@ -194,35 +299,84 @@ void Brightness::setBrightness(int percent)
     if (clamped > 0 && rawValue == 0)
         rawValue = 1;
 
-    QDBusConnection bus = qEnvironmentVariable("LERP_LOGIND_BUS") == QLatin1String("session")
-        ? QDBusConnection::sessionBus()
-        : QDBusConnection::systemBus();
+    const QString sessionPath = m_sessionPath.isEmpty()
+        ? QStringLiteral("/org/freedesktop/login1/session/auto")
+        : m_sessionPath;
+    sendLogindSetBrightness(sessionPath, m_device, clamped, rawValue, true);
+}
+
+void Brightness::sendLogindSetBrightness(const QString &sessionPath, const QString &device,
+                                         int clamped, quint32 rawValue, bool allowResolve)
+{
+    QDBusConnection bus = logindBus();
     if (!bus.isConnected()) {
-        emit setBrightnessFailed(clamped, QStringLiteral("D-Bus unavailable"));
+        finishSetWithFallback(device, clamped, rawValue, QStringLiteral("D-Bus unavailable"), false);
         return;
     }
 
     QDBusMessage message = QDBusMessage::createMethodCall(
         QStringLiteral("org.freedesktop.login1"),
-        QStringLiteral("/org/freedesktop/login1/session/auto"),
+        sessionPath,
         QStringLiteral("org.freedesktop.login1.Session"),
         QStringLiteral("SetBrightness"));
-    message << QStringLiteral("backlight") << m_device << rawValue;
+    message << QStringLiteral("backlight") << device << rawValue;
 
     auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(message, 2000), this);
     connect(watcher, &QDBusPendingCallWatcher::finished, this,
-            [this, clamped](QDBusPendingCallWatcher *w) {
+            [this, sessionPath, device, clamped, rawValue, allowResolve](QDBusPendingCallWatcher *w) {
                 w->deleteLater();
                 const QDBusMessage reply = w->reply();
-                if (reply.type() != QDBusMessage::ReplyMessage) {
-                    const QString err = reply.errorMessage().isEmpty()
-                        ? reply.errorName()
-                        : reply.errorMessage();
-                    qCInfo(lcBrightness) << "logind SetBrightness failed:" << err;
-                    emit setBrightnessFailed(clamped, err);
+                if (reply.type() == QDBusMessage::ReplyMessage) {
+                    readBacklight();
                     return;
                 }
-                readBacklight();
+
+                const QString err = reply.errorMessage().isEmpty()
+                    ? reply.errorName()
+                    : reply.errorMessage();
+                if (allowResolve) {
+                    if (!m_sessionPath.isEmpty() && m_sessionPath == sessionPath)
+                        m_sessionPath.clear();
+                    resolveSessionAndSet(device, clamped, rawValue, sessionPath, err);
+                    return;
+                }
+
+                finishSetWithFallback(device, clamped, rawValue, err);
+            });
+}
+
+void Brightness::resolveSessionAndSet(const QString &device, int clamped, quint32 rawValue,
+                                      const QString &failedSessionPath, const QString &initialErr)
+{
+    QDBusConnection bus = logindBus();
+    if (!bus.isConnected()) {
+        finishSetWithFallback(device, clamped, rawValue, initialErr, false);
+        return;
+    }
+
+    QDBusMessage message = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.login1"),
+        QStringLiteral("/org/freedesktop/login1"),
+        QStringLiteral("org.freedesktop.login1.Manager"),
+        QStringLiteral("ListSessions"));
+
+    auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(message, 2000), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this,
+            [this, device, clamped, rawValue, failedSessionPath, initialErr](QDBusPendingCallWatcher *w) {
+                w->deleteLater();
+                const QDBusMessage reply = w->reply();
+                if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
+                    const QString resolved =
+                        extractSessionPathForUid(reply.arguments().constFirst(),
+                                                 static_cast<quint32>(::getuid()));
+                    if (!resolved.isEmpty() && resolved != failedSessionPath) {
+                        m_sessionPath = resolved;
+                        sendLogindSetBrightness(resolved, device, clamped, rawValue, false);
+                        return;
+                    }
+                }
+
+                finishSetWithFallback(device, clamped, rawValue, initialErr);
             });
 }
 
@@ -236,11 +390,24 @@ void Brightness::readBacklight()
     const QString root = backlightRoot();
     if (QFileInfo(root).isDir()) {
         const QDir rootDir(root);
-        QStringList candidates =
+        const QStringList candidates =
             rootDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::NoSort);
-        candidates.sort(Qt::CaseSensitive);
+        struct Candidate {
+            QString name;
+            int rank;
+        };
+        QList<Candidate> ordered;
+        ordered.reserve(candidates.size());
+        for (const QString &candidate : candidates)
+            ordered.append({candidate, backlightTypeRank(rootDir.filePath(candidate))});
+        std::sort(ordered.begin(), ordered.end(), [](const Candidate &a, const Candidate &b) {
+            if (a.rank != b.rank)
+                return a.rank < b.rank;
+            return a.name < b.name;
+        });
 
-        for (const QString &candidate : std::as_const(candidates)) {
+        for (const Candidate &entry : std::as_const(ordered)) {
+            const QString &candidate = entry.name;
             const QString path = rootDir.filePath(candidate);
             const auto maximum = readIntFile(path + QStringLiteral("/max_brightness"));
             if (!maximum || *maximum <= 0)
