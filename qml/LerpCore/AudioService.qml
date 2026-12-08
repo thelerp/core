@@ -3,6 +3,7 @@ pragma Singleton
 import QtQuick
 import Quickshell
 import Quickshell.Services.Pipewire
+import LerpSystem
 
 QtObject {
     id: root
@@ -328,7 +329,16 @@ QtObject {
                 Pipewire.preferredDefaultAudioSource = pwNode;
             return;
         }
-        if (node.id != null)
-            Quickshell.execDetached(["wpctl", "set-default", String(node.id)]);
+        var isSource = !isSinkNode(node);
+        var target = node.name ? String(node.name) : (node.id != null ? String(node.id) : "");
+        if (target !== "" && typeof SystemInfo !== "undefined" && typeof SystemInfo.setDefaultAudioNode === "function") {
+            if (SystemInfo.setDefaultAudioNode(target, isSource))
+                return;
+        }
+        if (node.id != null) {
+            var idNum = Math.floor(Number(node.id));
+            if (isFinite(idNum) && idNum > 0)
+                Quickshell.execDetached(["wpctl", "set-default", String(idNum)]);
+        }
     }
 }

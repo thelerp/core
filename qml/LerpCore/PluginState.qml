@@ -1,6 +1,6 @@
 import QtQuick
-import Quickshell
 import Quickshell.Io
+import LerpFiles
 
 // Per-plugin runtime state file ($XDG_STATE_HOME/lerp/plugins/<id>/state.json).
 // Separate from user-managed config.json so caches, history, and ephemeral UI
@@ -51,8 +51,9 @@ QtObject {
     function activate() {
         if (s.active || !root.validPluginId || root.path === "")
             return;
+        if (!PathInfo.ensureDir(root.dir, 448))
+            return;
         s.active = true;
-        Quickshell.execDetached(["mkdir", "-m", "700", "-p", root.dir]);
         fileView.reload();
     }
 

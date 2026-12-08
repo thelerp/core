@@ -350,3 +350,4 @@ for (var _ci = 0; _ci < _keys.length; _ci++) {
         list.push([_r[0], _r[1], _r[2], _cat, (_r[1] + " " + _r[2]).toLowerCase()]);
     }
 }
+BY_CATEGORY = null;

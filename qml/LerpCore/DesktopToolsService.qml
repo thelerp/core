@@ -4,6 +4,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Io
+import LerpFiles
 import LerpSystem
 import "lib/I18n.js" as I18n
 
@@ -22,7 +23,6 @@ Scope {
     property var recentHits: []
     property bool recentLoading: false
 
-    readonly property string recentScript: Paths.asset("recent-files.sh")
     readonly property string openPathScript: Paths.asset("open-path.sh")
 
     property bool dnd: false
@@ -105,23 +105,29 @@ Scope {
     }
 
     function loadRecents() {
-        if (recentProcess.running)
-            return;
         root.recentLoading = true;
-        recentProcess.running = true;
-    }
-
-    function applyRecentOutput(text) {
-        var lines = String(text).split("\n");
-        var hits = [];
-        for (var i = 0; i < lines.length; i++) {
-            var fields = lines[i].split("\t");
-            var path = fields.slice(2).join("\t");
-            if (path !== "")
-                hits.push({ t: Number(fields[0]) || 0, kind: fields[1], path: path });
+        try {
+            var raw = PathInfo.recentFiles(40);
+            var hits = [];
+            if (raw && raw.length !== undefined) {
+                for (var i = 0; i < raw.length; i++) {
+                    var entry = raw[i];
+                    if (!entry)
+                        continue;
+                    var path = String(entry.path || "");
+                    if (path !== "") {
+                        hits.push({
+                            t: Number(entry.t) || 0,
+                            kind: String(entry.kind || "f"),
+                            path: path
+                        });
+                    }
+                }
+            }
+            root.recentHits = hits;
+        } finally {
+            root.recentLoading = false;
         }
-        root.recentHits = hits;
-        root.recentLoading = false;
     }
 
     function openPath(p) {
@@ -199,18 +205,6 @@ Scope {
         id: searchTimer
         interval: 260
         onTriggered: root.startSearch()
-    }
-
-    Process {
-        id: recentProcess
-        command: ["bash", root.recentScript, "40"]
-
-        stdout: StdioCollector {
-            onStreamFinished: root.applyRecentOutput(text)
-        }
-        stderr: StdioCollector {}
-
-        onExited: root.recentLoading = false
     }
 
     Process {

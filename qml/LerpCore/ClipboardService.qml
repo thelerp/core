@@ -2,8 +2,8 @@ pragma Singleton
 import QtQml
 import QtQuick
 import Quickshell
-import Quickshell.Io
 import Quickshell.Wayland
+import LerpSystem
 import "lib/EmojiData.js" as EmojiData
 import "lib/I18n.js" as I18n
 
@@ -12,22 +12,34 @@ import "lib/I18n.js" as I18n
 Scope {
     id: root
 
+    readonly property var _bridge: typeof ClipboardBridge !== "undefined" ? ClipboardBridge : null
+
     readonly property var barCfg: Settings.bar || ({})
     readonly property var spotlightCfg: Settings.spotlight || ({})
     readonly property bool barEnabled: barCfg.barEnabled !== false
     readonly property bool clipHistory: spotlightCfg.clipHistory !== false
     readonly property bool clipAutoPaste: spotlightCfg.clipAutoPaste !== false
-    readonly property var emojiRecent: Array.isArray(spotlightCfg.emojiRecent) ? spotlightCfg.emojiRecent : []
+    readonly property var emojiRecent: {
+        var raw = spotlightCfg.emojiRecent;
+        if (!raw || typeof raw !== "object" || typeof raw.length !== "number")
+            return [];
+        var copy = [];
+        for (var i = 0; i < raw.length; i++)
+            copy.push(raw[i]);
+        return copy;
+    }
     readonly property bool use24h: barCfg.use24h !== false
     readonly property bool clipWanted: clipHistory && barEnabled && Settings.ready
 
     property string clipState: "unknown"
+    property bool _clipStarted: false
     property var clipEntries: []
     property bool clipLoading: false
     readonly property string clipDir: Paths.cache("lerp/bar")
     readonly property string clipTimes: clipDir + "/clip-times"
 
     property string emojiFont: "Noto Color Emoji"
+    property bool emojiColorFont: true
     property var emojiList: EmojiData.list
     property string emojiSource: "bundled"
     readonly property var emojiIndex: {
@@ -41,152 +53,12 @@ Scope {
     property bool emojiTried: false
     property var pasteCmd: null
 
-    readonly property string clipProbeCmd: `if ! command -v wl-paste >/dev/null 2>&1 || ! command -v cliphist >/dev/null 2>&1; then
-    echo missing
-    exit 0
-fi
-mkdir -p "$1/clip"
-for p in $(pgrep -x wl-paste 2>/dev/null); do
-    if tr '\\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q cliphist; then
-        echo external
-        exit 0
-    fi
-done
-echo ok`
-
-    readonly property string clipStoreCmd: `cliphist store
-id=$(cliphist list | head -n1 | cut -f1)
-last=$(tail -n1 "$1" 2>/dev/null | cut -f1)
-if [ -n "$id" ] && [ "$id" != "$last" ]; then
-    printf '%s\\t%s\\n' "$id" "$(date +%s)" >> "$1"
-fi`
-
-    readonly property string clipListCmd: `if ! command -v cliphist >/dev/null 2>&1; then
-    echo '@@MISSING@@'
-    exit 0
-fi
-mkdir -p "$1/clip" || exit 1
-touch "$1/clip-times" || exit 1
-rows=$(mktemp "\${TMPDIR:-/tmp}/lerp-clip-rows.XXXXXX") || exit 1
-images=$(mktemp "\${TMPDIR:-/tmp}/lerp-clip-images.XXXXXX") || exit 1
-trap 'rm -f "$rows" "$images"' EXIT
-timeout 10 cliphist list 2>/dev/null | head -n 300 > "$rows" || true
-now=$(date +%s)
-: > "$images"
-while IFS= read -r row; do
-    [ -n "$row" ] || continue
-    id=$(printf '%s' "$row" | cut -f1)
-    [ "$id" != "$row" ] || continue
-    [ -n "$id" ] || continue
-    if ! grep -q "^$id[[:space:]]" "$1/clip-times" 2>/dev/null; then
-        printf '%s\\t%s\\n' "$id" "$now" >> "$1/clip-times"
-    fi
-    content=$(printf '%s' "$row" | cut -f2-)
-    case "$content" in
-        "[[ binary data "*) printf '%s\\n' "$row" >> "$images" ;;
-    esac
-done < "$rows"
-if [ -s "$1/clip-times" ]; then
-    tail -n 3000 "$1/clip-times" > "$1/clip-times.tmp" && mv "$1/clip-times.tmp" "$1/clip-times"
-fi
-head -n 30 "$images" | while IFS= read -r row; do
-    id=$(printf '%s' "$row" | cut -f1)
-    [ -n "$id" ] || continue
-    img="$1/clip/$id.img"
-    if [ ! -s "$img" ]; then
-        if timeout 10 cliphist decode "$id" > "$img.tmp" 2>/dev/null; then
-            mv "$img.tmp" "$img"
-        else
-            rm -f "$img.tmp"
-        fi
-    fi
-done
-find "$1/clip" -type f -name '*.img' -mtime +3 -delete 2>/dev/null || true
-cat "$rows"
-echo '@@TIMES@@'
-cat "$1/clip-times"`
-
-    readonly property string emojiLoadCmd: `testfile=
-for f in /usr/share/unicode/emoji/emoji-test.txt /usr/share/unicode/ucd/emoji/emoji-test.txt /usr/share/unicode-emoji/emoji-test.txt /usr/local/share/unicode/emoji/emoji-test.txt "\${XDG_DATA_HOME:-$HOME/.local/share}/unicode/emoji-test.txt"; do
-    if [ -r "$f" ]; then testfile="$f"; break; fi
-done
-if [ -z "$testfile" ]; then
-    testfile=$(find /usr/share /usr/local/share -maxdepth 6 -type f -name emoji-test.txt 2>/dev/null | head -n1)
-fi
-if [ -z "$testfile" ] || [ ! -r "$testfile" ]; then
-    echo '@@NONE@@'
-    exit 0
-fi
-echo '@@TEST@@'
-grep -E '^(# group:|[0-9A-Fa-f].*; )' "$testfile"
-echo '@@CLDR@@'
-for f in /usr/share/unicode/cldr/common/annotations/en.xml /usr/share/unicode/cldr/common/annotationsDerived/en.xml /usr/share/cldr/common/annotations/en.xml /usr/share/cldr/common/annotationsDerived/en.xml /usr/share/unicode/annotations/en.xml /usr/share/unicode/annotationsDerived/en.xml "\${XDG_DATA_HOME:-$HOME/.local/share}/unicode/cldr/common/annotations/en.xml" "\${XDG_DATA_HOME:-$HOME/.local/share}/unicode/cldr/common/annotationsDerived/en.xml"; do
-    [ -r "$f" ] && grep -o '<annotation[^>]*>[^<]*</annotation>' "$f"
-done
-find /usr/share /usr/local/share -maxdepth 7 -type f \\( -path '*/annotations/en.xml' -o -path '*/annotationsDerived/en.xml' \\) ! -path '/usr/share/unicode/cldr/common/*' ! -path '/usr/share/cldr/common/*' ! -path '/usr/share/unicode/*' -exec grep -ho '<annotation[^>]*>[^<]*</annotation>' {} + 2>/dev/null || true`
-
-    Process {
-        id: clipProbe
-        command: ["sh", "-c", root.clipProbeCmd, "sh", root.clipDir]
-        stdout: StdioCollector {
-            id: probeOut
-            onStreamFinished: root.readProbe()
-        }
-    }
-
-    Process {
-        id: clipWatchText
-        command: ["wl-paste", "--type", "text", "--watch", "sh", "-c",
-                  root.clipStoreCmd, "sh", root.clipTimes]
-    }
-
-    Process {
-        id: clipWatchImg
-        command: ["wl-paste", "--type", "image", "--watch", "sh", "-c",
-                  root.clipStoreCmd, "sh", root.clipTimes]
-    }
-
-    Process {
-        id: clipListProc
-        command: ["sh", "-c", root.clipListCmd, "sh", root.clipDir]
-        property bool exitReceived: false
-        property bool streamDone: false
-        property int lastExitCode: -1
-        stdout: StdioCollector {
-            id: listOut
-            onStreamFinished: {
-                clipListProc.streamDone = true;
-                root.finishListIfReady();
-            }
-        }
-        onExited: (code, status) => {
-            clipListProc.lastExitCode = code;
-            clipListProc.exitReceived = true;
-            if (code !== 0) {
-                root.clipLoading = false;
-                return;
-            }
-            root.finishListIfReady();
-        }
-    }
-
-    Process {
-        id: fontProbe
-        command: ["sh", "-c", "fc-match -f '%{family[0]}|%{color}' emoji 2>/dev/null"]
-        stdout: StdioCollector {
-            id: fontOut
-            onStreamFinished: root.readFont(fontOut.text)
-        }
-        running: true
-    }
-
-    Process {
-        id: emojiLoadProc
-        command: ["sh", "-c", root.emojiLoadCmd]
-        stdout: StdioCollector {
-            id: emojiOut
-            onStreamFinished: root.emojiLoad(emojiOut.text)
-        }
+    Connections {
+        target: root._bridge
+        ignoreUnknownSignals: true
+        function onEntriesChanged() { root.syncEntries(); }
+        function onAvailableChanged() { root.syncState(); }
+        function onActiveChanged() { root.syncState(); }
     }
 
     Timer {
@@ -198,48 +70,79 @@ find /usr/share /usr/local/share -maxdepth 7 -type f \\( -path '*/annotations/en
         }
     }
 
-    Component.onCompleted: clipWatch()
+    Component.onCompleted: {
+        loadEmojiFont();
+        clipWatch();
+    }
     onClipWantedChanged: clipWatch()
 
-    function clipWatch() {
-        clipProbe.running = clipWanted;
-        if (clipWanted) return;
-        clipWatchText.running = false;
-        clipWatchImg.running = false;
+    function syncState() {
+        if (!root._bridge) {
+            clipState = "missing";
+            return;
+        }
+        if (root._clipStarted && clipWanted)
+            clipState = root._bridge.active ? "ok" : "missing";
+        else
+            clipState = (root._bridge.available || root._bridge.active) ? "ok" : "missing";
     }
 
-    function readProbe() {
-        clipState = String(probeOut.text || "").trim();
-        if (!clipWanted) return;
-        clipWatchText.running = clipState === "ok";
-        clipWatchImg.running = clipState === "ok";
+    function clipWatch() {
+        if (!root._bridge) {
+            clipState = "missing";
+            return;
+        }
+        if (clipWanted) {
+            if (typeof root._bridge.setMaxEntries === "function")
+                root._bridge.setMaxEntries(300);
+            if (typeof root._bridge.start === "function") {
+                root._bridge.start(clipDir);
+                root._clipStarted = true;
+            }
+            syncState();
+            syncEntries();
+        } else {
+            root._clipStarted = false;
+            if (typeof root._bridge.stop === "function")
+                root._bridge.stop();
+            syncState();
+        }
     }
 
     function refresh() {
-        if (clipLoading) return;
-        clipLoading = true;
-        clipListProc.exitReceived = false;
-        clipListProc.streamDone = false;
-        clipListProc.lastExitCode = -1;
-        clipListProc.running = true;
-    }
-
-    function finishListIfReady() {
-        if (!clipListProc.exitReceived || !clipListProc.streamDone) return;
-        clipLoading = false;
-        if (clipListProc.lastExitCode !== 0) return;
-        readList();
-    }
-
-    function readList() {
-        var text = String(listOut.text || "");
-        clipLoading = false;
-        if (text.indexOf("@@MISSING@@") === 0) {
+        if (!root._bridge) {
             clipState = "missing";
             clipEntries = [];
+            clipLoading = false;
             return;
         }
-        clipEntries = clipParse(text);
+        syncState();
+        syncEntries();
+    }
+
+    function formatBytes(bytes) {
+        var b = Number(bytes);
+        if (!isFinite(b) || b <= 0) return "";
+        if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " MB";
+        if (b >= 1024) return (b / 1024).toFixed(1) + " KB";
+        return Math.round(b) + " B";
+    }
+
+    function syncEntries() {
+        if (!root._bridge || typeof root._bridge.entries !== "function") {
+            clipLoading = false;
+            return;
+        }
+        var raw = root._bridge.entries();
+        var out = [];
+        if (raw && typeof raw === "object" && typeof raw.length === "number") {
+            for (var i = 0; i < raw.length; i++) {
+                var item = raw[i];
+                if (item) out.push(clipBridgeEntry(item));
+            }
+        }
+        clipEntries = out;
+        clipLoading = false;
     }
 
     // A factory, so each row's closure keeps its own entry.
@@ -247,33 +150,35 @@ find /usr/share /usr/local/share -maxdepth 7 -type f \\( -path '*/annotations/en
         return function () { clipPick(entry, undefined); };
     }
 
-    function clipParse(text) {
-        var raw = String(text || "");
-        var marker = "@@TIMES@@\n";
-        var at = raw.indexOf(marker);
-        var listText = at >= 0 ? raw.substring(0, at) : raw;
-        var timesText = at >= 0 ? raw.substring(at + marker.length) : "";
-
-        var times = ({});
-        var trows = timesText.split("\n");
-        for (var i = 0; i < trows.length; i++) {
-            var tab = trows[i].indexOf("\t");
-            if (tab < 0) continue;
-            var tid = trows[i].substring(0, tab);
-            var stamp = Number(trows[i].substring(tab + 1));
-            times[tid] = isFinite(stamp) ? stamp : 0;
+    function clipBridgeEntry(raw) {
+        var entryId = String(raw.id);
+        var ts = Number(raw.ts) || 0;
+        if (String(raw.kind || "") === "image") {
+            var dims = String(raw.dims || "");
+            var title = dims !== "" ? I18n.tr("Image ") + dims.replace("x", "×") : I18n.tr("Image ").trim();
+            var ext = String(raw.ext || "png").toLowerCase();
+            var sizeStr = formatBytes(raw.bytes);
+            var label = I18n.tr("Image • ") + ext.toUpperCase() + (sizeStr !== "" ? " • " + sizeStr : "");
+            var imgPath = String(raw.path || "");
+            var thumb = imgPath !== ""
+                ? "file://" + encodeURI(imgPath).replace(/#/g, "%23").replace(/\?/g, "%3F")
+                : "";
+            var when = clipWhen(ts);
+            return {
+                id: entryId, text: "", kind: "image", title: title, label: label,
+                host: "", thumb: thumb, color: "", path: imgPath, ext: ext,
+                sub: when ? label + " • " + when : label
+            };
         }
 
-        var entries = [];
-        var rows = listText.split("\n");
-        for (var j = 0; j < rows.length; j++) {
-            var split = rows[j].indexOf("\t");
-            if (split < 1) continue;
-            var id = rows[j].substring(0, split);
-            var known = Object.prototype.hasOwnProperty.call(times, id);
-            entries.push(clipEntry(id, rows[j].substring(split + 1), known ? times[id] : 0));
-        }
-        return entries;
+        var content = String(raw.text || "");
+        var preview = String(raw.preview || content);
+        var entry = clipEntry(entryId, content, ts);
+        if (entry.kind === "text" && preview !== "")
+            entry.title = preview;
+        entry.path = "";
+        entry.ext = "txt";
+        return entry;
     }
 
     function clipEntry(id, text, timestamp) {
@@ -286,15 +191,8 @@ find /usr/share /usr/local/share -maxdepth 7 -type f \\( -path '*/annotations/en
         var thumb = "";
         var color = "";
 
-        var image = /^\[\[ binary data (.+) (\S+) ([0-9]+)x([0-9]+) \]\]$/.exec(content);
-        if (image) {
-            kind = "image";
-            title = I18n.tr("Image ") + image[3] + "×" + image[4];
-            label = I18n.tr("Image • ") + image[2].toUpperCase() + " • " + image[1];
-            thumb = "file://" + encodeURI(clipDir + "/clip/" + entryId + ".img")
-                .replace(/#/g, "%23").replace(/\?/g, "%3F");
-        } else if (/^(?:https?|ftp):\/\/\S+$/i.test(content)
-                   || /^www\.[^.\s]+\.[^\s]+$/i.test(content)) {
+        if (/^(?:https?|ftp):\/\/\S+$/i.test(content)
+                || /^www\.[^.\s]+\.[^\s]+$/i.test(content)) {
             kind = "url";
             host = content.replace(/^(?:https?|ftp):\/\//i, "").split(/[\/?#]/)[0];
             label = I18n.tr("URL • ") + host;
@@ -346,9 +244,11 @@ find /usr/share /usr/local/share -maxdepth 7 -type f \\( -path '*/annotations/en
         if (!entry) return;
         var id = parseInt(entry.id, 10);
         if (isNaN(id)) return;
-        AppHelpers.sh("cliphist decode " + id + " | wl-copy");
+        var copied = false;
+        if (root._bridge && typeof root._bridge.copyEntry === "function")
+            copied = root._bridge.copyEntry(id) === true;
         var doPaste = paste === undefined ? clipAutoPaste : paste;
-        if (doPaste) pasteSoon();
+        if (copied && doPaste) pasteSoon();
     }
 
     function clipOpen(entry) {
@@ -363,43 +263,32 @@ find /usr/share /usr/local/share -maxdepth 7 -type f \\( -path '*/annotations/en
             return;
         }
 
-        var ext = "txt";
         if (entry.kind === "image") {
-            // First label match wins; an unknown image type opens as PNG.
-            var imageTypes = [["png", "png"], ["jpeg", "jpeg"], ["jpg", "jpeg"], ["webp", "webp"],
-                              ["gif", "gif"], ["bmp", "bmp"]];
-            var label = String(entry.label || "").toLowerCase();
-            ext = "png";
-            for (var i = 0; i < imageTypes.length; i++) {
-                if (label.indexOf(imageTypes[i][0]) >= 0) {
-                    ext = imageTypes[i][1];
-                    break;
-                }
-            }
+            if (entry.path)
+                Quickshell.execDetached(["xdg-open", String(entry.path)]);
+            return;
         }
-        var script = 'umask 077; '
-            + 'base="${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}"; '
-            + '[ -n "$base" ] || exit 1; '
-            + 'd="$base/lerp-clip"; '
-            + 'mkdir -p -m 0700 "$d" && chmod 0700 "$d" || exit 1; '
-            + 'f="$d/clip-$1.$2"; timeout 10 cliphist decode "$1" > "$f" '
-            + '&& exec xdg-open "$f"';
-        Quickshell.execDetached(["sh", "-c", script, "sh", String(id), ext]);
+
+        if (root._bridge && typeof root._bridge.materializeText === "function") {
+            var filePath = String(root._bridge.materializeText(id) || "");
+            if (filePath !== "")
+                Quickshell.execDetached(["xdg-open", filePath]);
+        }
     }
 
     function clipDelete(entry) {
         if (!entry) return;
-        if (isNaN(parseInt(entry.id, 10))) return;
+        var id = parseInt(entry.id, 10);
+        if (isNaN(id)) return;
         clipEntries = clipEntries.filter(function (row) { return row.id !== entry.id; });
-        var script = "printf '%s\\t\\n' \"$1\" | cliphist delete; rm -f \"$2\"";
-        Quickshell.execDetached(["sh", "-c", script, "sh", String(entry.id),
-                                 clipDir + "/clip/" + String(entry.id) + ".img"]);
+        if (root._bridge && typeof root._bridge.removeEntry === "function")
+            root._bridge.removeEntry(id);
     }
 
     function clipClear() {
         clipEntries = [];
-        Quickshell.execDetached(["sh", "-c", 'cliphist wipe; rm -f "$1/clip-times" "$1/clip/"*',
-                                 "sh", clipDir]);
+        if (root._bridge && typeof root._bridge.wipe === "function")
+            root._bridge.wipe();
     }
 
     function pasteSoon() {
@@ -413,79 +302,30 @@ find /usr/share /usr/local/share -maxdepth 7 -type f \\( -path '*/annotations/en
         Settings.patch("spotlight", { clipAutoPaste: !!on });
     }
 
+    function loadEmojiFont() {
+        if (!root._bridge || typeof root._bridge.emojiFontInfo !== "function") return;
+        var info = root._bridge.emojiFontInfo();
+        if (!info) return;
+        var fam = String(info.family || "").trim();
+        var isColor = info.color === true;
+        emojiColorFont = isColor;
+        if (fam !== "" && isColor)
+            emojiFont = fam;
+    }
+
     function ensure() {
         if (emojiTried) return;
         emojiTried = true;
-        emojiLoadProc.running = true;
-    }
-
-    function readFont(text) {
-        var parts = String(text || "").trim().split("|");
-        if (parts.length === 2 && parts[0] && parts[1].toLowerCase() === "true")
-            emojiFont = parts[0];
-    }
-
-    // &amp; comes last so an escaped "&lt;" in the source stays as text.
-    function emojiDecode(value) {
-        var entities = [["&quot;", "\""], ["&apos;", "'"], ["&lt;", "<"], ["&gt;", ">"], ["&amp;", "&"]];
-        var out = String(value);
-        for (var i = 0; i < entities.length; i++)
-            out = out.split(entities[i][0]).join(entities[i][1]);
-        return out;
-    }
-
-    function emojiAnnotations(cldrPart) {
-        var annotations = ({});
-        var annotationRe = /<annotation\b([^>]*)>([^<]*)<\/annotation>/g;
-        var match;
-        while ((match = annotationRe.exec(cldrPart)) !== null) {
-            var attrs = match[1];
-            if (/\btype\s*=\s*["']tts["']/.test(attrs)) continue;
-            var cp = /\bcp\s*=\s*["']([^"']*)["']/.exec(attrs);
-            if (!cp) continue;
-            var key = emojiDecode(cp[1]).replace(/️/g, "");
-            var value = emojiDecode(match[2]);
-            annotations[key] = annotations[key] === undefined ? value : annotations[key] + " | " + value;
-        }
-
-        return annotations;
-    }
-
-    function emojiRows(testPart, annotations) {
-        var groups = ["Smileys & Emotion", "People & Body", "Animals & Nature", "Food & Drink",
-                      "Travel & Places", "Activities", "Objects", "Symbols", "Flags"];
-        var category = -1;
+        if (!root._bridge || typeof root._bridge.loadEmojiData !== "function") return;
+        var raw = root._bridge.loadEmojiData();
+        if (!raw || typeof raw !== "object" || typeof raw.length !== "number" || raw.length < 800)
+            return;
         var parsed = [];
-        var lines = testPart.split("\n");
-        for (var i = 0; i < lines.length; i++) {
-            var line = lines[i].trim();
-            var group = /^#\s*group:\s*(.*)$/.exec(line);
-            if (group) {
-                category = groups.indexOf(group[1].trim());
-                continue;
-            }
-            if (/^#\s*subgroup:/.test(line)) continue;
-            var emoji = /^([0-9A-Fa-f]+(?:\s+[0-9A-Fa-f]+)*)\s*;\s*fully-qualified\s*#\s*(\S+)\s+E[0-9.]+\s+(.+)$/.exec(line);
-            if (!emoji) continue;
-            var title = emoji[3];
-            if (title.toLowerCase().indexOf("skin tone") >= 0) continue;
-            if (category < 0) continue;
-            var glyph = emoji[2];
-            var glyphKey = glyph.replace(/️/g, "");
-            var extra = (annotations[glyphKey] || "").replace(/️/g, "").replace(/ \| /g, " ");
-            parsed.push([glyph, title, extra, category, (title + " " + extra).toLowerCase()]);
+        for (var i = 0; i < raw.length; i++) {
+            var row = raw[i];
+            if (row && typeof row === "object" && typeof row.length === "number" && row.length >= 5)
+                parsed.push([String(row[0]), String(row[1]), String(row[2]), Number(row[3]), String(row[4])]);
         }
-
-        return parsed;
-    }
-
-    function emojiLoad(text) {
-        var raw = String(text || "");
-        var testAt = raw.indexOf("@@TEST@@");
-        var cldrAt = raw.indexOf("@@CLDR@@");
-        if (testAt < 0 || cldrAt < 0 || cldrAt < testAt) return;
-        var parsed = emojiRows(raw.substring(testAt + 8, cldrAt),
-                               emojiAnnotations(raw.substring(cldrAt + 8)));
         if (parsed.length < 800) return;
         emojiList = parsed;
         emojiSource = "system";
@@ -552,7 +392,10 @@ find /usr/share /usr/local/share -maxdepth 7 -type f \\( -path '*/annotations/en
             if (String(emojiRecent[i]) !== glyph) next.push(emojiRecent[i]);
         }
         Settings.patch("spotlight", { emojiRecent: next });
-        Quickshell.execDetached(["sh", "-c", 'printf %s "$1" | wl-copy', "sh", glyph]);
-        if (clipAutoPaste) pasteSoon();
+        var copied = false;
+        if (root._bridge && typeof root._bridge.copyText === "function")
+            copied = root._bridge.copyText(glyph) === true;
+        var doPaste = clipAutoPaste;
+        if (copied && doPaste) pasteSoon();
     }
 }

@@ -2,6 +2,7 @@ pragma Singleton
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import LerpFiles
 import "lib/ToneMap.js" as ToneMap
 
 Scope {
@@ -12,6 +13,8 @@ Scope {
     readonly property bool barEnabled: barCfg.barEnabled !== false
     readonly property bool autoContrast: barCfg.autoContrast !== false
     readonly property string barBackgroundMode: barCfg.barBackgroundMode || "transparent"
+    readonly property string wallpaperPath: String(barCfg.wallpaperPath || "")
+    readonly property string wallpaperVideo: String(barCfg.wallpaperVideo || "")
 
     readonly property string toneScript: Paths.asset("tone.sh")
 
@@ -96,8 +99,77 @@ Scope {
         barTone = 0;
     }
 
-    function sampleScreens() {
+    function staticWallpaperPath() {
+        if (wallpaperVideo !== "") return "";
+        var p = wallpaperPath.trim();
+        if (p === "") return "";
+        if (p.indexOf("file://") === 0) {
+            p = p.slice(7);
+            if (/^localhost\//i.test(p))
+                p = p.slice(9);
+            try { p = decodeURIComponent(p); }
+            catch (e) {}
+        }
+        return p;
+    }
+
+    function imageHeightFraction(screen) {
+        var rect = ToneMap.sampleRect(screen, barH);
+        var sh = Number(screen && screen.height) || 0;
+        if (sh <= 0) return 0.08;
+        return Math.max(0.01, Math.min(1.0, rect.h / sh));
+    }
+
+    function trySampleWallpaper(name, screen) {
+        var img = staticWallpaperPath();
+        if (img === "" || typeof PathInfo === "undefined" || typeof PathInfo.sampleImageTone !== "function")
+            return false;
+        var reading = PathInfo.sampleImageTone(img, 0.0, imageHeightFraction(screen));
+        if (!reading || reading.valid !== true)
+            return false;
+        adoptTones(ToneMap.record(tones, name, reading.value, reading.spread, Date.now(), darkMode));
+        publishDefault();
+        return true;
+    }
+
+    function sampleScreens(force) {
         if (!contrastWanted() || gaming) return;
+
+        if (staticWallpaperPath() !== "") {
+            var nativeScreens = currentScreens();
+            adoptTones(ToneMap.prune(tones, currentScreenNames(), cacheLimit));
+
+            var nativeDue = force
+                ? ToneMap.screenNames(nativeScreens)
+                : ToneMap.dueScreens(nativeScreens, tones, Date.now(), minSampleAgeMs);
+            var fallbackDue = [];
+            var anyNativeOk = false;
+            for (var i = 0; i < nativeDue.length; i++) {
+                var name = nativeDue[i];
+                var screen = screenNamed(name);
+                if (!screen) continue;
+                if (trySampleWallpaper(name, screen))
+                    anyNativeOk = true;
+                else
+                    fallbackDue.push(name);
+            }
+            if (anyNativeOk && fallbackDue.length === 0) {
+                toolError = "";
+                retryTimer.stop();
+                return;
+            }
+            if (fallbackDue.length === 0)
+                return;
+            if (!toolsChecked) {
+                checkTools();
+                return;
+            }
+            if (!toolsOk) return;
+            queue = uniqueNames(fallbackDue.concat(queue));
+            pump();
+            return;
+        }
+
         if (!toolsChecked) {
             checkTools();
             return;
@@ -296,9 +368,17 @@ Scope {
         if (barBackgroundMode !== "solid") resampleTimer.restart();
     }
     onWallpaperAccentChanged: resampleTimer.restart()
+    onWallpaperPathChanged: {
+        if (staticWallpaperPath() !== "") sampleScreens(true);
+        else resampleTimer.restart();
+    }
+    onWallpaperVideoChanged: resampleTimer.restart()
     onGlassClientsChanged: resampleTimer.restart()
     onBarEnabledChanged: applyToggle(barEnabled)
     onAutoContrastChanged: applyToggle(autoContrast)
 
-    Component.onCompleted: checkTools()
+    Component.onCompleted: {
+        if (staticWallpaperPath() !== "") sampleScreens();
+        else checkTools();
+    }
 }

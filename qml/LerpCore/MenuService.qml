@@ -115,7 +115,8 @@ Scope {
         var buckets = Object.create(null)
         apps.forEach(function(app) {
             var group = appCategory(app)
-            buckets[group] = (Object.prototype.hasOwnProperty.call(buckets, group) ? buckets[group] : []).concat([app])
+            if (!buckets[group]) buckets[group] = []
+            buckets[group].push(app)
         })
         var sections = [{ name: I18n.tr("Suggestions"), apps: suggestions }]
         catOrder.forEach(function(name) {
@@ -588,7 +589,11 @@ Scope {
 
     function forceQuitActive(window) {
         var pid = Math.floor(Number(window && window.pid))
-        if (pid > 0) Quickshell.execDetached(["kill", "-9", String(pid)])
+        if (!isFinite(pid) || pid <= 1) return
+        if (typeof ProcessInfo !== "undefined" && typeof ProcessInfo.terminatePid === "function")
+            ProcessInfo.terminatePid(pid, true)
+        else
+            Quickshell.execDetached(["kill", "-9", String(pid)])
     }
 
     function quitActive() {

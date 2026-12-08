@@ -17,6 +17,7 @@ Scope {
     property bool closeNotified: false
     property var anchorScreen: null
     property real anchorX: -1
+    property int _openSeq: 0
 
     readonly property bool isOpen: scope.visible
     readonly property int wantedWidth: (descriptor && descriptor.manifest && descriptor.manifest.panel && descriptor.manifest.panel.width) || 420
@@ -35,8 +36,8 @@ Scope {
     readonly property int barTop: ((Settings.bar && Settings.bar.barHeight) ? Settings.bar.barHeight : 28) + 6
     readonly property int edgeMargin: 10
     readonly property var activeScreen: scope.anchorScreen || DisplayService.primaryScreen()
-    readonly property int screenWidth: popoverWin.width > 0 ? popoverWin.width : (scope.activeScreen ? scope.activeScreen.width : 1920)
-    readonly property int screenHeight: popoverWin.height > 0 ? popoverWin.height : (scope.activeScreen ? scope.activeScreen.height : 1080)
+    readonly property int screenWidth: (popoverWinLoader.item && popoverWinLoader.item.width > 0) ? popoverWinLoader.item.width : (scope.activeScreen ? scope.activeScreen.width : 1920)
+    readonly property int screenHeight: (popoverWinLoader.item && popoverWinLoader.item.height > 0) ? popoverWinLoader.item.height : (scope.activeScreen ? scope.activeScreen.height : 1080)
     readonly property int popoverHeight: Math.max(160, Math.min(scope.wantedHeight, scope.screenHeight - scope.barTop - scope.edgeMargin))
     readonly property int popoverX: {
         var maxX = Math.max(scope.edgeMargin, scope.screenWidth - scope.wantedWidth - scope.edgeMargin);
@@ -47,11 +48,17 @@ Scope {
         return maxX;
     }
     readonly property string logTag: "[panel]"
-    readonly property var activeLoader: scope.isPopover ? popoverLoader : windowLoader
+    readonly property var activeLoader: {
+        var w = scope.isPopover ? popoverWinLoader.item : floatWinLoader.item;
+        return w ? w.entryLoader : null;
+    }
 
-    function notifyOpen(payload) { Plugins.surfaceOpen(scope, scope.activeLoader.item, payload); }
-    function notifyClose() { Plugins.surfaceClose(scope, scope.activeLoader.item); }
-    function call(method, arg) { return Plugins.surfaceCall(scope, scope.activeLoader.item, method, arg); }
+    function notifyOpen(payload, entry) {
+        var target = entry !== undefined ? entry : (scope.activeLoader ? scope.activeLoader.item : null);
+        Plugins.surfaceOpen(scope, target, payload);
+    }
+    function notifyClose() { Plugins.surfaceClose(scope, scope.activeLoader ? scope.activeLoader.item : null); }
+    function call(method, arg) { return Plugins.surfaceCall(scope, scope.activeLoader ? scope.activeLoader.item : null, method, arg); }
 
     function applyAnchor(anchor) {
         if (anchor && typeof anchor === "object") {
@@ -63,25 +70,29 @@ Scope {
     }
 
     function open(payload, anchor) {
+        scope._openSeq++;
         scope.applyAnchor(anchor);
         pendingPayload = payload === undefined ? "" : payload;
         pendingOpen = true;
         scope.closeNotified = false;
         if (scope.isPopover) {
             scope.visible = true;
-            if (popoverLoader.item && pendingOpen) {
+            if (scope.activeLoader && scope.activeLoader.item && pendingOpen) {
                 pendingOpen = false;
                 scope.notifyOpen(pendingPayload);
             }
-            popoverBox.forceActiveFocus();
+            if (popoverWinLoader.item) popoverWinLoader.item.focusBox();
         } else {
-            floatWin.width = scope.wantedWidth;
-            floatWin.height = scope.wantedHeight;
-            sizeTimer.restart();
             scope.visible = true;
-            floatWin.raise();
-            floatWin.requestActivate();
-            if (windowLoader.item && pendingOpen) {
+            var fw = floatWinLoader.item;
+            if (fw) {
+                fw.width = scope.wantedWidth;
+                fw.height = scope.wantedHeight;
+                sizeTimer.restart();
+                fw.raise();
+                fw.requestActivate();
+            }
+            if (scope.activeLoader && scope.activeLoader.item && pendingOpen) {
                 pendingOpen = false;
                 scope.notifyOpen(pendingPayload);
             }
@@ -114,8 +125,10 @@ Scope {
         id: sizeTimer
         interval: 80
         onTriggered: {
-            floatWin.width = scope.wantedWidth;
-            floatWin.height = scope.wantedHeight;
+            if (floatWinLoader.item) {
+                floatWinLoader.item.width = scope.wantedWidth;
+                floatWinLoader.item.height = scope.wantedHeight;
+            }
         }
     }
 
@@ -147,7 +160,7 @@ Scope {
         if (item.height !== undefined) item.height = Qt.binding(function() { return box.height; });
         if (scope.pendingOpen) {
             scope.pendingOpen = false;
-            scope.notifyOpen(scope.pendingPayload);
+            scope.notifyOpen(scope.pendingPayload, item);
         }
     }
 
@@ -160,100 +173,136 @@ Scope {
     }
 
     // Anchored menu-bar popover host.
-    PanelWindow {
-        id: dismissWin
-        screen: scope.activeScreen
-        anchors { left: true; right: true; top: true; bottom: true }
-        color: "transparent"
-        visible: scope.isPopover && scope.visible
-        exclusionMode: ExclusionMode.Ignore
-        exclusiveZone: 0
-        WlrLayershell.namespace: "lerp-plugin-panel-dismiss"
-        WlrLayershell.layer: WlrLayer.Top
-        WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+    Variants {
+        model: (scope.isPopover && scope.visible) ? Quickshell.screens : []
 
-        MouseArea {
-            anchors.fill: parent
-            acceptedButtons: Qt.AllButtons
-            onPressed: scope.closePanel()
+        PanelWindow {
+            required property var modelData
+            screen: modelData
+            anchors { left: true; right: true; top: true; bottom: true }
+            color: "transparent"
+            visible: true
+            exclusionMode: ExclusionMode.Ignore
+            exclusiveZone: 0
+            WlrLayershell.namespace: "lerp-plugin-panel-dismiss"
+            WlrLayershell.layer: WlrLayer.Top
+            WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+
+            MouseArea {
+                anchors.fill: parent
+                acceptedButtons: Qt.AllButtons
+                onPressed: scope.closePanel()
+            }
         }
     }
 
-    PanelWindow {
-        id: popoverWin
-        screen: scope.activeScreen
-        anchors { left: true; right: true; top: true; bottom: true }
-        color: "transparent"
-        visible: scope.isPopover && scope.visible
-        exclusionMode: ExclusionMode.Ignore
-        exclusiveZone: 0
-        WlrLayershell.namespace: "lerp-plugin-panel-" + (scope.descriptor ? scope.descriptor.id : "unknown")
-        WlrLayershell.layer: WlrLayer.Overlay
-        WlrLayershell.keyboardFocus: (scope.isPopover && scope.visible) ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
+    LazyLoader {
+        id: popoverWinLoader
+        active: scope.isPopover && (scope.keepLoaded || scope.visible)
 
-        mask: Region { item: (scope.isPopover && scope.visible) ? popoverBox : null }
+        PanelWindow {
+            id: popoverWin
+            readonly property alias entryLoader: popoverLoader
+            function focusBox() { popoverBox.forceActiveFocus(); }
+            Component.onCompleted: if (scope.visible) popoverBox.forceActiveFocus()
 
-        Item {
-            id: popoverBox
-            x: scope.popoverX
-            y: scope.barTop
-            width: scope.wantedWidth
-            height: scope.popoverHeight
-            focus: true
-            Keys.onEscapePressed: scope.closePanel()
+            screen: scope.activeScreen
+            anchors { left: true; right: true; top: true; bottom: true }
+            color: "transparent"
+            visible: scope.isPopover && scope.visible
+            exclusionMode: ExclusionMode.Ignore
+            exclusiveZone: 0
+            WlrLayershell.namespace: "lerp-plugin-panel-" + (scope.descriptor ? scope.descriptor.id : "unknown")
+            WlrLayershell.layer: WlrLayer.Overlay
+            WlrLayershell.keyboardFocus: (scope.isPopover && scope.visible) ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
 
-            Loader {
-                id: popoverLoader
-                anchors.fill: parent
-                active: scope.isPopover && (scope.keepLoaded || scope.visible)
-                source: scope.descriptor
-                    ? Plugins.entryUrlWithRev(scope.descriptor.id, scope.descriptor.panelEntryUrl || "")
-                    : ""
-                onLoaded: scope.attachEntry(item, popoverBox)
-                onStatusChanged: scope.reportLoadStatus(status, source)
+            mask: Region { item: (scope.isPopover && scope.visible) ? popoverBox : null }
+
+            FocusScope {
+                id: popoverBox
+                x: scope.popoverX
+                y: scope.barTop
+                width: scope.wantedWidth
+                height: scope.popoverHeight
+                focus: scope.isPopover && scope.visible
+                Keys.onEscapePressed: scope.closePanel()
+
+                Loader {
+                    id: popoverLoader
+                    anchors.fill: parent
+                    focus: true
+                    active: scope.isPopover && (scope.keepLoaded || scope.visible)
+                    source: scope.descriptor
+                        ? Plugins.entryUrlWithRev(scope.descriptor.id, scope.descriptor.panelEntryUrl || "")
+                        : ""
+                    onLoaded: scope.attachEntry(item, popoverBox)
+                    onStatusChanged: scope.reportLoadStatus(status, source)
+                }
             }
         }
     }
 
     // Standalone floating window host.
-    Window {
-        id: floatWin
-        title: scope.descriptor ? scope.descriptor.name : "Plugin panel"
-        visible: !scope.isPopover && scope.visible
-        width: scope.wantedWidth
-        height: scope.wantedHeight
-        minimumWidth: scope.wantedWidth
-        maximumWidth: scope.wantedWidth
-        minimumHeight: scope.wantedHeight
-        maximumHeight: scope.wantedHeight
-        color: "transparent"
-        flags: Qt.Window | Qt.FramelessWindowHint
+    LazyLoader {
+        id: floatWinLoader
+        active: !scope.isPopover && (scope.keepLoaded || scope.visible)
 
-        onClosing: {
-            scope.pendingOpen = false;
-            scope.pendingPayload = "";
-            scope.notifyClose();
-            scope.visible = false;
-        }
+        Window {
+            id: floatWin
+            readonly property alias entryLoader: windowLoader
+            Component.onCompleted: {
+                if (scope.visible) {
+                    width = scope.wantedWidth;
+                    height = scope.wantedHeight;
+                    sizeTimer.restart();
+                    raise();
+                    requestActivate();
+                }
+            }
 
-        onVisibleChanged: {
-            if (!floatWin.visible && !scope.isPopover && scope.visible) {
+            title: scope.descriptor ? scope.descriptor.name : "Plugin panel"
+            visible: !scope.isPopover && scope.visible
+            width: scope.wantedWidth
+            height: scope.wantedHeight
+            minimumWidth: scope.wantedWidth
+            maximumWidth: scope.wantedWidth
+            minimumHeight: scope.wantedHeight
+            maximumHeight: scope.wantedHeight
+            color: "transparent"
+            flags: Qt.Window | Qt.FramelessWindowHint
+
+            onClosing: {
                 scope.pendingOpen = false;
                 scope.pendingPayload = "";
                 if (!scope.closeNotified) scope.notifyClose();
-                scope.visible = false;
+                var seq = scope._openSeq;
+                Qt.callLater(function() {
+                    if (scope._openSeq === seq) scope.visible = false;
+                });
             }
-        }
 
-        Loader {
-            id: windowLoader
-            anchors.fill: parent
-            active: !scope.isPopover && (scope.keepLoaded || scope.visible)
-            source: scope.descriptor
-                ? Plugins.entryUrlWithRev(scope.descriptor.id, scope.descriptor.panelEntryUrl || "")
-                : ""
-            onLoaded: scope.attachEntry(item, floatWin)
-            onStatusChanged: scope.reportLoadStatus(status, source)
+            onVisibleChanged: {
+                if (!floatWin.visible && !scope.isPopover && scope.visible) {
+                    scope.pendingOpen = false;
+                    scope.pendingPayload = "";
+                    if (!scope.closeNotified) scope.notifyClose();
+                    var seq = scope._openSeq;
+                    Qt.callLater(function() {
+                        if (scope._openSeq === seq) scope.visible = false;
+                    });
+                }
+            }
+
+            Loader {
+                id: windowLoader
+                anchors.fill: parent
+                active: !scope.isPopover && (scope.keepLoaded || scope.visible)
+                source: scope.descriptor
+                    ? Plugins.entryUrlWithRev(scope.descriptor.id, scope.descriptor.panelEntryUrl || "")
+                    : ""
+                onLoaded: scope.attachEntry(item, floatWin)
+                onStatusChanged: scope.reportLoadStatus(status, source)
+            }
         }
     }
 }
