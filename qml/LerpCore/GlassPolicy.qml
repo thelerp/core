@@ -36,10 +36,27 @@ QtObject {
     property bool nativeLiquidSupported: false
     property int _detectGen: 0
     property int _detectReqId: 0
+    property int _detectAttempts: 0
     property int _blurMaskReqId: 0
+    property int _blurMaskAttempts: 0
     property bool _blurDirty: false
     property bool _liquidDirty: false
     readonly property var _probeCache: ({ blurMask: -1 })
+
+    function _scheduleRetry(timer, attempt) {
+        timer.interval = Math.min(4000, 500 * Math.pow(2, attempt))
+        timer.restart()
+    }
+
+    property Timer _detectRetryTimer: Timer {
+        repeat: false
+        onTriggered: root.detectNativeLiquid()
+    }
+
+    property Timer _blurMaskRetryTimer: Timer {
+        repeat: false
+        onTriggered: root.probeBlurMask()
+    }
 
     function probeBlurMask() {
         if (!nativeLiquidSupported)
@@ -54,7 +71,8 @@ QtObject {
     function resolveBlurMask() {
         if (!nativeLiquidSupported)
             return false
-        if (_probeCache.blurMask < 0 && _blurMaskReqId === 0)
+        if (_probeCache.blurMask < 0 && _blurMaskReqId === 0
+                && !_blurMaskRetryTimer.running && _blurMaskAttempts < 4)
             probeBlurMask()
         return _probeCache.blurMask === 1
     }
@@ -177,6 +195,10 @@ QtObject {
     onBlurChanged: root.scheduleLiquid()
 
     function syncCompositor() {
+        root._detectAttempts = 0
+        root._blurMaskAttempts = 0
+        root._detectRetryTimer.stop()
+        root._blurMaskRetryTimer.stop()
         root.detectNativeLiquid()
         root.scheduleBlur()
         root.scheduleLiquid()
@@ -187,9 +209,17 @@ QtObject {
         function onFinished(requestId, reply, ok) {
             if (requestId === root._detectReqId) {
                 root._detectReqId = 0
-                root.nativeLiquidSupported = ok && String(reply).indexOf("bool:") >= 0
+                if (!ok) {
+                    if (root._detectAttempts < 6)
+                        root._scheduleRetry(root._detectRetryTimer, root._detectAttempts++)
+                    return
+                }
+                root._detectAttempts = 0
+                root._detectRetryTimer.stop()
+                root.nativeLiquidSupported = String(reply).indexOf("bool:") >= 0
                 root._detectGen++
                 if (root.nativeLiquidSupported) {
+                    root._blurMaskAttempts = 0
                     root.probeBlurMask()
                     root.scheduleBlur()
                     root.scheduleLiquid()
@@ -198,7 +228,14 @@ QtObject {
             }
             if (requestId === root._blurMaskReqId) {
                 root._blurMaskReqId = 0
-                root._probeCache.blurMask = (ok && String(reply).indexOf("blur_mask=1") >= 0) ? 1 : 0
+                if (!ok) {
+                    if (root._blurMaskAttempts < 4)
+                        root._scheduleRetry(root._blurMaskRetryTimer, root._blurMaskAttempts++)
+                    return
+                }
+                root._blurMaskAttempts = 0
+                root._blurMaskRetryTimer.stop()
+                root._probeCache.blurMask = (String(reply).indexOf("blur_mask=1") >= 0) ? 1 : 0
                 root._detectGen++
             }
         }

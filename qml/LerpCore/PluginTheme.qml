@@ -67,23 +67,23 @@ QtObject {
         function onGenerationChanged() { root.reload() }
     }
 
+    function onThemeSettingsChanged() {
+        if (!Settings.ready)
+            return
+        if (!root.themeActive)
+            root.captureSnapshot()
+        if (root.descriptor)
+            root.reload()
+    }
+
     property Connections settingsSignals: Connections {
         target: Settings
-        function onReadyChanged() {
-            if (!Settings.ready)
-                return
-            if (!root.themeActive)
-                root.captureSnapshot()
-            if (root.descriptor)
-                root.reload()
-        }
-        function onGenerationChanged() {
-            if (!Settings.ready)
-                return
-            if (!root.themeActive)
-                root.captureSnapshot()
-            root.reload()
-        }
+        ignoreUnknownSignals: true
+        function onReadyChanged() { root.onThemeSettingsChanged() }
+        function onAppearanceChanged() { root.onThemeSettingsChanged() }
+        function onBarChanged() { root.onThemeSettingsChanged() }
+        function onGlassChanged() { root.onThemeSettingsChanged() }
+        function onTokensChanged() { root.onThemeSettingsChanged() }
     }
 
     function captureSnapshot() {

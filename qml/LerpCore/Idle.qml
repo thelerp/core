@@ -86,21 +86,29 @@ QtObject {
         root.displayBlanked = false;
         root.requestDpms("on");
     }
+    property Process suspendProc: Process {
+        id: suspendProc
+        onExited: (code, status) => {
+            if (code !== 0) console.warn("[Idle] suspend aborted: lock failed (exit " + code + ")");
+        }
+    }
     function suspendNow() {
         if (root.suspendCommand && root.suspendCommand.length > 0) {
             Quickshell.execDetached(root.suspendCommand);
             return;
         }
+        if (suspendProc.running) return;
         if (root.lockCommand && root.lockCommand.length > 0) {
-            Quickshell.execDetached(["sh", "-c", '"$@" --wait || true; systemctl suspend', "sh"].concat(root.lockCommand));
-            return;
+            suspendProc.command = ["sh", "-c", '"$@" --wait && systemctl suspend', "sh"].concat(root.lockCommand);
+        } else {
+            var lockScript = root.fallbackLockCommand[0];
+            suspendProc.command = [
+                "sh", "-c",
+                'if [ ! -f "$1" ]; then printf "[Idle] aborting suspend: missing lock helper %s\\n" "$1" >&2; exit 1; fi; sh "$1" --wait && systemctl suspend',
+                "sh", lockScript
+            ];
         }
-        if (Hyprland.requestSocketPath) {
-            Hyprland.dispatch("hl.dsp.lock_session()");
-            Quickshell.execDetached(["systemctl", "suspend"]);
-            return;
-        }
-        Quickshell.execDetached(["sh", "-c", '"$@" --wait || true; systemctl suspend', "sh"].concat(root.fallbackLockCommand));
+        suspendProc.running = true;
     }
 
     property IdleMonitor lockMonitor: IdleMonitor {

@@ -135,6 +135,8 @@
       "idleBlankMinutes": 20,
       "idleSuspendMinutes": 0,
       "lockArtBackground": true,
+      "lockShowMedia": true,
+      "lockAllowControls": false,
       "lockClockStyle": "glass",
       "lockClockFont": "rounded",
       "lockClockWeight": 680,

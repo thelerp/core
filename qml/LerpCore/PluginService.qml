@@ -42,11 +42,28 @@ Item {
             property bool loadFailed: false
             property bool startFailed: false
 
+            function teardownMounted() {
+                var item = entry.mountedItem;
+                entry.mountedItem = null;
+                if (!item)
+                    return;
+                if (typeof item.stop === "function") {
+                    try {
+                        item.stop();
+                    } catch (error) {
+                        console.log("[service] " + entry.descriptor.id + " stop() failed:", error);
+                    }
+                }
+                if (entry.descriptor)
+                    Plugins.unregisterService(entry.descriptor.id, item);
+            }
+
             onPluginRevChanged: {
                 if (entry.pluginRev <= 0)
                     return;
+                entry.teardownMounted();
                 entry._respawning = true;
-                Qt.callLater(function () { entry._respawning = false; });
+                Qt.callLater(function () { if (entry) entry._respawning = false; });
             }
 
             function serviceItem() {
@@ -98,6 +115,7 @@ Item {
                 onLoaded: {
                     entry.mountedItem = item;
                     entry.loadFailed = false;
+                    entry.startFailed = false;
                     try {
                         item.ctx = ctx;
                     } catch (error) {
@@ -123,21 +141,7 @@ Item {
                 }
             }
 
-            Component.onDestruction: {
-                var item = entry.mountedItem;
-                entry.mountedItem = null;
-                if (!item)
-                    return;
-                if (typeof item.stop === "function") {
-                    try {
-                        item.stop();
-                    } catch (error) {
-                        console.log("[service] " + entry.descriptor.id + " stop() failed:", error);
-                    }
-                }
-                if (entry.descriptor)
-                    Plugins.unregisterService(entry.descriptor.id, item);
-            }
+            Component.onDestruction: entry.teardownMounted()
         }
     }
 }

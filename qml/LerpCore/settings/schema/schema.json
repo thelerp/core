@@ -280,6 +280,12 @@
           "min": 0,
           "max": 1440
         },
+        "lockShowMedia": {
+          "type": "bool"
+        },
+        "lockAllowControls": {
+          "type": "bool"
+        },
         "lockClockStyle": {
           "enum": [
             "glass",

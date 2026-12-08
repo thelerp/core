@@ -240,13 +240,20 @@ Scope {
             root.pending = null;
             if (!request)
                 return;
-            if (request.ws > 0)
-                Hyprland.dispatch('hl.dsp.focus({ workspace = "' + request.ws + '" })');
-            if (request.addr)
-                Hyprland.dispatch('hl.dsp.focus({ window = "address:' + request.addr + '" })');
-            else
-                Hyprland.dispatch('hl.dsp.focus({ window = "class:^(' + request.cls + ')$" })');
-            Hyprland.dispatch('hl.dsp.window.bring_to_top()');
+            var wsNum = Math.floor(Number(request.ws));
+            var addr = request.addr && !AppHelpers.hasControlChars(request.addr) ? String(request.addr) : "";
+            var cls = request.cls && !AppHelpers.hasControlChars(request.cls) ? String(request.cls) : "";
+            var hasWs = isFinite(wsNum) && wsNum > 0;
+            if (!addr && !cls && !hasWs)
+                return;
+            if (hasWs)
+                Hyprland.dispatch('hl.dsp.focus({ workspace = "' + wsNum + '" })');
+            if (addr)
+                Hyprland.dispatch('hl.dsp.focus({ window = "address:' + AppHelpers.luaEscape(addr) + '" })');
+            else if (cls)
+                Hyprland.dispatch('hl.dsp.focus({ window = "class:^(' + AppHelpers.luaEscape(AppHelpers.regexEscape(cls)) + ')$" })');
+            if (addr || cls)
+                Hyprland.dispatch('hl.dsp.window.bring_to_top()');
         }
     }
 

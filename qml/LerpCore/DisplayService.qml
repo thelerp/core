@@ -24,6 +24,7 @@ Scope {
     property bool stateCorrupt: false
     property string monitorPrimary: ""
     property int _refreshReqId: 0
+    property int _initRefreshAttempts: 0
     property var _emitReqs: ({})
 
     readonly property string statePath: Paths.state("lerp/displays.json")
@@ -78,8 +79,14 @@ Scope {
         function onFinished(requestId, reply, ok) {
             if (requestId === service._refreshReqId) {
                 service._refreshReqId = 0;
-                if (!ok)
+                if (!ok) {
+                    if (service.monList.length === 0 && service._initRefreshAttempts < 6) {
+                        service._initRefreshAttempts++;
+                        refreshSoon.restart();
+                    }
                     return;
+                }
+                service._initRefreshAttempts = 0;
                 try {
                     var parsed = JSON.parse(reply);
                     if (Array.isArray(parsed))

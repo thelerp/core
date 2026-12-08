@@ -34,7 +34,10 @@ Scope {
     }
 
     function focus(sel) {
-        Hyprland.dispatch("hl.dsp.focus({ workspace = \"" + sel + "\" })");
+        var s = (sel === undefined || sel === null) ? "" : String(sel);
+        if (s === "" || AppHelpers.hasControlChars(s))
+            return;
+        Hyprland.dispatch('hl.dsp.focus({ workspace = "' + AppHelpers.luaEscape(s) + '" })');
     }
 
     Connections {

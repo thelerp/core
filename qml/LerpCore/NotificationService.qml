@@ -14,6 +14,7 @@ Scope {
     property int unread: 0
     property int seq: 0
     property var refs: ({})
+    property var _handlers: ({})
     property bool drainSoundPlayed: false
     property bool gone: false
     property bool open: false
@@ -97,7 +98,7 @@ Scope {
     }
 
     onServiceChanged: {
-        s.refs = ({});
+        s.releaseAllRefs();
         Qt.callLater(s.attach);
     }
 
@@ -119,7 +120,7 @@ Scope {
         var on = Settings.get("notifications", "notificationsEnabled") !== false;
         if (s.wantEnabled !== on) {
             s.wantEnabled = on;
-            if (!on) { s.refs = ({}); s.dropToasts(); }
+            if (!on) { s.releaseAllRefs(); s.dropToasts(); }
         }
         var d = Settings.get("notifications", "notifDnd") === true;
         if (s.dnd !== d) s.dnd = d;
@@ -204,6 +205,34 @@ Scope {
         });
     }
 
+    function releaseRef(id, shouldDismiss) {
+        var n = s.refs[id];
+        var h = s._handlers[id];
+        delete s.refs[id];
+        delete s._handlers[id];
+        if (n && h) {
+            try { n.closed.disconnect(h.closed); } catch (e) {}
+            try { n.summaryChanged.disconnect(h.summary); } catch (e) {}
+            try { n.bodyChanged.disconnect(h.body); } catch (e) {}
+            try { n.urgencyChanged.disconnect(h.urgency); } catch (e) {}
+            try { n.imageChanged.disconnect(h.image); } catch (e) {}
+        }
+        if (n) {
+            if (shouldDismiss) {
+                try { if (typeof n.dismiss === "function") n.dismiss(); } catch (e) {}
+            }
+            try { n.tracked = false; } catch (e) {}
+        }
+    }
+
+    function releaseAllRefs() {
+        var keys = Object.keys(s.refs);
+        for (var i = 0; i < keys.length; i++)
+            s.releaseRef(keys[i], false);
+        s.refs = ({});
+        s._handlers = ({});
+    }
+
     function updateField(id, key, val) {
         var ti = s.index(toasts, id);
         if (ti >= 0) toasts.setProperty(ti, key, val);
@@ -239,7 +268,7 @@ Scope {
         while (hist.count > 60) {
             var old = hist.get(hist.count - 1).nid;
             hist.remove(hist.count - 1);
-            if (s.index(toasts, old) < 0) delete s.refs[old];
+            if (s.index(toasts, old) < 0) s.releaseRef(old, false);
         }
 
         if ((!s.dnd || urg === 2) && !s.open) {
@@ -256,21 +285,25 @@ Scope {
 
         s.unreadSync();
         if (replay) return;
-        try { n.closed.connect(function() { s.toastRemove(id); }); } catch (e) {}
-        try { n.summaryChanged.connect(function() { s.updateField(id, "summary", n.summary || ""); }); } catch (e) {}
-        try { n.bodyChanged.connect(function() { s.updateField(id, "body", n.body || ""); }); } catch (e) {}
-        try {
-            n.urgencyChanged.connect(function() {
+        var h = {
+            closed: function() { s.toastRemove(id); },
+            summary: function() { s.updateField(id, "summary", n.summary || ""); },
+            body: function() { s.updateField(id, "body", n.body || ""); },
+            urgency: function() {
                 var u = n.urgency === NotificationUrgency.Critical ? 2 : (n.urgency === NotificationUrgency.Low ? 0 : 1);
                 s.updateField(id, "urgency", u);
-            });
-        } catch (e) {}
-        try {
-            n.imageChanged.connect(function() {
+            },
+            image: function() {
                 var nextIc = n.image ? String(n.image) : (n.appIcon ? Icons.src(n.appIcon, 40) : "");
                 s.updateField(id, "icon", nextIc || "");
-            });
-        } catch (e) {}
+            }
+        };
+        s._handlers[id] = h;
+        try { n.closed.connect(h.closed); } catch (e) {}
+        try { n.summaryChanged.connect(h.summary); } catch (e) {}
+        try { n.bodyChanged.connect(h.body); } catch (e) {}
+        try { n.urgencyChanged.connect(h.urgency); } catch (e) {}
+        try { n.imageChanged.connect(h.image); } catch (e) {}
     }
 
     function appIcon(app) {
@@ -303,18 +336,14 @@ Scope {
     function toastRemove(id) {
         var i = s.index(toasts, id);
         if (i >= 0) toasts.remove(i);
-        if (s.index(hist, id) < 0) delete s.refs[id];
+        if (s.index(hist, id) < 0) s.releaseRef(id, false);
     }
 
     function deleteNotification(id) {
         s.toastRemove(id);
         var i = s.index(hist, id);
         if (i >= 0) hist.remove(i);
-        var n = s.refs[id];
-        if (n) {
-            try { if (typeof n.dismiss === "function") n.dismiss(); } catch (e) {}
-            delete s.refs[id];
-        }
+        s.releaseRef(id, true);
         s.unreadSync();
         Qt.callLater(s.unreadSync);
     }
@@ -334,20 +363,24 @@ Scope {
             if (toasts.get(ti).nid <= cut) toasts.remove(ti);
         }
         var keep = {};
+        var keepHandlers = {};
         for (var hi = hist.count - 1; hi >= 0; hi--) {
             var nid = hist.get(hi).nid;
             if (nid > cut) {
                 if (s.refs[nid]) keep[nid] = s.refs[nid];
+                if (s._handlers[nid]) keepHandlers[nid] = s._handlers[nid];
                 continue;
             }
             hist.remove(hi);
-            var n = s.refs[nid];
-            if (n) {
-                try { if (typeof n.dismiss === "function") n.dismiss(); } catch (e) {}
-                delete s.refs[nid];
-            }
+            s.releaseRef(nid, true);
+        }
+        var remKeys = Object.keys(s.refs);
+        for (var ri = 0; ri < remKeys.length; ri++) {
+            var rk = remKeys[ri];
+            if (!keep[rk]) s.releaseRef(rk, false);
         }
         s.refs = keep;
+        s._handlers = keepHandlers;
         s.clearCut = 0;
         s.unreadSync();
     }

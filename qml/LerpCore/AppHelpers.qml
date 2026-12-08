@@ -91,6 +91,26 @@ QtObject {
         return "";
     }
 
+    function hasControlChars(s) {
+        return /[\x00-\x1f\x7f]/.test(String(s || ""));
+    }
+
+    function luaEscape(s) {
+        return String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    }
+
+    function regexEscape(s) {
+        return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+
+    function normalizeAddress(raw, lower) {
+        var s = (raw === undefined || raw === null) ? "" : String(raw).trim();
+        if (!s) return "";
+        if (lower) s = s.toLowerCase();
+        if (s.indexOf("0x") !== 0 && s.indexOf("0X") !== 0) s = "0x" + s;
+        return /^0x[0-9a-fA-F]+$/.test(s) ? s : "";
+    }
+
     // The modifier name wtype expects for a key name given in lower case.
     function wtypeModifier(name) {
         if (name === "ctrl" || name === "control")
@@ -127,18 +147,21 @@ QtObject {
 
         var ydotoolKey = validMods.length > 0 ? validMods.join("+") + "+" + key : key;
         var hyprJoined = hyprMods.join(" ");
-        var prefix = hyprJoined ? hyprJoined + ", " : "";
         var rawAddr = (targetAddr === undefined || targetAddr === null) ? "" : String(targetAddr).trim();
         var addr = /^0x[0-9a-fA-F]+$/.test(rawAddr) ? rawAddr : "";
-        var sendArg = prefix + key + ", " + (addr !== "" ? "address:" + addr : "activewindow");
-        var activeArg = prefix + key + ", activewindow";
+        var modsLua = luaEscape(hyprJoined);
+        var keyLua = luaEscape(key);
+        var activeArg = 'hl.dsp.send_shortcut({ mods = "' + modsLua + '", key = "' + keyLua + '" })';
+        var sendArg = addr !== ""
+            ? 'hl.dsp.send_shortcut({ mods = "' + modsLua + '", key = "' + keyLua + '", window = "address:' + luaEscape(addr) + '" })'
+            : activeArg;
 
         // Without wtype or ydotool, hyprctl sends the chord to the target, then to the active window.
         var script = 'addr=$1; ykey=$2; sarg=$3; aarg=$4; shift 4; '
-            + 'if [ -n "$addr" ]; then hyprctl dispatch focuswindow "address:$addr" >/dev/null 2>&1; sleep 0.04; else sleep 0.03; fi; '
+            + 'if [ -n "$addr" ]; then hyprctl dispatch "hl.dsp.focus({ window = \\"address:$addr\\" })" >/dev/null 2>&1; sleep 0.04; else sleep 0.03; fi; '
             + 'if command -v wtype >/dev/null 2>&1; then wtype "$@"; '
             + 'elif command -v ydotool >/dev/null 2>&1; then ydotool key "$ykey"; '
-            + 'else hyprctl dispatch sendshortcut "$sarg" 2>/dev/null || hyprctl dispatch sendshortcut "$aarg" 2>/dev/null || true; fi';
+            + 'else hyprctl dispatch "$sarg" 2>/dev/null || hyprctl dispatch "$aarg" 2>/dev/null || true; fi';
         return ["sh", "-c", script, "sh", addr, ydotoolKey, sendArg, activeArg].concat(wtypeArgs);
     }
 }

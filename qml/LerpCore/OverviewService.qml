@@ -341,12 +341,16 @@ Scope {
             var entry = root._pendingFocus;
             root._pendingFocus = null;
             if (!entry) return;
-            if (entry.workspaceId > 0)
-                Hyprland.dispatch('hl.dsp.focus({ workspace = "' + entry.workspaceId + '" })');
-            if (entry.minimized && entry.address)
-                Hyprland.dispatch('hl.dsp.window.minimize({ window = "address:' + entry.address + '", state = false })');
-            if (entry.address)
-                Hyprland.dispatch('hl.dsp.focus({ window = "address:' + entry.address + '" })');
+            var wsNum = Math.floor(Number(entry.workspaceId));
+            var rawAddr = entry.address ? String(entry.address).trim() : "";
+            var safeAddr = (rawAddr !== "" && !AppHelpers.hasControlChars(rawAddr))
+                ? AppHelpers.luaEscape(rawAddr) : "";
+            if (isFinite(wsNum) && wsNum > 0)
+                Hyprland.dispatch('hl.dsp.focus({ workspace = "' + wsNum + '" })');
+            if (entry.minimized && safeAddr)
+                Hyprland.dispatch('hl.dsp.window.minimize({ action = "unset", window = "address:' + safeAddr + '" })');
+            if (safeAddr)
+                Hyprland.dispatch('hl.dsp.focus({ window = "address:' + safeAddr + '" })');
             else if (entry.win)
                 try { entry.win.activate(); } catch (e) {}
             Hyprland.dispatch('hl.dsp.window.bring_to_top()');

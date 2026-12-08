@@ -8,7 +8,8 @@ import Quickshell.Hyprland
 Scope {
     id: root
 
-    readonly property string socketPath: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/lerp-globalshortcuts.sock"
+    readonly property string socketPath: Paths.runtime("lerp-globalshortcuts.sock")
+    property bool _dirReady: Paths.xdgRuntimeDir !== ""
     property var activeBindings: []
     property var portalSocket: null
     property var requestSockets: ({})
@@ -107,9 +108,18 @@ Scope {
         }
     }
 
+    Process {
+        id: fallbackDirProc
+        running: Paths.xdgRuntimeDir === ""
+        command: ["sh", "-c", 'mkdir -p "$1" && chmod 700 "$1"', "sh", Paths.runtimeHome]
+        onExited: (code, status) => {
+            if (code === 0) root._dirReady = true;
+        }
+    }
+
     SocketServer {
         id: portalServer
-        active: true
+        active: root._dirReady
         path: root.socketPath
         handler: Socket {
             id: sock

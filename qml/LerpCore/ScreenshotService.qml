@@ -16,11 +16,12 @@ Scope {
     property bool shotErrorVisible: false
     property var activeWin: null
     readonly property int shotErrorMs: 7000
-    readonly property string shotTmp: Quickshell.env("XDG_RUNTIME_DIR") || "/tmp"
+    readonly property string shotTmp: Paths.runtime("lerp-screenshots")
 
     readonly property string shotFinishScript: [
         "d=\"$1\"; sv=\"$2\"; cl=\"$3\"; nt=\"$4\"; tmp=\"$5\"; g=\"$6\"",
         "if ! command -v grim >/dev/null 2>&1; then echo 'grim is not installed' >&2; exit 127; fi",
+        "tmpd=$(dirname -- \"$tmp\"); mkdir -p \"$tmpd\" && chmod 700 \"$tmpd\"",
         "if [ \"$g\" = '@' ]; then :; elif [ -n \"$g\" ]; then grim -l 1 -g \"$g\" \"$tmp\" || { echo 'grim could not capture that region' >&2; exit 1; }; else grim -l 1 \"$tmp\" || { echo 'grim could not capture the screen' >&2; exit 1; }; fi",
         "[ -s \"$tmp\" ] || { echo 'grim wrote no image' >&2; exit 1; }",
         "f=\"$tmp\"",
@@ -38,6 +39,7 @@ Scope {
 
     readonly property string shotSlurpScript: [
         "d=\"$1\"; id=\"$2\"",
+        "mkdir -p \"$d\" && chmod 700 \"$d\"",
         "command -v grim >/dev/null 2>&1 || { echo 'grim is not installed' >&2; exit 127; }",
         "command -v slurp >/dev/null 2>&1 || exit 2",
         "hp=\"\"",
@@ -103,7 +105,7 @@ Scope {
         shotSnap.command = [
             "sh", "-c",
             "command -v grim >/dev/null 2>&1 || { echo 'grim is not installed' >&2; exit 127; }; "
-            + "d=\"$1\"; i=\"$2\"; shift 2; for n in \"$@\"; do grim -t ppm -o \"$n\" \"$d/lerp-screenshot-$i-$n.ppm\" & done; wait; "
+            + "d=\"$1\"; i=\"$2\"; shift 2; mkdir -p \"$d\" && chmod 700 \"$d\"; for n in \"$@\"; do grim -t ppm -o \"$n\" \"$d/lerp-screenshot-$i-$n.ppm\" & done; wait; "
             + "for n in \"$@\"; do [ -s \"$d/lerp-screenshot-$i-$n.ppm\" ] || exit 1; done",
             "sh", shotTmp, String(shotId)
         ].concat(names);

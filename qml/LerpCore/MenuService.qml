@@ -352,9 +352,10 @@ Scope {
             var entry = AppHelpers.lookup(cls)
             var name = String((entry && entry.name) || cls)
             if ((title + " " + cls + " " + name).toLowerCase().indexOf(q) < 0) continue
-            var address = String(ipc.address || top.address || "")
-            if (address !== "" && address.indexOf("0x") !== 0) address = "0x" + address
-            var workspace = ipc.workspace && ipc.workspace.id > 0 ? ipc.workspace.id : 0
+            var address = AppHelpers.normalizeAddress(ipc.address || top.address, false)
+            var wsId = ipc.workspace ? Math.floor(Number(ipc.workspace.id)) : 0
+            var workspace = (isFinite(wsId) && wsId > 0) ? wsId : 0
+            var safeCls = AppHelpers.hasControlChars(cls) ? "" : cls
             rows.push({
                 title: title || name || cls,
                 sub: I18n.tr("Open Window"),
@@ -362,7 +363,7 @@ Scope {
                 glyph: "layers",
                 run: (function(addr, ws, klass) {
                     return function() { SwitcherService.focus(addr, ws, klass) }
-                })(address, workspace, cls)
+                })(address, workspace, safeCls)
             })
         }
         return rows

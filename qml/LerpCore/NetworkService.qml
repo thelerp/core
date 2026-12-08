@@ -238,9 +238,19 @@ Scope {
         function onValuesChanged() { root.refreshAddresses(); }
     }
 
-    Component.onCompleted: {
+    function refreshAirplane() {
         root.airplane = NetworkHelpers.rfkillBlocked("wlan")
             && (!BluetoothService.adapter || NetworkHelpers.rfkillBlocked("bluetooth"));
+    }
+
+    Connections {
+        target: NetworkHelpers
+        ignoreUnknownSignals: true
+        function onRfkillChanged() { root.refreshAirplane(); }
+    }
+
+    Component.onCompleted: {
+        root.refreshAirplane();
         root.refreshAddresses();
     }
 
