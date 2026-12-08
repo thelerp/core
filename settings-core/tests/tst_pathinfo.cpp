@@ -32,6 +32,7 @@ private slots:
     void statReportsMetadataAndLinks();
     void listStackListsEntriesWithLimit();
     void scanDesktopEntriesFiltersAndDeduplicates();
+    void writeSolidColorPngValidatesAndWritesRgb();
 
 private:
     QTemporaryDir m_home;
@@ -339,6 +340,44 @@ void TestPathInfo::scanDesktopEntriesFiltersAndDeduplicates()
         {userApps, sysApps}, {{QStringLiteral("limit"), 1}});
     QCOMPARE(limited.size(), 1);
     QCOMPARE(limited.first().toMap().value(QStringLiteral("name")).toString(), QStringLiteral("Alpha App"));
+}
+
+void TestPathInfo::writeSolidColorPngValidatesAndWritesRgb()
+{
+    PathInfo info;
+
+    const QString out = info.writeSolidColorPng(QStringLiteral("1a2b3c"));
+    const QString expected = m_home.filePath(QStringLiteral("cache/lerp/solid-wallpapers/solid-1a2b3c.png"));
+    QCOMPARE(out, expected);
+    QVERIFY(QFileInfo::exists(out));
+
+    QImage img(out);
+    QVERIFY(!img.isNull());
+    QCOMPARE(img.size(), QSize(64, 64));
+    QCOMPARE(img.pixelColor(0, 0), QColor(0x1a, 0x2b, 0x3c));
+    QCOMPARE(img.pixelColor(63, 63), QColor(0x1a, 0x2b, 0x3c));
+
+    const QString upper = info.writeSolidColorPng(QStringLiteral("#ABCDEF"));
+    QCOMPARE(upper, m_home.filePath(QStringLiteral("cache/lerp/solid-wallpapers/solid-abcdef.png")));
+    QImage upperImg(upper);
+    QVERIFY(!upperImg.isNull());
+    QCOMPARE(upperImg.size(), QSize(64, 64));
+    QCOMPARE(upperImg.pixelColor(10, 20), QColor(0xab, 0xcd, 0xef));
+
+    const QStringList invalid = {
+        QString(),
+        QStringLiteral("#"),
+        QStringLiteral("12345"),
+        QStringLiteral("#1234567"),
+        QStringLiteral("gggggg"),
+        QStringLiteral("1a2b3g"),
+        QStringLiteral("##1a2b3c"),
+        QStringLiteral("../1a2b3c"),
+        QStringLiteral(" 1a2b3c"),
+        QStringLiteral("1a2b3c\n"),
+    };
+    for (const QString &bad : invalid)
+        QCOMPARE(info.writeSolidColorPng(bad), QString());
 }
 
 QTEST_GUILESS_MAIN(TestPathInfo)

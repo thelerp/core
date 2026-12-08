@@ -2,6 +2,7 @@
 
 #include "FileUtils.h"
 
+#include <QColor>
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
@@ -576,6 +577,41 @@ QVariantList PathInfo::scanDesktopEntries(const QStringList &dirs,
         };
     }
     return out;
+}
+
+QString PathInfo::writeSolidColorPng(const QString &hex) const
+{
+    QString clean = hex;
+    if (clean.startsWith(QLatin1Char('#')))
+        clean.remove(0, 1);
+    if (clean.size() != 6)
+        return {};
+    clean = clean.toLower();
+    for (const QChar c : clean) {
+        const ushort u = c.unicode();
+        if (!((u >= '0' && u <= '9') || (u >= 'a' && u <= 'f')))
+            return {};
+    }
+
+    bool ok = false;
+    const uint rgb = clean.toUInt(&ok, 16);
+    if (!ok)
+        return {};
+
+    QImage image(64, 64, QImage::Format_RGB888);
+    image.fill(QColor(static_cast<int>((rgb >> 16) & 0xff),
+                      static_cast<int>((rgb >> 8) & 0xff),
+                      static_cast<int>(rgb & 0xff)));
+
+    QString cacheBase = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+    if (cacheBase.isEmpty())
+        cacheBase = QDir::homePath() + QStringLiteral("/.cache");
+
+    const QString targetPath = cacheBase + QStringLiteral("/lerp/solid-wallpapers/solid-")
+                               + clean + QStringLiteral(".png");
+    if (!FileUtils::savePngAtomic(image, targetPath))
+        return {};
+    return targetPath;
 }
 
 void PathInfo::requestThumbnail(const QString &path)

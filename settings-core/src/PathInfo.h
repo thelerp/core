@@ -19,6 +19,7 @@ class QProcess;
 //   stat(path)             -> { size, birth, mod, perms, owner, extra, link, ready }
 //   listStack(dir, limit)  -> [{ name, path, isDir, isImage }, ...]
 //   scanDesktopEntries(dirs, options) -> [{ path, id, name, exec, icon, flatpak, mimeType }, ...]
+//   writeSolidColorPng(hex) -> cached 64x64 solid-colour PNG path, or "" on error
 //   requestThumbnail(path) -> thumbnailReady(path, thumb) once a preview exists
 //
 // Follows the freedesktop Thumbnail Managing Standard the way GIO/Nautilus do:
@@ -42,6 +43,7 @@ public:
     Q_INVOKABLE QVariantList listStack(const QString &dirPath, int limit = 12) const;
     Q_INVOKABLE QVariantList scanDesktopEntries(const QStringList &dirs = {},
                                                 const QVariantMap &options = {}) const;
+    Q_INVOKABLE QString writeSolidColorPng(const QString &hex) const;
     Q_INVOKABLE void requestThumbnail(const QString &path);
 
     struct Thumbnailer {

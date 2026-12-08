@@ -109,8 +109,8 @@ cmd_record() {
             case "$(getcap "$_kms" 2>/dev/null)" in *cap_sys_admin*) return 0 ;; esac
             return 1
         fi
-        if command -v python3 >/dev/null 2>&1; then
-            python3 -c 'import os,struct,sys; d=os.getxattr(sys.argv[1],"security.capability"); sys.exit(0 if len(d)>=8 and (struct.unpack_from("<II",d,0)[1]&(1<<21)) else 1)' "$_kms" 2>/dev/null
+        if _dev=$(find_lerp_dev "$HERE" 2>/dev/null); then
+            "$_dev" probe-cap "$_kms" cap_sys_admin 2>/dev/null
             return $?
         fi
         return 1
@@ -234,25 +234,16 @@ cmd_record() {
                 esac
             fi
         fi
-    elif command -v python3 >/dev/null 2>&1; then
+    elif _dev=$(find_lerp_dev "$HERE" 2>/dev/null); then
         # Distros like openSUSE may ship wf-recorder linked to libavcodec without the ffmpeg CLI
         # and without libx264; query its linked libavcodec directly so we pick a working encoder.
         _wfbin=$(command -v wf-recorder 2>/dev/null || true)
         _lav=$(ldd "$_wfbin" 2>/dev/null | awk '/libavcodec[.]so/{print $1; exit}')
         if [ -n "$_lav" ]; then
-            encs=$(python3 -c 'import ctypes,sys
-av=ctypes.CDLL(sys.argv[1])
-class C(ctypes.Structure): _fields_=[("n",ctypes.c_char_p),("l",ctypes.c_char_p),("t",ctypes.c_int)]
-av.av_codec_iterate.argtypes=[ctypes.POINTER(ctypes.c_void_p)]
-av.av_codec_iterate.restype=ctypes.POINTER(C)
-av.av_codec_is_encoder.argtypes=[ctypes.POINTER(C)]
-av.av_codec_is_encoder.restype=ctypes.c_int
-op=ctypes.c_void_p(0); out=[]
-while True:
-    c=av.av_codec_iterate(ctypes.byref(op))
-    if not c: break
-    if c.contents.t==0 and av.av_codec_is_encoder(c): out.append(c.contents.n.decode())
-print(" "+" ".join(out)+" ")' "$_lav" 2>/dev/null || true)
+            _raw_encs=$("$_dev" probe-avcodec "$_lav" 2>/dev/null || true)
+            if [ -n "$_raw_encs" ]; then
+                encs=" $(printf '%s' "$_raw_encs" | tr '\n' ' ') "
+            fi
         fi
     fi
     if [ "$enc" = sw ] && [ -n "$encs" ]; then

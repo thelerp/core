@@ -78,3 +78,29 @@ hypr_json_bool() {
         *) printf 'true\n' ;;
     esac
 }
+
+find_lerp_dev() {
+    if [ -n "${LERP_DEV:-}" ]; then
+        [ -x "$LERP_DEV" ] || return 1
+        printf '%s\n' "$LERP_DEV"
+        return 0
+    fi
+    if command -v lerp-dev >/dev/null 2>&1; then
+        command -v lerp-dev
+        return 0
+    fi
+    _here="${1:-${HERE:-}}"
+    for _cand in \
+        "${XDG_BIN_HOME:-$HOME/.local/bin}/lerp-dev" \
+        "$HOME/.local/bin/lerp-dev" \
+        "/opt/lerp/current/bin/lerp-dev" \
+        "${LERP_DIR:+$LERP_DIR/build/tools/lerp-dev}" \
+        "${_here:+$_here/../../../../lerp/build/tools/lerp-dev}" \
+        "${_here:+$_here/../../../lerp/build/tools/lerp-dev}"; do
+        if [ -n "$_cand" ] && [ -x "$_cand" ]; then
+            printf '%s\n' "$_cand"
+            return 0
+        fi
+    done
+    return 1
+}
