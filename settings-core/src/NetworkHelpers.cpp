@@ -180,6 +180,37 @@ QString NetworkHelpers::ipv4Address(const QString &interfaceName) const
     return {};
 }
 
+QVariantMap NetworkHelpers::ipv4Addresses() const
+{
+    QVariantMap out;
+    const QList<QNetworkInterface> interfaces = QNetworkInterface::allInterfaces();
+    for (const QNetworkInterface &iface : interfaces) {
+        const auto flags = iface.flags();
+        if (!flags.testFlag(QNetworkInterface::IsUp)
+            || !flags.testFlag(QNetworkInterface::IsRunning)
+            || flags.testFlag(QNetworkInterface::IsLoopBack)) {
+            continue;
+        }
+        const QString name = iface.name();
+        if (name.isEmpty() || out.contains(name))
+            continue;
+        for (const QNetworkAddressEntry &entry : iface.addressEntries()) {
+            const QHostAddress ip = entry.ip();
+            if (ip.protocol() != QAbstractSocket::IPv4Protocol
+                || ip.isNull()
+                || ip.isLoopback()
+                || ip.isLinkLocal()
+                || ip.isMulticast()
+                || ip.isBroadcast()) {
+                continue;
+            }
+            out.insert(name, ip.toString());
+            break;
+        }
+    }
+    return out;
+}
+
 bool NetworkHelpers::rfkillBlockedInRoot(const QString &type, const QString &sysfsRoot)
 {
     const QString wanted = normalizeRfkillTypeName(type);

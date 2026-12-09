@@ -33,6 +33,10 @@ public:
     Q_INVOKABLE bool setOskEnabled(bool on);
     Q_INVOKABLE void watchSchema(const QString &schema);
 
+    static bool isGioAvailable();
+    static QVariant readKey(const QString &schema, const QString &key,
+                            const QVariant &fallback = QVariant());
+    static bool writeKey(const QString &schema, const QString &key, const QVariant &value);
     static bool isAllowedWriteKey(const QString &schema, const QString &key);
     static QList<qint64> findPidsByName(const QString &name,
                                         const QString &procRoot = QStringLiteral("/proc"),

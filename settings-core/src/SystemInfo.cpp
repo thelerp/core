@@ -1,10 +1,10 @@
 #include "SystemInfo.h"
 #include "DBusHelpers.h"
+#include "PosixHelpers.h"
 
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QDBusConnection>
-#include <QDBusMessage>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -13,17 +13,13 @@
 #include <QJsonObject>
 #include <QLocalSocket>
 #include <QProcess>
-#include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QSet>
 #include <QStandardPaths>
 #include <QStringList>
 
 #include <algorithm>
-#include <cerrno>
 #include <cmath>
-#include <cstdio>
-#include <fcntl.h>
 #include <functional>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -45,37 +41,20 @@ QString readTrimmedFile(const QString &path, qint64 maxBytes = 4096)
     return QString::fromUtf8(file.read(maxBytes)).trimmed();
 }
 
-QString resolveXdgBaseDir(const char *envVar, const QString &fallbackRel)
-{
-    const QString envVal = qEnvironmentVariable(envVar);
-    if (!envVal.isEmpty() && QDir::isAbsolutePath(envVal))
-        return QDir::cleanPath(envVal);
-    return QDir::cleanPath(QDir::homePath() + fallbackRel);
-}
-
 QString readDmi(const QString &attr)
 {
     return readTrimmedFile(QStringLiteral("/sys/class/dmi/id/") + attr, 512);
 }
 
-QVariantMap queryHostname1Properties()
+QVariantMap queryHostname1Properties(const QDBusConnection &sysBus)
 {
-    QDBusConnection bus = QDBusConnection::systemBus();
-    if (!bus.isConnected())
-        return {};
-
-    QDBusMessage call = QDBusMessage::createMethodCall(
-        QStringLiteral("org.freedesktop.hostname1"),
-        QStringLiteral("/org/freedesktop/hostname1"),
-        QStringLiteral("org.freedesktop.DBus.Properties"),
-        QStringLiteral("GetAll"));
-    call << QStringLiteral("org.freedesktop.hostname1");
-
-    const QDBusMessage reply = bus.call(call, QDBus::Block, 200);
-    if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty())
-        return {};
-
-    return LerpDBus::unpackVariantMap(reply.arguments().at(0));
+    return LerpDBus::getAllProperties(
+               sysBus,
+               QStringLiteral("org.freedesktop.hostname1"),
+               QStringLiteral("/org/freedesktop/hostname1"),
+               QStringLiteral("org.freedesktop.hostname1"),
+               200)
+        .value_or(QVariantMap{});
 }
 
 bool hasBatteryPowerSupply()
@@ -486,9 +465,8 @@ QString readPacmanPackageVersion(const QStringList &candidateNames)
     return {};
 }
 
-QString queryHyprlandVersionIpc()
+QString queryHyprlandVersionIpc(const QString &sig, const QString &runtimeDir)
 {
-    const QString sig = qEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE");
     static const QRegularExpression kSigRe(QStringLiteral("^[A-Za-z0-9._-]+$"));
     if (sig.isEmpty() || sig.size() > 128 || !kSigRe.match(sig).hasMatch())
         return {};
@@ -514,7 +492,6 @@ QString queryHyprlandVersionIpc()
     };
 
     QString socketPath;
-    const QString runtimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR");
     if (!runtimeDir.isEmpty() && QDir::isAbsolutePath(runtimeDir)) {
         const QString sigDir = QDir::cleanPath(runtimeDir) + QStringLiteral("/hypr/") + sig;
         const QString candidate = sigDir + QStringLiteral("/.socket.sock");
@@ -579,9 +556,9 @@ QString queryHyprlandVersionIpc()
     return ver;
 }
 
-QString detectHyprlandVersion()
+QString detectHyprlandVersion(const QString &hyprSig, const QString &runtimeDir)
 {
-    QString ver = queryHyprlandVersionIpc();
+    QString ver = queryHyprlandVersionIpc(hyprSig, runtimeDir);
     if (!ver.isEmpty())
         return ver;
     return readPacmanPackageVersion({
@@ -592,12 +569,12 @@ QString detectHyprlandVersion()
     });
 }
 
-QString queryQuickshellVersionCliOnce()
+QString queryQuickshellVersionCliOnce(const QStringList &pathDirs)
 {
-    static const QString cached = []() -> QString {
-        QString bin = QStandardPaths::findExecutable(QStringLiteral("qs"));
+    static const QString cached = [&pathDirs]() -> QString {
+        QString bin = QStandardPaths::findExecutable(QStringLiteral("qs"), pathDirs);
         if (bin.isEmpty())
-            bin = QStandardPaths::findExecutable(QStringLiteral("quickshell"));
+            bin = QStandardPaths::findExecutable(QStringLiteral("quickshell"), pathDirs);
         if (bin.isEmpty())
             return {};
 
@@ -625,16 +602,13 @@ QString queryQuickshellVersionCliOnce()
     return cached;
 }
 
-QString detectQuickshellVersion()
+QString detectQuickshellVersion(const QString &appName, const QString &appVer,
+                                const QStringList &pathDirs)
 {
-    if (QCoreApplication::instance()) {
-        const QString appName = QCoreApplication::applicationName();
-        if (appName.contains(QLatin1String("quickshell"), Qt::CaseInsensitive)
-            || appName.contains(QLatin1String("quicklerp"), Qt::CaseInsensitive)) {
-            const QString appVer = QCoreApplication::applicationVersion().trimmed();
-            if (!appVer.isEmpty())
-                return appVer;
-        }
+    if (appName.contains(QLatin1String("quickshell"), Qt::CaseInsensitive)
+        || appName.contains(QLatin1String("quicklerp"), Qt::CaseInsensitive)) {
+        if (!appVer.isEmpty())
+            return appVer;
     }
 
     const QString pkgVer = readPacmanPackageVersion({
@@ -646,7 +620,7 @@ QString detectQuickshellVersion()
     if (!pkgVer.isEmpty())
         return pkgVer;
 
-    return queryQuickshellVersionCliOnce();
+    return queryQuickshellVersionCliOnce(pathDirs);
 }
 
 quint64 readMemTotalKiB()
@@ -682,7 +656,7 @@ qint64 readUptimeSeconds()
     return (ok && std::isfinite(secs) && secs >= 0.0) ? static_cast<qint64>(secs) : 0;
 }
 
-QString findAudioPlayer()
+QString findAudioPlayer(const QStringList &pathDirs)
 {
     static constexpr const char *kPlayers[] = {
         "pw-play",
@@ -691,7 +665,7 @@ QString findAudioPlayer()
     };
     for (const char *player : kPlayers) {
         const QString name = QString::fromLatin1(player);
-        if (!QStandardPaths::findExecutable(name).isEmpty())
+        if (!QStandardPaths::findExecutable(name, pathDirs).isEmpty())
             return name;
     }
     return QStringLiteral("none");
@@ -703,168 +677,31 @@ constexpr const char *kMonoSinkName = "lerp_a11y_mono";
 
 QString monoPrevSinkFilePath()
 {
-    const QString stateHome = resolveXdgBaseDir("XDG_STATE_HOME", QStringLiteral("/.local/state"));
+    const QString stateHome = LerpPosix::xdgDir("XDG_STATE_HOME", QStringLiteral(".local/state"));
     return stateHome + QStringLiteral("/lerp/a11y-audio-prev-sink");
-}
-
-bool ensureSecureStateDir(const QString &stateDir)
-{
-    const uid_t myUid = ::geteuid();
-    const QString parentDir = QFileInfo(stateDir).absolutePath();
-    if (parentDir.isEmpty())
-        return false;
-
-    if (!QDir().mkpath(parentDir))
-        return false;
-
-    struct stat parentSt = {};
-    const QByteArray nativeParent = QFile::encodeName(parentDir);
-    if (::lstat(nativeParent.constData(), &parentSt) != 0 || !S_ISDIR(parentSt.st_mode))
-        return false;
-
-    const QByteArray nativeDir = QFile::encodeName(stateDir);
-    if (::mkdir(nativeDir.constData(), 0700) != 0 && errno != EEXIST)
-        return false;
-
-    struct stat dirSt = {};
-    if (::lstat(nativeDir.constData(), &dirSt) != 0
-        || !S_ISDIR(dirSt.st_mode)
-        || dirSt.st_uid != myUid) {
-        return false;
-    }
-
-    if ((dirSt.st_mode & 0777) != 0700 && ::chmod(nativeDir.constData(), 0700) != 0)
-        return false;
-
-    return true;
 }
 
 bool writeMonoPrevSinkFile(const QString &filePath, const QString &sinkName)
 {
+    constexpr QFileDevice::Permissions kMode0600 =
+        QFileDevice::ReadOwner | QFileDevice::WriteOwner;
+    return LerpPosix::writeAtomicFile(filePath, sinkName.toUtf8() + '\n', 0700, kMode0600);
+}
+
+QString readMonoPrevSinkFile(const QString &filePath)
+{
     const QString stateDir = QFileInfo(filePath).absolutePath();
-    if (!ensureSecureStateDir(stateDir))
-        return false;
-
-    const QByteArray nativeTarget = QFile::encodeName(filePath);
-    struct stat targetSt = {};
-    if (::lstat(nativeTarget.constData(), &targetSt) == 0) {
-        if (!S_ISREG(targetSt.st_mode) || targetSt.st_uid != ::geteuid())
-            return false;
-    } else if (errno != ENOENT) {
-        return false;
-    }
-
-    const QByteArray payload = sinkName.toUtf8() + '\n';
-    QByteArray nativeTmp;
-    int fd = -1;
-    for (int attempt = 0; attempt < 8; ++attempt) {
-        const QString tmpName =
-            stateDir + QStringLiteral("/.a11y-audio-prev-sink.%1.%2.tmp")
-                           .arg(::getpid())
-                           .arg(QRandomGenerator::global()->generate64(), 0, 16);
-        nativeTmp = QFile::encodeName(tmpName);
-        fd = ::open(nativeTmp.constData(),
-                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-                    0600);
-        if (fd >= 0)
-            break;
-        if (errno != EEXIST)
-            return false;
-    }
-    if (fd < 0)
-        return false;
-
-    qsizetype offset = 0;
-    bool writeOk = true;
-    while (offset < payload.size()) {
-        const ssize_t written = ::write(
-            fd,
-            payload.constData() + offset,
-            static_cast<size_t>(payload.size() - offset));
-        if (written < 0) {
-            if (errno == EINTR)
-                continue;
-            writeOk = false;
-            break;
-        }
-        offset += static_cast<qsizetype>(written);
-    }
-
-    const bool closeOk = (::close(fd) == 0);
-    if (!writeOk || !closeOk) {
-        ::unlink(nativeTmp.constData());
-        return false;
-    }
-
     struct stat dirSt = {};
     const QByteArray nativeDir = QFile::encodeName(stateDir);
     if (::lstat(nativeDir.constData(), &dirSt) != 0
         || !S_ISDIR(dirSt.st_mode)
         || dirSt.st_uid != ::geteuid()) {
-        ::unlink(nativeTmp.constData());
-        return false;
-    }
-
-    if (::lstat(nativeTarget.constData(), &targetSt) == 0) {
-        if (!S_ISREG(targetSt.st_mode) || targetSt.st_uid != ::geteuid()) {
-            ::unlink(nativeTmp.constData());
-            return false;
-        }
-    } else if (errno != ENOENT) {
-        ::unlink(nativeTmp.constData());
-        return false;
-    }
-
-    if (::rename(nativeTmp.constData(), nativeTarget.constData()) != 0) {
-        ::unlink(nativeTmp.constData());
-        return false;
-    }
-    return true;
-}
-
-QString readMonoPrevSinkFile(const QString &filePath)
-{
-    const uid_t myUid = ::geteuid();
-    const QString stateDir = QFileInfo(filePath).absolutePath();
-    struct stat dirSt = {};
-    const QByteArray nativeDir = QFile::encodeName(stateDir);
-    if (::lstat(nativeDir.constData(), &dirSt) != 0
-        || !S_ISDIR(dirSt.st_mode)
-        || dirSt.st_uid != myUid) {
-        return {};
-    }
-
-    const QByteArray nativeTarget = QFile::encodeName(filePath);
-    const int fd = ::open(nativeTarget.constData(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0)
-        return {};
-
-    struct stat st = {};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != myUid) {
-        ::close(fd);
         return {};
     }
 
     constexpr qsizetype kMaxPrevSinkBytes = 512;
-    QByteArray buf;
-    buf.reserve(kMaxPrevSinkBytes);
-    char chunk[256];
-    while (buf.size() < kMaxPrevSinkBytes) {
-        const size_t want = static_cast<size_t>(
-            std::min<qsizetype>(sizeof(chunk), kMaxPrevSinkBytes - buf.size()));
-        const ssize_t n = ::read(fd, chunk, want);
-        if (n > 0) {
-            buf.append(chunk, static_cast<qsizetype>(n));
-        } else if (n == 0) {
-            break;
-        } else if (errno == EINTR) {
-            continue;
-        } else {
-            break;
-        }
-    }
-    ::close(fd);
-    return QString::fromUtf8(buf).trimmed();
+    const auto bytes = LerpPosix::readFileBoundedNoFollow(filePath, kMaxPrevSinkBytes, true);
+    return bytes ? QString::fromUtf8(*bytes).trimmed() : QString();
 }
 
 bool hasExactSinkNameArg(QByteArrayView args, QByteArrayView expectedName)
@@ -1270,6 +1107,321 @@ bool isAllAsciiDigits(const QString &s)
 
 #endif // LERP_HAVE_PULSE
 
+struct AboutContext
+{
+    QString hyprSig;
+    QString runtimeDir;
+    QString appName;
+    QString appVer;
+    QStringList pathDirs;
+};
+
+AboutContext captureAboutContext()
+{
+    AboutContext ctx;
+    ctx.hyprSig = qEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE");
+    ctx.runtimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    if (QCoreApplication::instance()) {
+        ctx.appName = QCoreApplication::applicationName();
+        ctx.appVer = QCoreApplication::applicationVersion().trimmed();
+    }
+    ctx.pathDirs = qEnvironmentVariable("PATH").split(QDir::listSeparator(), Qt::SkipEmptyParts);
+    return ctx;
+}
+
+struct SoundContext
+{
+    QString dataHome;
+    QStringList pathDirs;
+};
+
+SoundContext captureSoundContext()
+{
+    return {
+        LerpPosix::xdgDir("XDG_DATA_HOME", QStringLiteral(".local/share")),
+        qEnvironmentVariable("PATH").split(QDir::listSeparator(), Qt::SkipEmptyParts),
+    };
+}
+
+QVariantMap buildAboutInfo(const QDBusConnection &sysBus, const AboutContext &ctx)
+{
+    QVariantMap out;
+
+    const QVariantMap hostProps = queryHostname1Properties(sysBus);
+    const QString hostChassis = hostProps.value(QStringLiteral("Chassis")).toString().trimmed().toLower();
+
+    const QString vendor = readDmi(QStringLiteral("sys_vendor"));
+    const QString pname = readDmi(QStringLiteral("product_name"));
+    const QString pver = readDmi(QStringLiteral("product_version"));
+    const QString bvendor = readDmi(QStringLiteral("board_vendor"));
+    const QString bname = readDmi(QStringLiteral("board_name"));
+
+    QString model;
+    if (!SystemInfo::isJunkDmi(pname)) {
+        model = pname;
+        // Lenovo stores the marketing name in product_version and a model code in product_name.
+        if (!SystemInfo::isJunkDmi(pver) && vendor.contains(QLatin1String("lenovo"), Qt::CaseInsensitive))
+            model = pver;
+    } else if (!SystemInfo::isJunkDmi(bname)) {
+        if (!SystemInfo::isJunkDmi(bvendor)) {
+            const QString cleaned = SystemInfo::cleanVendor(bvendor);
+            model = cleaned.isEmpty() ? bname : (cleaned + QLatin1Char(' ') + bname);
+        } else {
+            model = bname;
+        }
+    } else {
+        const QString hwModel = hostProps.value(QStringLiteral("HardwareModel")).toString().trimmed();
+        if (!SystemInfo::isJunkDmi(hwModel))
+            model = hwModel;
+    }
+
+    QString vend;
+    if (!SystemInfo::isJunkDmi(vendor))
+        vend = SystemInfo::cleanVendor(vendor);
+    if (vend.isEmpty() && !SystemInfo::isJunkDmi(bvendor))
+        vend = SystemInfo::cleanVendor(bvendor);
+    if (vend.isEmpty()) {
+        const QString hwVend = hostProps.value(QStringLiteral("HardwareVendor")).toString().trimmed();
+        if (!SystemInfo::isJunkDmi(hwVend))
+            vend = SystemInfo::cleanVendor(hwVend);
+    }
+
+    QString kind = QStringLiteral("Computer");
+    QString kindKey = QStringLiteral("desktop");
+    bool okChassis = false;
+    const int chassisType = readDmi(QStringLiteral("chassis_type")).toInt(&okChassis);
+    if (okChassis) {
+        switch (chassisType) {
+        case 8:
+        case 9:
+        case 10:
+        case 14:
+        case 31:
+        case 32:
+            kind = QStringLiteral("Laptop");
+            kindKey = QStringLiteral("laptop");
+            break;
+        case 30:
+            kind = QStringLiteral("Tablet");
+            kindKey = QStringLiteral("tablet");
+            break;
+        case 3:
+        case 4:
+        case 5:
+        case 6:
+        case 7:
+        case 13:
+        case 15:
+        case 16:
+        case 17:
+        case 23:
+        case 24:
+        case 35:
+        case 36:
+            kind = QStringLiteral("Desktop");
+            kindKey = QStringLiteral("desktop");
+            break;
+        case 11:
+            kind = QStringLiteral("Handheld");
+            kindKey = QStringLiteral("tablet");
+            break;
+        default:
+            break;
+        }
+    } else if (!hostChassis.isEmpty()) {
+        if (hostChassis == QLatin1String("laptop") || hostChassis == QLatin1String("convertible")) {
+            kind = QStringLiteral("Laptop");
+            kindKey = QStringLiteral("laptop");
+        } else if (hostChassis == QLatin1String("tablet") || hostChassis == QLatin1String("handset")) {
+            kind = QStringLiteral("Tablet");
+            kindKey = QStringLiteral("tablet");
+        } else if (hostChassis == QLatin1String("desktop") || hostChassis == QLatin1String("server")) {
+            kind = QStringLiteral("Desktop");
+            kindKey = QStringLiteral("desktop");
+        }
+    }
+
+    if (kind == QLatin1String("Computer") && hasBatteryPowerSupply()) {
+        kind = QStringLiteral("Laptop");
+        kindKey = QStringLiteral("laptop");
+    }
+
+    QFile cpuInfoFile(QStringLiteral("/proc/cpuinfo"));
+    QString cpuInfoText;
+    if (cpuInfoFile.open(QIODevice::ReadOnly))
+        cpuInfoText = QString::fromUtf8(cpuInfoFile.readAll());
+
+    if (detectVirtualMachine(cpuInfoText, vendor, pname, hostChassis))
+        kind = QStringLiteral("Virtual Machine");
+
+    struct utsname uts = {};
+    const bool hasUname = (::uname(&uts) == 0);
+
+    QString hostname = readTrimmedFile(QStringLiteral("/etc/hostname"), 256);
+    if (hostname.isEmpty())
+        hostname = hostProps.value(QStringLiteral("Hostname")).toString().trimmed();
+    if (hostname.isEmpty() && hasUname)
+        hostname = QString::fromLocal8Bit(uts.nodename);
+
+    QString serial = readDmi(QStringLiteral("product_serial"));
+    if (SystemInfo::isJunkDmi(serial))
+        serial = readDmi(QStringLiteral("board_serial"));
+    if (SystemInfo::isJunkDmi(serial))
+        serial.clear();
+
+    const QString sub = vend.isEmpty()
+        ? kind
+        : (kind + QStringLiteral(" \u00b7 ") + vend);
+
+    out.insert(QStringLiteral("model"), model);
+    out.insert(QStringLiteral("sub"), sub);
+    out.insert(QStringLiteral("kind"), kindKey);
+    out.insert(QStringLiteral("hostname"), hostname);
+    out.insert(QStringLiteral("serial"), serial);
+
+    const CpuSummary cpu = readCpuSummary(cpuInfoText);
+    out.insert(QStringLiteral("cpu"), cpu.model);
+    if (cpu.cores > 0 && cpu.threads > 0) {
+        if (cpu.cores == cpu.threads) {
+            out.insert(QStringLiteral("cpusub"),
+                       QStringLiteral("%1 cores").arg(cpu.cores));
+        } else {
+            out.insert(QStringLiteral("cpusub"),
+                       QStringLiteral("%1 cores, %2 threads").arg(cpu.cores).arg(cpu.threads));
+        }
+    } else {
+        out.insert(QStringLiteral("cpusub"), QString());
+    }
+
+    out.insert(QStringLiteral("gpu"), detectGpus());
+
+    const int memGb = SystemInfo::roundMemTotalGb(readMemTotalKiB());
+    out.insert(QStringLiteral("mem"),
+               memGb > 0 ? QStringLiteral("%1 GB").arg(memGb) : QString());
+
+    struct statvfs vfs = {};
+    if (::statvfs("/", &vfs) == 0 && vfs.f_frsize > 0) {
+        const double blockSize = static_cast<double>(vfs.f_frsize);
+        const double totalBytes = static_cast<double>(vfs.f_blocks) * blockSize;
+        const double availBytes = static_cast<double>(vfs.f_bavail) * blockSize;
+        const double usedBytes =
+            static_cast<double>(vfs.f_blocks >= vfs.f_bfree ? (vfs.f_blocks - vfs.f_bfree) : 0)
+            * blockSize;
+
+        out.insert(QStringLiteral("disk"), SystemInfo::formatStorageBytes(totalBytes));
+        out.insert(QStringLiteral("diskused"), SystemInfo::formatStorageBytes(usedBytes));
+        out.insert(QStringLiteral("disksub"),
+                   SystemInfo::formatStorageBytes(availBytes) + QStringLiteral(" available"));
+    } else {
+        out.insert(QStringLiteral("disk"), QString());
+        out.insert(QStringLiteral("diskused"), QString());
+        out.insert(QStringLiteral("disksub"), QString());
+    }
+
+    out.insert(QStringLiteral("kernel"),
+               hasUname ? QString::fromLocal8Bit(uts.release) : QString());
+    out.insert(QStringLiteral("hyprland"), detectHyprlandVersion(ctx.hyprSig, ctx.runtimeDir));
+    out.insert(QStringLiteral("quickshell"),
+               detectQuickshellVersion(ctx.appName, ctx.appVer, ctx.pathDirs));
+
+    QString osReleaseText = readTrimmedFile(QStringLiteral("/etc/os-release"), 16384);
+    if (osReleaseText.isEmpty())
+        osReleaseText = readTrimmedFile(QStringLiteral("/usr/lib/os-release"), 16384);
+    const QHash<QString, QString> os = SystemInfo::parseOsRelease(osReleaseText);
+
+    QString osName = os.value(QStringLiteral("NAME"), QStringLiteral("Linux"));
+    if (osName.endsWith(QLatin1String(" GNU/Linux")))
+        osName.chop(10);
+    else if (osName.endsWith(QLatin1String(" Linux")))
+        osName.chop(6);
+
+    QString osVer = os.value(QStringLiteral("VERSION"));
+    if (osVer.isEmpty())
+        osVer = os.value(QStringLiteral("VERSION_ID"));
+    if (osVer.isEmpty()) {
+        const QString buildId = os.value(QStringLiteral("BUILD_ID"));
+        osVer = (buildId.isEmpty() || buildId == QLatin1String("rolling"))
+            ? QStringLiteral("Rolling Release")
+            : buildId;
+    }
+
+    out.insert(QStringLiteral("osname"), osName);
+    out.insert(QStringLiteral("osver"), osVer);
+    out.insert(QStringLiteral("pretty"),
+               os.value(QStringLiteral("PRETTY_NAME"), QStringLiteral("Linux")));
+    out.insert(QStringLiteral("logo"), os.value(QStringLiteral("LOGO")));
+    out.insert(QStringLiteral("osid"), os.value(QStringLiteral("ID"), QStringLiteral("linux")));
+    out.insert(QStringLiteral("home"),
+               os.value(QStringLiteral("HOME_URL"), QStringLiteral("https://www.kernel.org")));
+    out.insert(QStringLiteral("uptimeSeconds"), readUptimeSeconds());
+
+    return out;
+}
+
+QVariantMap buildSoundInfo(const SoundContext &ctx)
+{
+    QVariantMap out;
+    out.insert(QStringLiteral("player"), findAudioPlayer(ctx.pathDirs));
+
+    bool pulseOk = false;
+    double balance = 0.0;
+
+#ifdef LERP_HAVE_PULSE
+    PulseSession pa;
+    if (pa.connect()) {
+        pulseOk = true;
+        const QString defSink = pa.defaultSinkName();
+        const PulseSession::SinkSnapshot snap = pa.getSink(defSink);
+        if (snap.valid
+            && pa_cvolume_valid(&snap.volume)
+            && pa_channel_map_valid(&snap.channelMap)
+            && pa_cvolume_compatible_with_channel_map(&snap.volume, &snap.channelMap)
+            && pa_channel_map_can_balance(&snap.channelMap)) {
+            const float b = pa_cvolume_get_balance(&snap.volume, &snap.channelMap);
+            if (std::isfinite(b))
+                balance = std::clamp(static_cast<double>(b), -1.0, 1.0);
+        }
+    }
+#endif
+
+    out.insert(QStringLiteral("pulseAvailable"), pulseOk);
+    out.insert(QStringLiteral("pactl"), pulseOk ? QStringLiteral("1") : QStringLiteral("0"));
+    out.insert(QStringLiteral("balance"), balance);
+
+    const QStringList soundDirs = {
+        ctx.dataHome + QStringLiteral("/sounds/lerp"),
+        QStringLiteral("/usr/share/sounds/freedesktop/stereo"),
+    };
+    out.insert(QStringLiteral("sounds"), SystemInfo::scanAlertSounds(soundDirs));
+
+    return out;
+}
+
+QVariantMap buildAudioA11yStatus()
+{
+    QVariantMap out;
+    bool audioOk = false;
+    bool monoActive = false;
+    QString defaultSink;
+
+#ifdef LERP_HAVE_PULSE
+    PulseSession pa;
+    if (pa.connect()) {
+        audioOk = true;
+        defaultSink = pa.defaultSinkName();
+        const QList<uint32_t> mods = pa.findMonoModuleIndices();
+        monoActive = (defaultSink == QLatin1String(kMonoSinkName)) || !mods.isEmpty();
+    }
+#endif
+
+    out.insert(QStringLiteral("audio"), audioOk ? QStringLiteral("1") : QStringLiteral("0"));
+    out.insert(QStringLiteral("audioAvailable"), audioOk);
+    out.insert(QStringLiteral("mono"), monoActive ? QStringLiteral("1") : QStringLiteral("0"));
+    out.insert(QStringLiteral("monoActive"), monoActive);
+    out.insert(QStringLiteral("default_sink"), defaultSink);
+    return out;
+}
+
 } // namespace
 
 SystemInfo::SystemInfo(QObject *parent)
@@ -1485,259 +1637,40 @@ bool SystemInfo::isValidPulseSinkName(const QString &name)
     return kSinkNameRe.match(name).hasMatch();
 }
 
+void SystemInfo::cancelPending()
+{
+    m_async.cancelAll();
+}
+
 QVariantMap SystemInfo::aboutInfo() const
 {
-    QVariantMap out;
+    return buildAboutInfo(QDBusConnection::systemBus(), captureAboutContext());
+}
 
-    const QVariantMap hostProps = queryHostname1Properties();
-    const QString hostChassis = hostProps.value(QStringLiteral("Chassis")).toString().trimmed().toLower();
-
-    const QString vendor = readDmi(QStringLiteral("sys_vendor"));
-    const QString pname = readDmi(QStringLiteral("product_name"));
-    const QString pver = readDmi(QStringLiteral("product_version"));
-    const QString bvendor = readDmi(QStringLiteral("board_vendor"));
-    const QString bname = readDmi(QStringLiteral("board_name"));
-
-    QString model;
-    if (!isJunkDmi(pname)) {
-        model = pname;
-        // Lenovo stores the marketing name in product_version and a model code in product_name.
-        if (!isJunkDmi(pver) && vendor.contains(QLatin1String("lenovo"), Qt::CaseInsensitive))
-            model = pver;
-    } else if (!isJunkDmi(bname)) {
-        if (!isJunkDmi(bvendor)) {
-            const QString cleaned = cleanVendor(bvendor);
-            model = cleaned.isEmpty() ? bname : (cleaned + QLatin1Char(' ') + bname);
-        } else {
-            model = bname;
-        }
-    } else {
-        const QString hwModel = hostProps.value(QStringLiteral("HardwareModel")).toString().trimmed();
-        if (!isJunkDmi(hwModel))
-            model = hwModel;
-    }
-
-    QString vend;
-    if (!isJunkDmi(vendor))
-        vend = cleanVendor(vendor);
-    if (vend.isEmpty() && !isJunkDmi(bvendor))
-        vend = cleanVendor(bvendor);
-    if (vend.isEmpty()) {
-        const QString hwVend = hostProps.value(QStringLiteral("HardwareVendor")).toString().trimmed();
-        if (!isJunkDmi(hwVend))
-            vend = cleanVendor(hwVend);
-    }
-
-    QString kind = QStringLiteral("Computer");
-    QString kindKey = QStringLiteral("desktop");
-    bool okChassis = false;
-    const int chassisType = readDmi(QStringLiteral("chassis_type")).toInt(&okChassis);
-    if (okChassis) {
-        switch (chassisType) {
-        case 8:
-        case 9:
-        case 10:
-        case 14:
-        case 31:
-        case 32:
-            kind = QStringLiteral("Laptop");
-            kindKey = QStringLiteral("laptop");
-            break;
-        case 30:
-            kind = QStringLiteral("Tablet");
-            kindKey = QStringLiteral("tablet");
-            break;
-        case 3:
-        case 4:
-        case 5:
-        case 6:
-        case 7:
-        case 13:
-        case 15:
-        case 16:
-        case 17:
-        case 23:
-        case 24:
-        case 35:
-        case 36:
-            kind = QStringLiteral("Desktop");
-            kindKey = QStringLiteral("desktop");
-            break;
-        case 11:
-            kind = QStringLiteral("Handheld");
-            kindKey = QStringLiteral("tablet");
-            break;
-        default:
-            break;
-        }
-    } else if (!hostChassis.isEmpty()) {
-        if (hostChassis == QLatin1String("laptop") || hostChassis == QLatin1String("convertible")) {
-            kind = QStringLiteral("Laptop");
-            kindKey = QStringLiteral("laptop");
-        } else if (hostChassis == QLatin1String("tablet") || hostChassis == QLatin1String("handset")) {
-            kind = QStringLiteral("Tablet");
-            kindKey = QStringLiteral("tablet");
-        } else if (hostChassis == QLatin1String("desktop") || hostChassis == QLatin1String("server")) {
-            kind = QStringLiteral("Desktop");
-            kindKey = QStringLiteral("desktop");
-        }
-    }
-
-    if (kind == QLatin1String("Computer") && hasBatteryPowerSupply()) {
-        kind = QStringLiteral("Laptop");
-        kindKey = QStringLiteral("laptop");
-    }
-
-    QFile cpuInfoFile(QStringLiteral("/proc/cpuinfo"));
-    QString cpuInfoText;
-    if (cpuInfoFile.open(QIODevice::ReadOnly))
-        cpuInfoText = QString::fromUtf8(cpuInfoFile.readAll());
-
-    if (detectVirtualMachine(cpuInfoText, vendor, pname, hostChassis))
-        kind = QStringLiteral("Virtual Machine");
-
-    struct utsname uts = {};
-    const bool hasUname = (::uname(&uts) == 0);
-
-    QString hostname = readTrimmedFile(QStringLiteral("/etc/hostname"), 256);
-    if (hostname.isEmpty())
-        hostname = hostProps.value(QStringLiteral("Hostname")).toString().trimmed();
-    if (hostname.isEmpty() && hasUname)
-        hostname = QString::fromLocal8Bit(uts.nodename);
-
-    QString serial = readDmi(QStringLiteral("product_serial"));
-    if (isJunkDmi(serial))
-        serial = readDmi(QStringLiteral("board_serial"));
-    if (isJunkDmi(serial))
-        serial.clear();
-
-    const QString sub = vend.isEmpty()
-        ? kind
-        : (kind + QStringLiteral(" \u00b7 ") + vend);
-
-    out.insert(QStringLiteral("model"), model);
-    out.insert(QStringLiteral("sub"), sub);
-    out.insert(QStringLiteral("kind"), kindKey);
-    out.insert(QStringLiteral("hostname"), hostname);
-    out.insert(QStringLiteral("serial"), serial);
-
-    const CpuSummary cpu = readCpuSummary(cpuInfoText);
-    out.insert(QStringLiteral("cpu"), cpu.model);
-    if (cpu.cores > 0 && cpu.threads > 0) {
-        if (cpu.cores == cpu.threads) {
-            out.insert(QStringLiteral("cpusub"),
-                       QStringLiteral("%1 cores").arg(cpu.cores));
-        } else {
-            out.insert(QStringLiteral("cpusub"),
-                       QStringLiteral("%1 cores, %2 threads").arg(cpu.cores).arg(cpu.threads));
-        }
-    } else {
-        out.insert(QStringLiteral("cpusub"), QString());
-    }
-
-    out.insert(QStringLiteral("gpu"), detectGpus());
-
-    const int memGb = roundMemTotalGb(readMemTotalKiB());
-    out.insert(QStringLiteral("mem"),
-               memGb > 0 ? QStringLiteral("%1 GB").arg(memGb) : QString());
-
-    struct statvfs vfs = {};
-    if (::statvfs("/", &vfs) == 0 && vfs.f_frsize > 0) {
-        const double blockSize = static_cast<double>(vfs.f_frsize);
-        const double totalBytes = static_cast<double>(vfs.f_blocks) * blockSize;
-        const double availBytes = static_cast<double>(vfs.f_bavail) * blockSize;
-        const double usedBytes =
-            static_cast<double>(vfs.f_blocks >= vfs.f_bfree ? (vfs.f_blocks - vfs.f_bfree) : 0)
-            * blockSize;
-
-        out.insert(QStringLiteral("disk"), formatStorageBytes(totalBytes));
-        out.insert(QStringLiteral("diskused"), formatStorageBytes(usedBytes));
-        out.insert(QStringLiteral("disksub"),
-                   formatStorageBytes(availBytes) + QStringLiteral(" available"));
-    } else {
-        out.insert(QStringLiteral("disk"), QString());
-        out.insert(QStringLiteral("diskused"), QString());
-        out.insert(QStringLiteral("disksub"), QString());
-    }
-
-    out.insert(QStringLiteral("kernel"),
-               hasUname ? QString::fromLocal8Bit(uts.release) : QString());
-    out.insert(QStringLiteral("hyprland"), detectHyprlandVersion());
-    out.insert(QStringLiteral("quickshell"), detectQuickshellVersion());
-
-    QString osReleaseText = readTrimmedFile(QStringLiteral("/etc/os-release"), 16384);
-    if (osReleaseText.isEmpty())
-        osReleaseText = readTrimmedFile(QStringLiteral("/usr/lib/os-release"), 16384);
-    const QHash<QString, QString> os = parseOsRelease(osReleaseText);
-
-    QString osName = os.value(QStringLiteral("NAME"), QStringLiteral("Linux"));
-    if (osName.endsWith(QLatin1String(" GNU/Linux")))
-        osName.chop(10);
-    else if (osName.endsWith(QLatin1String(" Linux")))
-        osName.chop(6);
-
-    QString osVer = os.value(QStringLiteral("VERSION"));
-    if (osVer.isEmpty())
-        osVer = os.value(QStringLiteral("VERSION_ID"));
-    if (osVer.isEmpty()) {
-        const QString buildId = os.value(QStringLiteral("BUILD_ID"));
-        osVer = (buildId.isEmpty() || buildId == QLatin1String("rolling"))
-            ? QStringLiteral("Rolling Release")
-            : buildId;
-    }
-
-    out.insert(QStringLiteral("osname"), osName);
-    out.insert(QStringLiteral("osver"), osVer);
-    out.insert(QStringLiteral("pretty"),
-               os.value(QStringLiteral("PRETTY_NAME"), QStringLiteral("Linux")));
-    out.insert(QStringLiteral("logo"), os.value(QStringLiteral("LOGO")));
-    out.insert(QStringLiteral("osid"), os.value(QStringLiteral("ID"), QStringLiteral("linux")));
-    out.insert(QStringLiteral("home"),
-               os.value(QStringLiteral("HOME_URL"), QStringLiteral("https://www.kernel.org")));
-    out.insert(QStringLiteral("uptimeSeconds"), readUptimeSeconds());
-
-    return out;
+void SystemInfo::refreshAboutInfo()
+{
+    const AboutContext ctx = captureAboutContext();
+    m_async.run(
+        QStringLiteral("aboutInfo"),
+        [ctx]() {
+            LerpDBus::ScopedConnection scoped(QDBusConnection::SystemBus, "lerp-sysinfo-about");
+            return buildAboutInfo(scoped.connection(), ctx);
+        },
+        [this](QVariantMap info) { emit aboutInfoReady(info); });
 }
 
 QVariantMap SystemInfo::soundInfo() const
 {
-    QVariantMap out;
-    out.insert(QStringLiteral("player"), findAudioPlayer());
+    return buildSoundInfo(captureSoundContext());
+}
 
-    bool pulseOk = false;
-    double balance = 0.0;
-
-#ifdef LERP_HAVE_PULSE
-    PulseSession pa;
-    if (pa.connect()) {
-        pulseOk = true;
-        const QString defSink = pa.defaultSinkName();
-        const PulseSession::SinkSnapshot snap = pa.getSink(defSink);
-        if (snap.valid
-            && pa_cvolume_valid(&snap.volume)
-            && pa_channel_map_valid(&snap.channelMap)
-            && pa_cvolume_compatible_with_channel_map(&snap.volume, &snap.channelMap)
-            && pa_channel_map_can_balance(&snap.channelMap)) {
-            const float b = pa_cvolume_get_balance(&snap.volume, &snap.channelMap);
-            if (std::isfinite(b))
-                balance = std::clamp(static_cast<double>(b), -1.0, 1.0);
-        }
-    }
-#endif
-
-    out.insert(QStringLiteral("pulseAvailable"), pulseOk);
-    out.insert(QStringLiteral("pactl"), pulseOk ? QStringLiteral("1") : QStringLiteral("0"));
-    out.insert(QStringLiteral("balance"), balance);
-
-    const QString dataHome = resolveXdgBaseDir("XDG_DATA_HOME", QStringLiteral("/.local/share"));
-
-    const QStringList soundDirs = {
-        dataHome + QStringLiteral("/sounds/lerp"),
-        QStringLiteral("/usr/share/sounds/freedesktop/stereo"),
-    };
-    out.insert(QStringLiteral("sounds"), scanAlertSounds(soundDirs));
-
-    return out;
+void SystemInfo::refreshSoundInfo()
+{
+    const SoundContext ctx = captureSoundContext();
+    m_async.run(
+        QStringLiteral("soundInfo"),
+        [ctx]() { return buildSoundInfo(ctx); },
+        [this](QVariantMap info) { emit soundInfoReady(info); });
 }
 
 bool SystemInfo::setSinkBalance(double balance)
@@ -1837,27 +1770,15 @@ bool SystemInfo::setChannelVolumes(double left, double right)
 
 QVariantMap SystemInfo::audioA11yStatus() const
 {
-    QVariantMap out;
-    bool audioOk = false;
-    bool monoActive = false;
-    QString defaultSink;
+    return buildAudioA11yStatus();
+}
 
-#ifdef LERP_HAVE_PULSE
-    PulseSession pa;
-    if (pa.connect()) {
-        audioOk = true;
-        defaultSink = pa.defaultSinkName();
-        const QList<uint32_t> mods = pa.findMonoModuleIndices();
-        monoActive = (defaultSink == QLatin1String(kMonoSinkName)) || !mods.isEmpty();
-    }
-#endif
-
-    out.insert(QStringLiteral("audio"), audioOk ? QStringLiteral("1") : QStringLiteral("0"));
-    out.insert(QStringLiteral("audioAvailable"), audioOk);
-    out.insert(QStringLiteral("mono"), monoActive ? QStringLiteral("1") : QStringLiteral("0"));
-    out.insert(QStringLiteral("monoActive"), monoActive);
-    out.insert(QStringLiteral("default_sink"), defaultSink);
-    return out;
+void SystemInfo::refreshAudioA11yStatus()
+{
+    m_async.run(
+        QStringLiteral("audioA11y"),
+        []() { return buildAudioA11yStatus(); },
+        [this](QVariantMap status) { emit audioA11yStatusReady(status); });
 }
 
 bool SystemInfo::setMonoAudio(bool enabled)
@@ -1944,4 +1865,92 @@ bool SystemInfo::setDefaultAudioNode(const QString &nodeName, bool isSource)
     Q_UNUSED(isSource);
     return false;
 #endif
+}
+
+QVariantList SystemInfo::parseEvdevLayouts(const QString &path)
+{
+    auto fallbackLayouts = []() -> QVariantList {
+        return {
+            QVariantMap{{QStringLiteral("code"), QStringLiteral("us")},
+                        {QStringLiteral("name"), QStringLiteral("English (US)")}},
+            QVariantMap{{QStringLiteral("code"), QStringLiteral("gb")},
+                        {QStringLiteral("name"), QStringLiteral("English (UK)")}},
+            QVariantMap{{QStringLiteral("code"), QStringLiteral("ara")},
+                        {QStringLiteral("name"), QStringLiteral("Arabic")}},
+            QVariantMap{{QStringLiteral("code"), QStringLiteral("de")},
+                        {QStringLiteral("name"), QStringLiteral("German")}},
+            QVariantMap{{QStringLiteral("code"), QStringLiteral("es")},
+                        {QStringLiteral("name"), QStringLiteral("Spanish")}},
+            QVariantMap{{QStringLiteral("code"), QStringLiteral("fr")},
+                        {QStringLiteral("name"), QStringLiteral("French")}},
+            QVariantMap{{QStringLiteral("code"), QStringLiteral("ru")},
+                        {QStringLiteral("name"), QStringLiteral("Russian")}},
+            QVariantMap{{QStringLiteral("code"), QStringLiteral("jp")},
+                        {QStringLiteral("name"), QStringLiteral("Japanese")}},
+        };
+    };
+
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return fallbackLayouts();
+
+    QVariantList layouts;
+    bool inLayoutSection = false;
+    while (!file.atEnd()) {
+        QString line = QString::fromUtf8(file.readLine());
+        while (line.endsWith(QLatin1Char('\n')) || line.endsWith(QLatin1Char('\r')))
+            line.chop(1);
+
+        if (line == QLatin1String("! layout")
+            || line.startsWith(QLatin1String("! layout "))
+            || line.startsWith(QLatin1String("! layout\t"))) {
+            inLayoutSection = true;
+            continue;
+        }
+        if (line.startsWith(QLatin1String("! "))) {
+            inLayoutSection = false;
+            continue;
+        }
+        if (!inLayoutSection)
+            continue;
+
+        const QString trimmed = line.trimmed();
+        if (trimmed.isEmpty())
+            continue;
+
+        qsizetype ws = -1;
+        for (qsizetype i = 0; i < trimmed.size(); ++i) {
+            if (trimmed.at(i).isSpace()) {
+                ws = i;
+                break;
+            }
+        }
+        if (ws <= 0)
+            continue;
+
+        const QString code = trimmed.left(ws);
+        const QString name = trimmed.mid(ws).trimmed();
+        if (code.isEmpty() || name.isEmpty())
+            continue;
+
+        layouts.append(QVariantMap{
+            {QStringLiteral("code"), code},
+            {QStringLiteral("name"), name},
+        });
+    }
+
+    return layouts.isEmpty() ? fallbackLayouts() : layouts;
+}
+
+QVariantList SystemInfo::xkbLayouts() const
+{
+    return parseEvdevLayouts(QStringLiteral("/usr/share/X11/xkb/rules/evdev.lst"));
+}
+
+void SystemInfo::refreshXkbLayouts()
+{
+    m_async.run(
+        QStringLiteral("xkbLayouts"),
+        []() { return parseEvdevLayouts(QStringLiteral("/usr/share/X11/xkb/rules/evdev.lst")); },
+        [this](QVariantList layouts) { emit xkbLayoutsReady(layouts); });
 }

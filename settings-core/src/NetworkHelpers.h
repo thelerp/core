@@ -2,6 +2,7 @@
 
 #include <QObject>
 #include <QString>
+#include <QVariantMap>
 #include <QtQml/qqmlregistration.h>
 
 class QSocketNotifier;
@@ -18,6 +19,7 @@ public:
     ~NetworkHelpers() override;
 
     Q_INVOKABLE QString ipv4Address(const QString &interfaceName = QString()) const;
+    Q_INVOKABLE QVariantMap ipv4Addresses() const;
     Q_INVOKABLE bool rfkillBlocked(const QString &type = QString()) const;
     Q_INVOKABLE bool setRfkill(const QString &type, bool blocked);
 

@@ -1,4 +1,5 @@
 #include "ThemeSync.h"
+#include "GSettingsBridge.h"
 
 #include <QDir>
 #include <QFile>
@@ -232,16 +233,26 @@ bool ThemeSync::syncDesktopTheme(bool dark, const QString &gtkTheme,
     }
 
     if (qEnvironmentVariableIntValue("LERP_SKIP_GSETTINGS") == 0) {
-        const QString gsettings = QStandardPaths::findExecutable(QStringLiteral("gsettings"));
-        if (!gsettings.isEmpty()) {
-            const QString scheme =
-                dark ? QStringLiteral("prefer-dark") : QStringLiteral("prefer-light");
-            runGsettings(gsettings, QStringLiteral("color-scheme"), scheme);
-            runGsettings(gsettings, QStringLiteral("gtk-theme"), resolvedGtk);
+        const QString scheme =
+            dark ? QStringLiteral("prefer-dark") : QStringLiteral("prefer-light");
+        if (GSettingsBridge::isGioAvailable()) {
+            const QString iface = QStringLiteral("org.gnome.desktop.interface");
+            GSettingsBridge::writeKey(iface, QStringLiteral("color-scheme"), scheme);
+            GSettingsBridge::writeKey(iface, QStringLiteral("gtk-theme"), resolvedGtk);
             if (!effectiveIcon.isEmpty())
-                runGsettings(gsettings, QStringLiteral("icon-theme"), effectiveIcon);
+                GSettingsBridge::writeKey(iface, QStringLiteral("icon-theme"), effectiveIcon);
             if (!fontName.isEmpty())
-                runGsettings(gsettings, QStringLiteral("font-name"), fontName);
+                GSettingsBridge::writeKey(iface, QStringLiteral("font-name"), fontName);
+        } else {
+            const QString gsettings = QStandardPaths::findExecutable(QStringLiteral("gsettings"));
+            if (!gsettings.isEmpty()) {
+                runGsettings(gsettings, QStringLiteral("color-scheme"), scheme);
+                runGsettings(gsettings, QStringLiteral("gtk-theme"), resolvedGtk);
+                if (!effectiveIcon.isEmpty())
+                    runGsettings(gsettings, QStringLiteral("icon-theme"), effectiveIcon);
+                if (!fontName.isEmpty())
+                    runGsettings(gsettings, QStringLiteral("font-name"), fontName);
+            }
         }
     }
 

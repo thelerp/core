@@ -34,6 +34,12 @@ QString backlightRoot()
     return override.isEmpty() ? QStringLiteral("/sys/class/backlight") : override;
 }
 
+QString ledsRoot()
+{
+    const QString override = qEnvironmentVariable("LERP_LEDS_ROOT");
+    return override.isEmpty() ? QStringLiteral("/sys/class/leds") : override;
+}
+
 QDBusConnection logindBus()
 {
     return qEnvironmentVariable("LERP_LOGIND_BUS") == QLatin1String("session")
@@ -115,6 +121,43 @@ int percentForLevel(int level, int maximum)
 {
     const double rounded = std::floor(double(level) * 100.0 / double(maximum) + 0.5);
     return static_cast<int>(std::clamp(rounded, 0.0, 100.0));
+}
+
+struct KbdBacklightInfo
+{
+    bool available = false;
+    QString device;
+    int percent = 0;
+    int maxBrightness = 0;
+};
+
+KbdBacklightInfo probeKbdBacklight()
+{
+    KbdBacklightInfo info;
+    const QString root = ledsRoot();
+    if (!QFileInfo(root).isDir())
+        return info;
+
+    const QDir rootDir(root);
+    const QStringList entries =
+        rootDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+    for (const QString &entry : entries) {
+        if (!entry.contains(QLatin1String("kbd_backlight"), Qt::CaseInsensitive))
+            continue;
+        const QString path = rootDir.filePath(entry);
+        const auto maximum = readIntFile(path + QStringLiteral("/max_brightness"));
+        if (!maximum || *maximum <= 0)
+            continue;
+        const auto level = readIntFile(path + QStringLiteral("/brightness"));
+        if (!level || *level < 0)
+            continue;
+        info.available = true;
+        info.device = entry;
+        info.percent = percentForLevel(*level, *maximum);
+        info.maxBrightness = *maximum;
+        break;
+    }
+    return info;
 }
 
 } // namespace
@@ -260,11 +303,13 @@ void Brightness::refresh()
     readBacklight();
 }
 
-bool Brightness::writeSysfsBrightness(const QString &device, quint32 rawValue) const
+bool Brightness::writeSysfsBrightness(const QString &subsystem, const QString &device,
+                                      quint32 rawValue) const
 {
     if (device.isEmpty())
         return false;
-    const QString path = QDir(backlightRoot()).filePath(device + QStringLiteral("/brightness"));
+    const QString root = (subsystem == QLatin1String("leds")) ? ledsRoot() : backlightRoot();
+    const QString path = QDir(root).filePath(device + QStringLiteral("/brightness"));
     QFile file(path);
     if (!file.open(QIODevice::WriteOnly | QIODevice::ExistingOnly))
         return false;
@@ -274,16 +319,26 @@ bool Brightness::writeSysfsBrightness(const QString &device, quint32 rawValue) c
     return ok;
 }
 
-void Brightness::finishSetWithFallback(const QString &device, int clamped, quint32 rawValue,
-                                       const QString &error, bool logFailure)
+void Brightness::finishSetWithFallback(const QString &subsystem, const QString &device,
+                                       int clamped, quint32 rawValue, const QString &error,
+                                       bool logFailure)
 {
-    if (writeSysfsBrightness(device, rawValue)) {
-        readBacklight();
+    const bool isPanel = (subsystem == QLatin1String("backlight"));
+    const bool isLeds = (subsystem == QLatin1String("leds"));
+    if (writeSysfsBrightness(subsystem, device, rawValue)) {
+        if (isPanel)
+            readBacklight();
+        else if (isLeds)
+            emit kbdBacklightChanged();
         return;
     }
     if (logFailure)
-        qCInfo(lcBrightness) << "logind SetBrightness failed:" << error;
-    emit setBrightnessFailed(clamped, error);
+        qCInfo(lcBrightness) << "logind SetBrightness failed for" << subsystem << device << ":"
+                             << error;
+    if (isPanel)
+        emit setBrightnessFailed(clamped, error);
+    else if (isLeds)
+        emit kbdBacklightFailed(clamped, error);
 }
 
 void Brightness::setBrightness(int percent)
@@ -302,15 +357,49 @@ void Brightness::setBrightness(int percent)
     const QString sessionPath = m_sessionPath.isEmpty()
         ? QStringLiteral("/org/freedesktop/login1/session/auto")
         : m_sessionPath;
-    sendLogindSetBrightness(sessionPath, m_device, clamped, rawValue, true);
+    sendLogindSetBrightness(sessionPath, QStringLiteral("backlight"), m_device, clamped, rawValue,
+                            true);
 }
 
-void Brightness::sendLogindSetBrightness(const QString &sessionPath, const QString &device,
-                                         int clamped, quint32 rawValue, bool allowResolve)
+QVariantMap Brightness::kbdBacklightStatus() const
+{
+    const KbdBacklightInfo info = probeKbdBacklight();
+    return {
+        {QStringLiteral("available"), info.available},
+        {QStringLiteral("device"), info.device},
+        {QStringLiteral("percent"), info.percent},
+    };
+}
+
+void Brightness::setKbdBacklight(int percent)
+{
+    const int clamped = std::clamp(percent, 0, 100);
+    const KbdBacklightInfo info = probeKbdBacklight();
+    if (!info.available || info.device.isEmpty() || info.maxBrightness <= 0) {
+        emit kbdBacklightFailed(clamped, QStringLiteral("keyboard backlight unavailable"));
+        return;
+    }
+
+    const double scaled = std::floor(double(clamped) * double(info.maxBrightness) / 100.0 + 0.5);
+    quint32 rawValue = static_cast<quint32>(std::clamp(scaled, 0.0, double(info.maxBrightness)));
+    if (clamped > 0 && rawValue == 0)
+        rawValue = 1;
+
+    const QString sessionPath = m_sessionPath.isEmpty()
+        ? QStringLiteral("/org/freedesktop/login1/session/auto")
+        : m_sessionPath;
+    sendLogindSetBrightness(sessionPath, QStringLiteral("leds"), info.device, clamped, rawValue,
+                            true);
+}
+
+void Brightness::sendLogindSetBrightness(const QString &sessionPath, const QString &subsystem,
+                                         const QString &device, int clamped, quint32 rawValue,
+                                         bool allowResolve)
 {
     QDBusConnection bus = logindBus();
     if (!bus.isConnected()) {
-        finishSetWithFallback(device, clamped, rawValue, QStringLiteral("D-Bus unavailable"), false);
+        finishSetWithFallback(subsystem, device, clamped, rawValue,
+                              QStringLiteral("D-Bus unavailable"), false);
         return;
     }
 
@@ -319,15 +408,19 @@ void Brightness::sendLogindSetBrightness(const QString &sessionPath, const QStri
         sessionPath,
         QStringLiteral("org.freedesktop.login1.Session"),
         QStringLiteral("SetBrightness"));
-    message << QStringLiteral("backlight") << device << rawValue;
+    message << subsystem << device << rawValue;
 
     auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(message, 2000), this);
     connect(watcher, &QDBusPendingCallWatcher::finished, this,
-            [this, sessionPath, device, clamped, rawValue, allowResolve](QDBusPendingCallWatcher *w) {
+            [this, sessionPath, subsystem, device, clamped, rawValue,
+             allowResolve](QDBusPendingCallWatcher *w) {
                 w->deleteLater();
                 const QDBusMessage reply = w->reply();
                 if (reply.type() == QDBusMessage::ReplyMessage) {
-                    readBacklight();
+                    if (subsystem == QLatin1String("backlight"))
+                        readBacklight();
+                    else if (subsystem == QLatin1String("leds"))
+                        emit kbdBacklightChanged();
                     return;
                 }
 
@@ -337,20 +430,21 @@ void Brightness::sendLogindSetBrightness(const QString &sessionPath, const QStri
                 if (allowResolve) {
                     if (!m_sessionPath.isEmpty() && m_sessionPath == sessionPath)
                         m_sessionPath.clear();
-                    resolveSessionAndSet(device, clamped, rawValue, sessionPath, err);
+                    resolveSessionAndSet(subsystem, device, clamped, rawValue, sessionPath, err);
                     return;
                 }
 
-                finishSetWithFallback(device, clamped, rawValue, err);
+                finishSetWithFallback(subsystem, device, clamped, rawValue, err);
             });
 }
 
-void Brightness::resolveSessionAndSet(const QString &device, int clamped, quint32 rawValue,
-                                      const QString &failedSessionPath, const QString &initialErr)
+void Brightness::resolveSessionAndSet(const QString &subsystem, const QString &device, int clamped,
+                                      quint32 rawValue, const QString &failedSessionPath,
+                                      const QString &initialErr)
 {
     QDBusConnection bus = logindBus();
     if (!bus.isConnected()) {
-        finishSetWithFallback(device, clamped, rawValue, initialErr, false);
+        finishSetWithFallback(subsystem, device, clamped, rawValue, initialErr, false);
         return;
     }
 
@@ -362,7 +456,8 @@ void Brightness::resolveSessionAndSet(const QString &device, int clamped, quint3
 
     auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(message, 2000), this);
     connect(watcher, &QDBusPendingCallWatcher::finished, this,
-            [this, device, clamped, rawValue, failedSessionPath, initialErr](QDBusPendingCallWatcher *w) {
+            [this, subsystem, device, clamped, rawValue, failedSessionPath,
+             initialErr](QDBusPendingCallWatcher *w) {
                 w->deleteLater();
                 const QDBusMessage reply = w->reply();
                 if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
@@ -371,12 +466,13 @@ void Brightness::resolveSessionAndSet(const QString &device, int clamped, quint3
                                                  static_cast<quint32>(::getuid()));
                     if (!resolved.isEmpty() && resolved != failedSessionPath) {
                         m_sessionPath = resolved;
-                        sendLogindSetBrightness(resolved, device, clamped, rawValue, false);
+                        sendLogindSetBrightness(resolved, subsystem, device, clamped, rawValue,
+                                                false);
                         return;
                     }
                 }
 
-                finishSetWithFallback(device, clamped, rawValue, initialErr);
+                finishSetWithFallback(subsystem, device, clamped, rawValue, initialErr);
             });
 }
 

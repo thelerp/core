@@ -352,6 +352,120 @@ GVariant *qvariantToGVariant(const QVariant &value, const GVariantType *type,
     return nullptr;
 }
 
+GSettingsSchema *lookupFixedSchema(const QString &schemaId)
+{
+    if (schemaId.isEmpty())
+        return nullptr;
+    GSettingsSchemaSource *source = g_settings_schema_source_get_default();
+    if (!source)
+        return nullptr;
+    const QByteArray utf8 = schemaId.toUtf8();
+    GSettingsSchema *schemaObj =
+        g_settings_schema_source_lookup(source, utf8.constData(), TRUE);
+    if (!schemaObj)
+        return nullptr;
+    if (!g_settings_schema_get_path(schemaObj)) {
+        g_settings_schema_unref(schemaObj);
+        return nullptr;
+    }
+    return schemaObj;
+}
+
+struct ScopedGSettings
+{
+    GSettingsSchema *schema = nullptr;
+    GSettings *settings = nullptr;
+
+    ~ScopedGSettings()
+    {
+        if (settings)
+            g_object_unref(settings);
+        if (schema)
+            g_settings_schema_unref(schema);
+    }
+
+    bool open(const QString &schemaId)
+    {
+        schema = lookupFixedSchema(schemaId);
+        if (!schema)
+            return false;
+        settings = g_settings_new_full(schema, nullptr, nullptr);
+        return settings != nullptr;
+    }
+};
+
+QVariant readFromSettings(GSettings *settings, GSettingsSchema *schemaObj,
+                          const QString &key, const QVariant &fallback)
+{
+    if (!settings || !schemaObj || key.isEmpty())
+        return fallback;
+    const QByteArray keyUtf8 = key.toUtf8();
+    if (!g_settings_schema_has_key(schemaObj, keyUtf8.constData()))
+        return fallback;
+
+    GVariant *gv = g_settings_get_value(settings, keyUtf8.constData());
+    const QVariant result = gvariantToQVariant(gv, fallback);
+    if (gv)
+        g_variant_unref(gv);
+    return result;
+}
+
+bool writeToSettings(GSettings *settings, GSettingsSchema *schemaObj,
+                     const QString &schema, const QString &key, const QVariant &value)
+{
+    if (!settings || !schemaObj || key.isEmpty())
+        return false;
+
+    const QByteArray keyUtf8 = key.toUtf8();
+    if (!g_settings_schema_has_key(schemaObj, keyUtf8.constData()))
+        return false;
+
+    GSettingsSchemaKey *schemaKey =
+        g_settings_schema_get_key(schemaObj, keyUtf8.constData());
+    if (!schemaKey)
+        return false;
+
+    const GVariantType *type = g_settings_schema_key_get_value_type(schemaKey);
+    QVariant effectiveValue = value;
+    if (schema == QLatin1String("org.gnome.desktop.a11y.interface")
+        && key == QLatin1String("reduced-motion")
+        && g_variant_type_equal(type, G_VARIANT_TYPE_STRING)) {
+        if (value.typeId() == QMetaType::Bool) {
+            effectiveValue = value.toBool()
+                ? QStringLiteral("reduce")
+                : QStringLiteral("no-preference");
+        } else if (value.typeId() == QMetaType::QString) {
+            const QString s = value.toString().trimmed().toLower();
+            if (s == QLatin1String("true") || s == QLatin1String("1"))
+                effectiveValue = QStringLiteral("reduce");
+            else if (s == QLatin1String("false") || s == QLatin1String("0"))
+                effectiveValue = QStringLiteral("no-preference");
+        }
+    }
+
+    GVariant *gv = qvariantToGVariant(effectiveValue, type, schemaKey);
+    if (!gv) {
+        g_settings_schema_key_unref(schemaKey);
+        return false;
+    }
+
+    if (!g_settings_schema_key_range_check(schemaKey, gv)) {
+        g_variant_unref(gv);
+        g_settings_schema_key_unref(schemaKey);
+        return false;
+    }
+
+    const gboolean ok = g_settings_set_value(settings, keyUtf8.constData(), gv);
+    g_variant_unref(gv);
+    g_settings_schema_key_unref(schemaKey);
+
+    if (ok != FALSE) {
+        g_settings_sync();
+        return true;
+    }
+    return false;
+}
+
 #endif // LERP_HAVE_GIO
 
 } // namespace
@@ -400,19 +514,9 @@ struct GSettingsBridge::Impl
         if (it != cache.end())
             return &it.value();
 
-        GSettingsSchemaSource *source = g_settings_schema_source_get_default();
-        if (!source)
-            return nullptr;
-
-        const QByteArray utf8 = schemaId.toUtf8();
-        GSettingsSchema *schemaObj =
-            g_settings_schema_source_lookup(source, utf8.constData(), TRUE);
+        GSettingsSchema *schemaObj = lookupFixedSchema(schemaId);
         if (!schemaObj)
             return nullptr;
-        if (!g_settings_schema_get_path(schemaObj)) {
-            g_settings_schema_unref(schemaObj);
-            return nullptr;
-        }
 
         GSettings *settings = g_settings_new_full(schemaObj, nullptr, nullptr);
         if (!settings) {
@@ -464,22 +568,55 @@ GSettingsBridge::GSettingsBridge(QObject *parent)
 
 GSettingsBridge::~GSettingsBridge() = default;
 
+bool GSettingsBridge::isGioAvailable()
+{
+#ifdef LERP_HAVE_GIO
+    return g_settings_schema_source_get_default() != nullptr;
+#else
+    return false;
+#endif
+}
+
+QVariant GSettingsBridge::readKey(const QString &schema, const QString &key,
+                                  const QVariant &fallback)
+{
+#ifdef LERP_HAVE_GIO
+    if (key.isEmpty())
+        return fallback;
+    ScopedGSettings h;
+    if (!h.open(schema))
+        return fallback;
+    return readFromSettings(h.settings, h.schema, key, fallback);
+#else
+    Q_UNUSED(schema);
+    Q_UNUSED(key);
+    return fallback;
+#endif
+}
+
+bool GSettingsBridge::writeKey(const QString &schema, const QString &key, const QVariant &value)
+{
+    if (!isAllowedWriteKey(schema, key))
+        return false;
+#ifdef LERP_HAVE_GIO
+    ScopedGSettings h;
+    if (!h.open(schema))
+        return false;
+    return writeToSettings(h.settings, h.schema, schema, key, value);
+#else
+    Q_UNUSED(value);
+    return false;
+#endif
+}
+
 bool GSettingsBridge::hasSchema(const QString &schema) const
 {
 #ifdef LERP_HAVE_GIO
-    if (schema.isEmpty())
-        return false;
-    GSettingsSchemaSource *source = g_settings_schema_source_get_default();
-    if (!source)
-        return false;
-    const QByteArray utf8 = schema.toUtf8();
-    GSettingsSchema *schemaObj =
-        g_settings_schema_source_lookup(source, utf8.constData(), TRUE);
+    GSettingsSchema *schemaObj = lookupFixedSchema(schema);
     if (!schemaObj)
         return false;
-    const bool fixedPath = g_settings_schema_get_path(schemaObj) != nullptr;
     g_settings_schema_unref(schemaObj);
-    return fixedPath;
+    return true;
 #else
     Q_UNUSED(schema);
     return false;
@@ -489,19 +626,13 @@ bool GSettingsBridge::hasSchema(const QString &schema) const
 bool GSettingsBridge::hasKey(const QString &schema, const QString &key) const
 {
 #ifdef LERP_HAVE_GIO
-    if (schema.isEmpty() || key.isEmpty())
+    if (key.isEmpty())
         return false;
-    GSettingsSchemaSource *source = g_settings_schema_source_get_default();
-    if (!source)
-        return false;
-    const QByteArray schemaUtf8 = schema.toUtf8();
-    GSettingsSchema *schemaObj =
-        g_settings_schema_source_lookup(source, schemaUtf8.constData(), TRUE);
+    GSettingsSchema *schemaObj = lookupFixedSchema(schema);
     if (!schemaObj)
         return false;
-    const bool fixedPath = g_settings_schema_get_path(schemaObj) != nullptr;
     const QByteArray keyUtf8 = key.toUtf8();
-    const bool exists = fixedPath && g_settings_schema_has_key(schemaObj, keyUtf8.constData()) != FALSE;
+    const bool exists = g_settings_schema_has_key(schemaObj, keyUtf8.constData()) != FALSE;
     g_settings_schema_unref(schemaObj);
     return exists;
 #else
@@ -520,15 +651,7 @@ QVariant GSettingsBridge::get(const QString &schema, const QString &key,
     Impl::SchemaEntry *entry = d->ensureSchema(schema);
     if (!entry)
         return fallback;
-    const QByteArray keyUtf8 = key.toUtf8();
-    if (!g_settings_schema_has_key(entry->schema, keyUtf8.constData()))
-        return fallback;
-
-    GVariant *gv = g_settings_get_value(entry->settings, keyUtf8.constData());
-    const QVariant result = gvariantToQVariant(gv, fallback);
-    if (gv)
-        g_variant_unref(gv);
-    return result;
+    return readFromSettings(entry->settings, entry->schema, key, fallback);
 #else
     Q_UNUSED(schema);
     Q_UNUSED(key);
@@ -544,6 +667,10 @@ bool GSettingsBridge::isAllowedWriteKey(const QString &schema, const QString &ke
     static const QHash<QString, QSet<QString>> kAllowedKeys = {
         {QStringLiteral("org.gnome.desktop.interface"),
          {
+             QStringLiteral("color-scheme"),
+             QStringLiteral("gtk-theme"),
+             QStringLiteral("icon-theme"),
+             QStringLiteral("font-name"),
              QStringLiteral("text-scaling-factor"),
              QStringLiteral("cursor-size"),
              QStringLiteral("cursor-blink"),
@@ -622,55 +749,7 @@ bool GSettingsBridge::set(const QString &schema, const QString &key, const QVari
     Impl::SchemaEntry *entry = d->ensureSchema(schema);
     if (!entry)
         return false;
-
-    const QByteArray keyUtf8 = key.toUtf8();
-    if (!g_settings_schema_has_key(entry->schema, keyUtf8.constData()))
-        return false;
-
-    GSettingsSchemaKey *schemaKey =
-        g_settings_schema_get_key(entry->schema, keyUtf8.constData());
-    if (!schemaKey)
-        return false;
-
-    const GVariantType *type = g_settings_schema_key_get_value_type(schemaKey);
-    QVariant effectiveValue = value;
-    if (schema == QLatin1String("org.gnome.desktop.a11y.interface")
-        && key == QLatin1String("reduced-motion")
-        && g_variant_type_equal(type, G_VARIANT_TYPE_STRING)) {
-        if (value.typeId() == QMetaType::Bool) {
-            effectiveValue = value.toBool()
-                ? QStringLiteral("reduce")
-                : QStringLiteral("no-preference");
-        } else if (value.typeId() == QMetaType::QString) {
-            const QString s = value.toString().trimmed().toLower();
-            if (s == QLatin1String("true") || s == QLatin1String("1"))
-                effectiveValue = QStringLiteral("reduce");
-            else if (s == QLatin1String("false") || s == QLatin1String("0"))
-                effectiveValue = QStringLiteral("no-preference");
-        }
-    }
-
-    GVariant *gv = qvariantToGVariant(effectiveValue, type, schemaKey);
-    if (!gv) {
-        g_settings_schema_key_unref(schemaKey);
-        return false;
-    }
-
-    if (!g_settings_schema_key_range_check(schemaKey, gv)) {
-        g_variant_unref(gv);
-        g_settings_schema_key_unref(schemaKey);
-        return false;
-    }
-
-    const gboolean ok = g_settings_set_value(entry->settings, keyUtf8.constData(), gv);
-    g_variant_unref(gv);
-    g_settings_schema_key_unref(schemaKey);
-
-    if (ok != FALSE) {
-        g_settings_sync();
-        return true;
-    }
-    return false;
+    return writeToSettings(entry->settings, entry->schema, schema, key, value);
 #else
     Q_UNUSED(value);
     return false;

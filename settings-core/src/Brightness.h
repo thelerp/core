@@ -3,6 +3,7 @@
 #include <QByteArrayView>
 #include <QObject>
 #include <QString>
+#include <QVariantMap>
 #include <QtQml/qqmlregistration.h>
 
 class QFileSystemWatcher;
@@ -32,6 +33,8 @@ public:
 
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void setBrightness(int percent);
+    Q_INVOKABLE QVariantMap kbdBacklightStatus() const;
+    Q_INVOKABLE void setKbdBacklight(int percent);
 
     bool isNetlinkActive() const { return m_netlinkFd >= 0; }
     static bool isBacklightUevent(QByteArrayView payload);
@@ -39,6 +42,8 @@ public:
 signals:
     void changed();
     void setBrightnessFailed(int percent, const QString &error);
+    void kbdBacklightChanged();
+    void kbdBacklightFailed(int percent, const QString &error);
 
 private slots:
     void onPrepareForSleep(bool active);
@@ -48,13 +53,16 @@ private:
     void handleNetlinkReadable();
     void readBacklight();
     void armFallbackWatch();
-    void sendLogindSetBrightness(const QString &sessionPath, const QString &device,
-                                 int clamped, quint32 rawValue, bool allowResolve);
-    void resolveSessionAndSet(const QString &device, int clamped, quint32 rawValue,
-                              const QString &failedSessionPath, const QString &initialErr);
-    void finishSetWithFallback(const QString &device, int clamped, quint32 rawValue,
-                               const QString &error, bool logFailure = true);
-    bool writeSysfsBrightness(const QString &device, quint32 rawValue) const;
+    void sendLogindSetBrightness(const QString &sessionPath, const QString &subsystem,
+                                 const QString &device, int clamped, quint32 rawValue,
+                                 bool allowResolve);
+    void resolveSessionAndSet(const QString &subsystem, const QString &device, int clamped,
+                              quint32 rawValue, const QString &failedSessionPath,
+                              const QString &initialErr);
+    void finishSetWithFallback(const QString &subsystem, const QString &device, int clamped,
+                               quint32 rawValue, const QString &error, bool logFailure = true);
+    bool writeSysfsBrightness(const QString &subsystem, const QString &device,
+                              quint32 rawValue) const;
 
     int m_netlinkFd = -1;
     QSocketNotifier *m_netlinkNotifier = nullptr;
