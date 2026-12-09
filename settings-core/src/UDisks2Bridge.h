@@ -1,5 +1,8 @@
 #pragma once
 
+#include "AsyncTask.h"
+#include "KeyedListModel.h"
+
 #include <QDBusMessage>
 #include <QObject>
 #include <QString>
@@ -23,15 +26,19 @@ class UDisks2Bridge : public QObject
     QML_ELEMENT
     QML_SINGLETON
     Q_PROPERTY(bool available READ available CONSTANT)
+    Q_PROPERTY(QAbstractListModel *volumesModel READ volumesModel CONSTANT)
 
 public:
     explicit UDisks2Bridge(QObject *parent = nullptr);
     ~UDisks2Bridge() override;
 
     bool available() const;
+    QAbstractListModel *volumesModel() const { return m_volumesModel; }
 
     // UDisks2 block/volume queries and async mutations
     Q_INVOKABLE QVariantList volumes();
+    Q_INVOKABLE void refreshVolumes();
+    Q_INVOKABLE void cancelPending();
     Q_INVOKABLE void mount(const QString &objectPath, const QVariantMap &options = QVariantMap());
     Q_INVOKABLE void unmount(const QString &objectPath, bool force = false);
     Q_INVOKABLE void unlock(const QString &objectPath, const QString &passphrase);
@@ -41,6 +48,7 @@ public:
 
     // Local storage summary and async directory breakdown
     Q_INVOKABLE QVariantMap diskSummary() const;
+    Q_INVOKABLE void refreshDiskSummary();
     Q_INVOKABLE void refreshBreakdown();
 
     // Pure parsing and validation helpers exposed for unit testing.
@@ -56,9 +64,11 @@ public:
 
 signals:
     void volumesChanged();
+    void volumesReady(const QVariantList &volumes);
     void mounted(const QString &objectPath, const QString &mountPoint);
     void unlocked(const QString &objectPath, const QString &cleartextPath);
     void operationFinished(const QString &op, const QString &target, bool ok, const QString &error);
+    void diskSummaryReady(const QVariantMap &summary);
     void breakdownReady(const QVariantMap &data);
 
 private slots:
@@ -78,4 +88,7 @@ private:
     std::atomic<quint64> m_breakdownGen{0};
     std::shared_ptr<std::atomic<bool>> m_breakdownCancel;
     std::thread m_breakdownThread;
+
+    KeyedListModel *m_volumesModel = new KeyedListModel(QStringLiteral("devPath"), this);
+    LerpAsync::Runner m_async{this};
 };

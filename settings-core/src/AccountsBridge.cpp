@@ -30,16 +30,22 @@ constexpr int kQueryTimeoutMs = 1500;
 constexpr int kLookupTimeoutMs = 3000;
 constexpr int kInteractiveTimeoutMs = 120000;
 
-constexpr auto kPropsInterface = "org.freedesktop.DBus.Properties";
 constexpr auto kAccountsPath = "/org/freedesktop/Accounts";
 constexpr auto kAccountsInterface = "org.freedesktop.Accounts";
 constexpr auto kAccountsUserInterface = "org.freedesktop.Accounts.User";
 
-QDBusConnection accountsBus()
+QDBusConnection::BusType accountsBusType()
 {
     if (qEnvironmentVariable("LERP_ACCOUNTS_BUS") == QLatin1String("session"))
-        return QDBusConnection::sessionBus();
-    return QDBusConnection::systemBus();
+        return QDBusConnection::SessionBus;
+    return QDBusConnection::SystemBus;
+}
+
+QDBusConnection accountsBus()
+{
+    return accountsBusType() == QDBusConnection::SessionBus
+        ? QDBusConnection::sessionBus()
+        : QDBusConnection::systemBus();
 }
 
 QString accountsService()
@@ -246,23 +252,106 @@ QString parseIniSectionKey(const QString &path, const QString &targetSection,
     return {};
 }
 
-QVariantMap getUserProperties(const QDBusConnection &bus, const QString &service,
-                              const QString &userPath, bool *ok)
+QVariantMap queryUsersInfoOnBus(const QDBusConnection &bus, const QString &svc,
+                                const QString &etcRoot, qint64 selfUid,
+                                qint64 selfEuid, const QString &selfUser)
 {
-    if (ok)
-        *ok = false;
+    QSet<QString> adminUsers =
+        AccountsBridge::readAdminUsersFromGroupFile(etcRoot + QStringLiteral("/group"));
+    if (etcRoot == QLatin1String("/etc"))
+        adminUsers.unite(readNssAdminUsers());
 
-    QDBusMessage msg = QDBusMessage::createMethodCall(
-        service, userPath, QString::fromLatin1(kPropsInterface), QStringLiteral("GetAll"));
-    msg << QString::fromLatin1(kAccountsUserInterface);
+    const QVariantMap autoLogin = AccountsBridge::detectAutoLogin(etcRoot);
+    QString autoLoginUser = autoLogin.value(QStringLiteral("autoLoginUser")).toString();
+    QString autoLoginSrc = autoLogin.value(QStringLiteral("autoLoginSrc")).toString();
 
-    const QDBusMessage reply = bus.call(msg, QDBus::Block, kQueryTimeoutMs);
-    if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty())
-        return {};
+    bool accountsAvailable = false;
+    QVariantList users;
 
-    if (ok)
-        *ok = true;
-    return LerpDBus::unpackVariantMap(reply.arguments().at(0));
+    if (bus.isConnected()) {
+        QDBusMessage msg = QDBusMessage::createMethodCall(
+            svc, QString::fromLatin1(kAccountsPath),
+            QString::fromLatin1(kAccountsInterface), QStringLiteral("ListCachedUsers"));
+        const QDBusMessage reply = bus.call(msg, QDBus::Block, kQueryTimeoutMs);
+
+        if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
+            accountsAvailable = true;
+            QList<QDBusObjectPath> userPaths;
+            const QVariant arg = reply.arguments().at(0);
+            if (arg.canConvert<QDBusArgument>()) {
+                const QDBusArgument dbusArg = arg.value<QDBusArgument>();
+                dbusArg >> userPaths;
+            } else {
+                userPaths = arg.value<QList<QDBusObjectPath>>();
+            }
+
+            const QString iconsDir = QStringLiteral("/var/lib/AccountsService/icons");
+            for (const QDBusObjectPath &objPath : userPaths) {
+                const auto propsOpt = LerpDBus::getAllProperties(
+                    bus, svc, objPath.path(), QString::fromLatin1(kAccountsUserInterface),
+                    kQueryTimeoutMs);
+                if (!propsOpt)
+                    continue;
+                const QVariantMap &props = *propsOpt;
+
+                const QString login = props.value(QStringLiteral("UserName")).toString();
+                if (login.isEmpty())
+                    continue;
+
+                const qint64 uid = props.value(QStringLiteral("Uid")).toLongLong();
+                const bool isSelf = (uid == selfUid) || (!selfUser.isEmpty() && login == selfUser);
+                const bool systemAccount = props.value(QStringLiteral("SystemAccount")).toBool();
+                if (systemAccount && !isSelf)
+                    continue;
+
+                const int accountType = props.value(QStringLiteral("AccountType")).toInt();
+                const bool isAdmin = (accountType == 1) || adminUsers.contains(login);
+                const QString fullName = props.value(QStringLiteral("RealName")).toString();
+                const QString home = props.value(QStringLiteral("HomeDirectory")).toString();
+                const QString shell = props.value(QStringLiteral("Shell")).toString();
+                const QString rawIcon = props.value(QStringLiteral("IconFile")).toString();
+                const bool locked = props.value(QStringLiteral("Locked")).toBool();
+                const bool autoLoginFlag = props.value(QStringLiteral("AutomaticLogin")).toBool();
+
+                if (autoLoginFlag && autoLoginUser.isEmpty()) {
+                    autoLoginUser = login;
+                    autoLoginSrc = QStringLiteral("AccountsService");
+                }
+
+                QVariantMap entry;
+                entry.insert(QStringLiteral("isSelf"), isSelf);
+                entry.insert(QStringLiteral("user"), login);
+                entry.insert(QStringLiteral("uid"), uid);
+                entry.insert(QStringLiteral("fullName"), fullName);
+                entry.insert(QStringLiteral("isAdmin"), isAdmin);
+                entry.insert(QStringLiteral("home"), home);
+                entry.insert(QStringLiteral("shell"), shell);
+                entry.insert(QStringLiteral("icon"),
+                             resolveUserIcon(rawIcon, home, login, iconsDir));
+                entry.insert(QStringLiteral("locked"), locked);
+                entry.insert(QStringLiteral("automaticLogin"), autoLoginFlag);
+                entry.insert(QStringLiteral("accountType"), isAdmin ? 1 : 0);
+                entry.insert(QStringLiteral("systemAccount"), systemAccount);
+                users.append(entry);
+            }
+            sortUserList(users);
+        }
+    }
+
+    if (!accountsAvailable) {
+        users = AccountsBridge::parsePasswdUsers(etcRoot + QStringLiteral("/passwd"), adminUsers,
+                                                 selfUid, selfUser);
+    }
+
+    QVariantMap result;
+    result.insert(QStringLiteral("accountsServiceAvailable"), accountsAvailable);
+    result.insert(QStringLiteral("self"), selfUser);
+    result.insert(QStringLiteral("selfUid"), selfUid);
+    result.insert(QStringLiteral("selfEuid"), selfEuid);
+    result.insert(QStringLiteral("autoLoginUser"), autoLoginUser);
+    result.insert(QStringLiteral("autoLoginSrc"), autoLoginSrc);
+    result.insert(QStringLiteral("users"), users);
+    return result;
 }
 
 } // namespace
@@ -592,102 +681,38 @@ QVariantMap AccountsBridge::usersInfo()
     const qint64 selfEuid = static_cast<qint64>(::geteuid());
     const QString selfUser = currentUserName(selfUid);
 
+    const QVariantMap info = queryUsersInfoOnBus(
+        accountsBus(), accountsService(), etcRootPath(), selfUid, selfEuid, selfUser);
+    m_usersModel->update(info.value(QStringLiteral("users")).toList());
+    return info;
+}
+
+void AccountsBridge::refreshUsers()
+{
+    ensureSubscribed();
+    const QDBusConnection::BusType busType = accountsBusType();
+    const QString svc = accountsService();
     const QString etcRoot = etcRootPath();
-    QSet<QString> adminUsers = readAdminUsersFromGroupFile(etcRoot + QStringLiteral("/group"));
-    if (etcRoot == QLatin1String("/etc"))
-        adminUsers.unite(readNssAdminUsers());
+    const qint64 selfUid = static_cast<qint64>(::getuid());
+    const qint64 selfEuid = static_cast<qint64>(::geteuid());
+    const QString selfUser = currentUserName(selfUid);
 
-    const QVariantMap autoLogin = detectAutoLogin(etcRoot);
-    QString autoLoginUser = autoLogin.value(QStringLiteral("autoLoginUser")).toString();
-    QString autoLoginSrc = autoLogin.value(QStringLiteral("autoLoginSrc")).toString();
+    m_async.run(
+        QStringLiteral("users"),
+        [busType, svc, etcRoot, selfUid, selfEuid, selfUser]() {
+            LerpDBus::ScopedConnection scoped(busType, "lerp-accounts-async");
+            return queryUsersInfoOnBus(scoped.connection(), svc, etcRoot,
+                                       selfUid, selfEuid, selfUser);
+        },
+        [this](QVariantMap info) {
+            m_usersModel->update(info.value(QStringLiteral("users")).toList());
+            emit usersReady(info);
+        });
+}
 
-    bool accountsAvailable = false;
-    QVariantList users;
-
-    QDBusConnection bus = accountsBus();
-    if (bus.isConnected()) {
-        const QString svc = accountsService();
-        QDBusMessage msg = QDBusMessage::createMethodCall(
-            svc, QString::fromLatin1(kAccountsPath),
-            QString::fromLatin1(kAccountsInterface), QStringLiteral("ListCachedUsers"));
-        const QDBusMessage reply = bus.call(msg, QDBus::Block, kQueryTimeoutMs);
-
-        if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
-            accountsAvailable = true;
-            QList<QDBusObjectPath> userPaths;
-            const QVariant arg = reply.arguments().at(0);
-            if (arg.canConvert<QDBusArgument>()) {
-                const QDBusArgument dbusArg = arg.value<QDBusArgument>();
-                dbusArg >> userPaths;
-            } else {
-                userPaths = arg.value<QList<QDBusObjectPath>>();
-            }
-
-            const QString iconsDir = QStringLiteral("/var/lib/AccountsService/icons");
-            for (const QDBusObjectPath &objPath : userPaths) {
-                bool propsOk = false;
-                const QVariantMap props = getUserProperties(bus, svc, objPath.path(), &propsOk);
-                if (!propsOk)
-                    continue;
-
-                const QString login = props.value(QStringLiteral("UserName")).toString();
-                if (login.isEmpty())
-                    continue;
-
-                const qint64 uid = props.value(QStringLiteral("Uid")).toLongLong();
-                const bool isSelf = (uid == selfUid) || (!selfUser.isEmpty() && login == selfUser);
-                const bool systemAccount = props.value(QStringLiteral("SystemAccount")).toBool();
-                if (systemAccount && !isSelf)
-                    continue;
-
-                const int accountType = props.value(QStringLiteral("AccountType")).toInt();
-                const bool isAdmin = (accountType == 1) || adminUsers.contains(login);
-                const QString fullName = props.value(QStringLiteral("RealName")).toString();
-                const QString home = props.value(QStringLiteral("HomeDirectory")).toString();
-                const QString shell = props.value(QStringLiteral("Shell")).toString();
-                const QString rawIcon = props.value(QStringLiteral("IconFile")).toString();
-                const bool locked = props.value(QStringLiteral("Locked")).toBool();
-                const bool autoLoginFlag = props.value(QStringLiteral("AutomaticLogin")).toBool();
-
-                if (autoLoginFlag && autoLoginUser.isEmpty()) {
-                    autoLoginUser = login;
-                    autoLoginSrc = QStringLiteral("AccountsService");
-                }
-
-                QVariantMap entry;
-                entry.insert(QStringLiteral("isSelf"), isSelf);
-                entry.insert(QStringLiteral("user"), login);
-                entry.insert(QStringLiteral("uid"), uid);
-                entry.insert(QStringLiteral("fullName"), fullName);
-                entry.insert(QStringLiteral("isAdmin"), isAdmin);
-                entry.insert(QStringLiteral("home"), home);
-                entry.insert(QStringLiteral("shell"), shell);
-                entry.insert(QStringLiteral("icon"),
-                             resolveUserIcon(rawIcon, home, login, iconsDir));
-                entry.insert(QStringLiteral("locked"), locked);
-                entry.insert(QStringLiteral("automaticLogin"), autoLoginFlag);
-                entry.insert(QStringLiteral("accountType"), isAdmin ? 1 : 0);
-                entry.insert(QStringLiteral("systemAccount"), systemAccount);
-                users.append(entry);
-            }
-            sortUserList(users);
-        }
-    }
-
-    if (!accountsAvailable) {
-        users = parsePasswdUsers(etcRoot + QStringLiteral("/passwd"), adminUsers,
-                                 selfUid, selfUser);
-    }
-
-    QVariantMap result;
-    result.insert(QStringLiteral("accountsServiceAvailable"), accountsAvailable);
-    result.insert(QStringLiteral("self"), selfUser);
-    result.insert(QStringLiteral("selfUid"), selfUid);
-    result.insert(QStringLiteral("selfEuid"), selfEuid);
-    result.insert(QStringLiteral("autoLoginUser"), autoLoginUser);
-    result.insert(QStringLiteral("autoLoginSrc"), autoLoginSrc);
-    result.insert(QStringLiteral("users"), users);
-    return result;
+void AccountsBridge::cancelPending()
+{
+    m_async.cancelAll();
 }
 
 void AccountsBridge::sendInteractiveCall(const QString &path, const QString &interface,
@@ -695,31 +720,18 @@ void AccountsBridge::sendInteractiveCall(const QString &path, const QString &int
                                          const QString &op)
 {
     ensureSubscribed();
-
-    QDBusConnection bus = accountsBus();
-    if (!bus.isConnected()) {
-        emit operationFinished(op, false, QStringLiteral("System D-Bus is not available."));
-        return;
-    }
-
-    QDBusMessage msg = QDBusMessage::createMethodCall(accountsService(), path, interface, method);
-    msg.setArguments(args);
-    msg.setInteractiveAuthorizationAllowed(true);
-
-    auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(msg, kInteractiveTimeoutMs), this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this,
-            [this, op](QDBusPendingCallWatcher *w) {
-                w->deleteLater();
-                const QDBusMessage reply = w->reply();
-                if (reply.type() != QDBusMessage::ReplyMessage) {
-                    const QString err = LerpDBus::formatError(QDBusError(reply));
-                    qCInfo(lcAccountsBridge) << op << "failed:" << err;
-                    emit operationFinished(op, false, err);
-                    return;
-                }
-                emit usersChanged();
-                emit operationFinished(op, true, QString());
-            });
+    LerpDBus::callAsyncInteractive(
+        this, accountsBus(), accountsService(), path, interface, method, args,
+        [this, op](const QDBusMessage &) {
+            emit usersChanged();
+            emit operationFinished(op, true, QString());
+        },
+        [this, op](const QDBusError &dbusErr) {
+            const QString err = LerpDBus::formatError(dbusErr);
+            qCInfo(lcAccountsBridge) << op << "failed:" << err;
+            emit operationFinished(op, false, err);
+        },
+        kInteractiveTimeoutMs);
 }
 
 void AccountsBridge::withUserPath(qint64 uid, const QString &op,

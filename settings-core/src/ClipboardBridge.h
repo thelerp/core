@@ -1,5 +1,7 @@
 #pragma once
 
+#include "KeyedListModel.h"
+
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -20,6 +22,7 @@ class ClipboardBridge : public QObject
     Q_PROPERTY(bool available READ available NOTIFY availableChanged)
     Q_PROPERTY(bool active READ active NOTIFY activeChanged)
     Q_PROPERTY(int count READ count NOTIFY entriesChanged)
+    Q_PROPERTY(QAbstractListModel *entriesModel READ entriesModel CONSTANT)
 
 public:
     explicit ClipboardBridge(QObject *parent = nullptr);
@@ -28,6 +31,7 @@ public:
     bool available() const { return m_available; }
     bool active() const { return m_active; }
     int count() const;
+    QAbstractListModel *entriesModel() const { return m_entriesModel; }
 
     Q_INVOKABLE void start(const QString &cacheDir = QString());
     Q_INVOKABLE void stop();
@@ -57,6 +61,7 @@ private:
 
     void setAvailable(bool value);
     void setActive(bool value);
+    void notifyEntriesChanged();
     void loadHistory();
     bool saveHistory() const;
     void pruneEntriesLocked(bool *changed);
@@ -64,6 +69,7 @@ private:
                                const QByteArray &data, bool initialSelection);
 
     std::unique_ptr<Impl> d;
+    KeyedListModel *m_entriesModel = new KeyedListModel(QStringLiteral("id"), this);
     QString m_cacheDir;
     int m_maxEntries = 50;
     qint64 m_nextId = 0;

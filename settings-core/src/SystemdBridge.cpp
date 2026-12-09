@@ -1,12 +1,10 @@
 #include "SystemdBridge.h"
 #include "DBusHelpers.h"
 
-#include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusError>
 #include <QDBusMessage>
 #include <QDBusPendingCall>
-#include <QDBusPendingCallWatcher>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -52,11 +50,18 @@ constexpr auto kSystemdPath = "/org/freedesktop/systemd1";
 constexpr auto kSystemdManagerInterface = "org.freedesktop.systemd1.Manager";
 constexpr auto kSystemdUnitInterface = "org.freedesktop.systemd1.Unit";
 
-QDBusConnection systemdBus()
+QDBusConnection::BusType systemdBusType()
 {
     if (qEnvironmentVariable("LERP_SYSTEMD_BUS") == QLatin1String("session"))
-        return QDBusConnection::sessionBus();
-    return QDBusConnection::systemBus();
+        return QDBusConnection::SessionBus;
+    return QDBusConnection::SystemBus;
+}
+
+QDBusConnection systemdBus()
+{
+    return systemdBusType() == QDBusConnection::SessionBus
+        ? QDBusConnection::sessionBus()
+        : QDBusConnection::systemBus();
 }
 
 QString serviceName(const char *envVar, const char *fallback)
@@ -83,61 +88,6 @@ QString localeService()
 QString systemdService()
 {
     return serviceName("LERP_SYSTEMD_SERVICE", "org.freedesktop.systemd1");
-}
-
-QStringList variantToStringList(const QVariant &value)
-{
-    const QVariant inner = LerpDBus::unwrapVariant(value);
-    if (inner.canConvert<QDBusArgument>()) {
-        QStringList out;
-        const QDBusArgument arg = inner.value<QDBusArgument>();
-        arg >> out;
-        return out;
-    }
-    return inner.toStringList();
-}
-
-QVariantMap getAllProperties(const QDBusConnection &bus, const QString &service,
-                             const QString &path, const QString &interface, bool *ok)
-{
-    if (ok)
-        *ok = false;
-    if (!bus.isConnected())
-        return {};
-
-    QDBusMessage msg = QDBusMessage::createMethodCall(
-        service, path, QString::fromLatin1(kPropsInterface), QStringLiteral("GetAll"));
-    msg << interface;
-
-    const QDBusMessage reply = bus.call(msg, QDBus::Block, kQueryTimeoutMs);
-    if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty())
-        return {};
-
-    if (ok)
-        *ok = true;
-    return LerpDBus::unpackVariantMap(reply.arguments().at(0));
-}
-
-QVariant getProperty(const QDBusConnection &bus, const QString &service,
-                     const QString &path, const QString &interface,
-                     const QString &property, bool *ok)
-{
-    if (ok)
-        *ok = false;
-    if (!bus.isConnected())
-        return {};
-
-    QDBusMessage msg = QDBusMessage::createMethodCall(
-        service, path, QString::fromLatin1(kPropsInterface), QStringLiteral("Get"));
-    msg << interface << property;
-
-    const QDBusMessage reply = bus.call(msg, QDBus::Block, kQueryTimeoutMs);
-    if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty())
-        return {};
-
-    if (ok)
-        *ok = true;
-    return LerpDBus::unwrapVariant(reply.arguments().at(0));
 }
 
 QString readTrimmedFile(const QString &path)
@@ -364,6 +314,349 @@ bool isEnabledFileState(const QString &state)
         || state == QLatin1String("generated");
 }
 
+QVariantMap queryTimedateOnBus(const QDBusConnection &bus, const QString &service)
+{
+    const auto propsOpt = LerpDBus::getAllProperties(
+        bus, service, QString::fromLatin1(kTimedatePath),
+        QString::fromLatin1(kTimedateInterface), kQueryTimeoutMs);
+
+    QVariantMap result;
+    if (propsOpt) {
+        const QVariantMap &props = *propsOpt;
+        QString tz = props.value(QStringLiteral("Timezone")).toString();
+        if (tz.isEmpty())
+            tz = SystemdBridge::readLocalTimezone();
+        result.insert(QStringLiteral("available"), true);
+        result.insert(QStringLiteral("timezone"), tz);
+        result.insert(QStringLiteral("ntp"), props.value(QStringLiteral("NTP")).toBool());
+        result.insert(QStringLiteral("ntpSynchronized"),
+                      props.value(QStringLiteral("NTPSynchronized")).toBool());
+        result.insert(QStringLiteral("canNtp"), props.value(QStringLiteral("CanNTP")).toBool());
+        return result;
+    }
+
+    result.insert(QStringLiteral("available"), false);
+    result.insert(QStringLiteral("timezone"), SystemdBridge::readLocalTimezone());
+    result.insert(QStringLiteral("ntp"), false);
+    result.insert(QStringLiteral("ntpSynchronized"), false);
+    result.insert(QStringLiteral("canNtp"), false);
+    return result;
+}
+
+QStringList queryTimezones(const QDBusConnection *bus, const QString &service,
+                           const QString &zoneDirOverride)
+{
+    if (zoneDirOverride.isEmpty() && bus && bus->isConnected()) {
+        QDBusMessage msg = QDBusMessage::createMethodCall(
+            service, QString::fromLatin1(kTimedatePath),
+            QString::fromLatin1(kTimedateInterface), QStringLiteral("ListTimezones"));
+        const QDBusMessage reply = bus->call(msg, QDBus::Block, kQueryTimeoutMs);
+        if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
+            const QStringList zones = LerpDBus::variantToStringList(reply.arguments().at(0));
+            if (!zones.isEmpty())
+                return zones;
+        }
+    }
+
+    const QString zoneRoot = zoneDirOverride.isEmpty()
+        ? QStringLiteral("/usr/share/zoneinfo")
+        : zoneDirOverride;
+
+    QStringList zones = SystemdBridge::parseTzDataZi(zoneRoot + QStringLiteral("/tzdata.zi"));
+    if (!zones.isEmpty())
+        return zones;
+    return SystemdBridge::scanZoneinfoDir(zoneRoot);
+}
+
+QVariantMap queryHostnameOnBus(const QDBusConnection &bus, const QString &service)
+{
+    const auto propsOpt = LerpDBus::getAllProperties(
+        bus, service, QString::fromLatin1(kHostnamePath),
+        QString::fromLatin1(kHostnameInterface), kQueryTimeoutMs);
+
+    QVariantMap result;
+    if (propsOpt) {
+        const QVariantMap &props = *propsOpt;
+        QString hostname = props.value(QStringLiteral("Hostname")).toString();
+        QString staticName = props.value(QStringLiteral("StaticHostname")).toString();
+        const QString prettyName = props.value(QStringLiteral("PrettyHostname")).toString();
+        if (staticName.isEmpty())
+            staticName = hostname.isEmpty() ? readFallbackHostname() : hostname;
+        if (hostname.isEmpty())
+            hostname = staticName;
+
+        result.insert(QStringLiteral("available"), true);
+        result.insert(QStringLiteral("hostname"), hostname);
+        result.insert(QStringLiteral("staticHostname"), staticName);
+        result.insert(QStringLiteral("prettyHostname"), prettyName);
+        result.insert(QStringLiteral("chassis"), props.value(QStringLiteral("Chassis")).toString());
+        result.insert(QStringLiteral("iconName"), props.value(QStringLiteral("IconName")).toString());
+        return result;
+    }
+
+    const QString fallback = readFallbackHostname();
+    result.insert(QStringLiteral("available"), false);
+    result.insert(QStringLiteral("hostname"), fallback);
+    result.insert(QStringLiteral("staticHostname"), fallback);
+    result.insert(QStringLiteral("prettyHostname"), QString());
+    result.insert(QStringLiteral("chassis"), QString());
+    result.insert(QStringLiteral("iconName"), QString());
+    return result;
+}
+
+QVariantMap queryLocaleOnBus(const QDBusConnection &bus, const QString &service,
+                             const QString &envLang)
+{
+    const auto propsOpt = LerpDBus::getAllProperties(
+        bus, service, QString::fromLatin1(kLocalePath),
+        QString::fromLatin1(kLocaleInterface), kQueryTimeoutMs);
+
+    QVariantMap result;
+    if (propsOpt) {
+        const QVariantMap &props = *propsOpt;
+        const QStringList localeList = LerpDBus::variantToStringList(props.value(QStringLiteral("Locale")));
+        QString lang = extractLangFromList(localeList);
+        QString source = QStringLiteral("locale1");
+        if (lang.isEmpty()) {
+            const QVariantMap conf = SystemdBridge::parseLocaleConf();
+            lang = conf.value(QStringLiteral("lang")).toString();
+            if (!lang.isEmpty())
+                source = QStringLiteral("locale.conf");
+        }
+        if (lang.isEmpty()) {
+            lang = envLang;
+            source = QStringLiteral("env");
+        }
+
+        result.insert(QStringLiteral("available"), true);
+        result.insert(QStringLiteral("lang"), lang);
+        result.insert(QStringLiteral("localeList"), localeList);
+        result.insert(QStringLiteral("vconsoleKeymap"),
+                      props.value(QStringLiteral("VConsoleKeymap")).toString());
+        result.insert(QStringLiteral("x11Layout"),
+                      props.value(QStringLiteral("X11Layout")).toString());
+        result.insert(QStringLiteral("source"), source);
+        return result;
+    }
+
+    const QVariantMap conf = SystemdBridge::parseLocaleConf();
+    QString lang = conf.value(QStringLiteral("lang")).toString();
+    QStringList localeList = conf.value(QStringLiteral("localeList")).toStringList();
+    QString source = QStringLiteral("locale.conf");
+    if (lang.isEmpty()) {
+        lang = envLang;
+        source = QStringLiteral("env");
+    }
+
+    result.insert(QStringLiteral("available"), false);
+    result.insert(QStringLiteral("lang"), lang);
+    result.insert(QStringLiteral("localeList"), localeList);
+    result.insert(QStringLiteral("vconsoleKeymap"), QString());
+    result.insert(QStringLiteral("x11Layout"), QString());
+    result.insert(QStringLiteral("source"), source);
+    return result;
+}
+
+bool querySystemdAvailableOnBus(const QDBusConnection &bus, const QString &svc)
+{
+    const auto state = LerpDBus::getProperty(
+        bus, svc, QString::fromLatin1(kSystemdPath),
+        QString::fromLatin1(kSystemdManagerInterface), QStringLiteral("SystemState"),
+        kQueryTimeoutMs);
+    if (!state)
+        return false;
+    const QString s = state->toString();
+    return !s.isEmpty() && s != QLatin1String("offline");
+}
+
+QVariantMap queryUnitStatusOnBus(const QDBusConnection &bus, const QString &svc, const QString &unit)
+{
+    QVariantMap result;
+    result.insert(QStringLiteral("exists"), false);
+    result.insert(QStringLiteral("installed"), false);
+    result.insert(QStringLiteral("enabled"), false);
+    result.insert(QStringLiteral("active"), false);
+    result.insert(QStringLiteral("activeState"), QString());
+    result.insert(QStringLiteral("subState"), QString());
+    result.insert(QStringLiteral("unitFileState"), QString());
+    result.insert(QStringLiteral("loadState"), QString());
+
+    const QString trimmed = unit.trimmed();
+    if (!SystemdBridge::isValidUnitName(trimmed))
+        return result;
+
+    bool systemdReachable = false;
+
+    if (bus.isConnected()) {
+        QString unitFileState;
+        {
+            QDBusMessage msg = QDBusMessage::createMethodCall(
+                svc, QString::fromLatin1(kSystemdPath),
+                QString::fromLatin1(kSystemdManagerInterface),
+                QStringLiteral("GetUnitFileState"));
+            msg << trimmed;
+            const QDBusMessage reply = bus.call(msg, QDBus::Block, kQueryTimeoutMs);
+            if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
+                systemdReachable = true;
+                unitFileState = reply.arguments().at(0).toString();
+            } else if (reply.errorName() != QLatin1String("org.freedesktop.DBus.Error.ServiceUnknown")
+                       && reply.errorName() != QLatin1String("org.freedesktop.DBus.Error.NoReply")
+                       && reply.errorName() != QLatin1String("org.freedesktop.DBus.Error.NameHasNoOwner")) {
+                systemdReachable = true;
+            }
+        }
+
+        QString loadState;
+        QString activeState;
+        QString subState;
+        {
+            QDBusMessage msg = QDBusMessage::createMethodCall(
+                svc, QString::fromLatin1(kSystemdPath),
+                QString::fromLatin1(kSystemdManagerInterface), QStringLiteral("LoadUnit"));
+            msg << trimmed;
+            const QDBusMessage reply = bus.call(msg, QDBus::Block, kQueryTimeoutMs);
+            if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
+                systemdReachable = true;
+                const QString unitPath = reply.arguments().at(0).value<QDBusObjectPath>().path();
+                if (!unitPath.isEmpty()) {
+                    if (const auto props = LerpDBus::getAllProperties(
+                            bus, svc, unitPath, QString::fromLatin1(kSystemdUnitInterface),
+                            kQueryTimeoutMs)) {
+                        loadState = props->value(QStringLiteral("LoadState")).toString();
+                        activeState = props->value(QStringLiteral("ActiveState")).toString();
+                        subState = props->value(QStringLiteral("SubState")).toString();
+                        if (unitFileState.isEmpty())
+                            unitFileState = props->value(QStringLiteral("UnitFileState")).toString();
+                    }
+                }
+            }
+        }
+
+        if (systemdReachable) {
+            const bool installed = (loadState == QLatin1String("loaded"));
+            const bool exists = installed
+                || (!loadState.isEmpty() && loadState != QLatin1String("not-found"))
+                || !unitFileState.isEmpty();
+            const bool enabled = isEnabledFileState(unitFileState);
+            const bool active = activeState == QLatin1String("active")
+                || activeState == QLatin1String("reloading");
+
+            result.insert(QStringLiteral("exists"), exists);
+            result.insert(QStringLiteral("installed"), installed);
+            result.insert(QStringLiteral("enabled"), enabled);
+            result.insert(QStringLiteral("active"), active);
+            result.insert(QStringLiteral("activeState"), activeState);
+            result.insert(QStringLiteral("subState"), subState);
+            result.insert(QStringLiteral("unitFileState"), unitFileState);
+            result.insert(QStringLiteral("loadState"), loadState);
+            return result;
+        }
+    }
+
+    const bool onDisk = unitFileExistsOnDisk(trimmed);
+    result.insert(QStringLiteral("exists"), onDisk);
+    result.insert(QStringLiteral("installed"), onDisk);
+    return result;
+}
+
+QVariantMap resolveServiceGroupOnBus(const QDBusConnection &bus, const QString &systemdSvc,
+                                     const QStringList &candidates, bool systemdOk)
+{
+    QVariantMap out;
+    out.insert(QStringLiteral("installed"), false);
+    out.insert(QStringLiteral("active"), false);
+    out.insert(QStringLiteral("enabled"), false);
+    out.insert(QStringLiteral("unit"), QString());
+    out.insert(QStringLiteral("activeState"), QString());
+    out.insert(QStringLiteral("subState"), QString());
+    out.insert(QStringLiteral("unitFileState"), QString());
+
+    for (const QString &candidate : candidates) {
+        if (systemdOk) {
+            const QVariantMap st = queryUnitStatusOnBus(bus, systemdSvc, candidate);
+            if (st.value(QStringLiteral("installed")).toBool()) {
+                out.insert(QStringLiteral("installed"), true);
+                out.insert(QStringLiteral("active"), st.value(QStringLiteral("active")).toBool());
+                out.insert(QStringLiteral("enabled"), st.value(QStringLiteral("enabled")).toBool());
+                out.insert(QStringLiteral("unit"), candidate);
+                out.insert(QStringLiteral("activeState"),
+                           st.value(QStringLiteral("activeState")).toString());
+                out.insert(QStringLiteral("subState"),
+                           st.value(QStringLiteral("subState")).toString());
+                out.insert(QStringLiteral("unitFileState"),
+                           st.value(QStringLiteral("unitFileState")).toString());
+                return out;
+            }
+        } else if (unitFileExistsOnDisk(candidate)) {
+            out.insert(QStringLiteral("installed"), true);
+            out.insert(QStringLiteral("unit"), candidate);
+            return out;
+        }
+    }
+
+    return out;
+}
+
+QVariantMap querySharingOnBus(const QDBusConnection &bus, const QString &systemdSvc,
+                              const QString &hostnameSvc, const QString &user)
+{
+    const bool systemdOk = querySystemdAvailableOnBus(bus, systemdSvc);
+    const QVariantMap host = queryHostnameOnBus(bus, hostnameSvc);
+    QString staticHost = host.value(QStringLiteral("staticHostname")).toString();
+    if (staticHost.isEmpty())
+        staticHost = host.value(QStringLiteral("hostname")).toString();
+    if (staticHost.isEmpty())
+        staticHost = readFallbackHostname();
+
+    QString prettyHost = host.value(QStringLiteral("prettyHostname")).toString();
+    if (prettyHost.isEmpty())
+        prettyHost = staticHost;
+
+    const QStringList ips = localIpv4Addresses();
+    const QString primaryIp = ips.isEmpty() ? QString() : ips.first();
+
+    const QVariantMap ssh = resolveServiceGroupOnBus(
+        bus, systemdSvc, {QStringLiteral("sshd.service"), QStringLiteral("ssh.service")}, systemdOk);
+    const QVariantMap rdp = resolveServiceGroupOnBus(
+        bus, systemdSvc,
+        {QStringLiteral("xrdp.service"), QStringLiteral("gnome-remote-desktop.service"),
+         QStringLiteral("wayvnc.service")},
+        systemdOk);
+    const QVariantMap smb = resolveServiceGroupOnBus(
+        bus, systemdSvc, {QStringLiteral("smb.service"), QStringLiteral("smbd.service")}, systemdOk);
+    const QVariantMap mdns = resolveServiceGroupOnBus(
+        bus, systemdSvc, {QStringLiteral("avahi-daemon.service")}, systemdOk);
+
+    QVariantMap result;
+    result.insert(QStringLiteral("systemdOk"), systemdOk);
+    result.insert(QStringLiteral("hostname"), staticHost);
+    result.insert(QStringLiteral("staticHostname"), staticHost);
+    result.insert(QStringLiteral("pretty"), prettyHost);
+    result.insert(QStringLiteral("prettyHostname"), prettyHost);
+    result.insert(QStringLiteral("user"), user);
+    result.insert(QStringLiteral("ip"), primaryIp);
+    result.insert(QStringLiteral("localIps"), ips);
+
+    auto insertService = [&result](const QString &prefix, const QVariantMap &svc) {
+        result.insert(prefix, svc);
+        result.insert(prefix + QStringLiteral("Installed"),
+                      svc.value(QStringLiteral("installed")).toBool());
+        result.insert(prefix + QStringLiteral("Active"),
+                      svc.value(QStringLiteral("active")).toBool());
+        result.insert(prefix + QStringLiteral("Enabled"),
+                      svc.value(QStringLiteral("enabled")).toBool());
+        result.insert(prefix + QStringLiteral("Unit"),
+                      svc.value(QStringLiteral("unit")).toString());
+    };
+
+    insertService(QStringLiteral("ssh"), ssh);
+    insertService(QStringLiteral("rdp"), rdp);
+    insertService(QStringLiteral("smb"), smb);
+    insertService(QStringLiteral("mdns"), mdns);
+
+    return result;
+}
+
 } // namespace
 
 bool SystemdBridge::isValidUnitName(const QString &unit)
@@ -446,6 +739,7 @@ SystemdBridge::SystemdBridge(QObject *parent)
 
 SystemdBridge::~SystemdBridge()
 {
+    m_async.cancelAll();
     m_pendingJobs.clear();
     if (!m_systemdManagerSubscribed)
         return;
@@ -586,41 +880,23 @@ void SystemdBridge::sendInteractiveCall(const QString &service, const QString &p
                                         const std::function<void(const QString &error)> &onError)
 {
     ensureSubscribed();
-
-    QDBusConnection bus = systemdBus();
-    if (!bus.isConnected()) {
-        const QString err = QStringLiteral("System D-Bus is not available.");
-        if (onError)
-            onError(err);
-        else
-            emit operationFinished(op, false, err);
-        return;
-    }
-
-    QDBusMessage msg = QDBusMessage::createMethodCall(service, path, interface, method);
-    msg.setArguments(args);
-    msg.setInteractiveAuthorizationAllowed(true);
-
-    auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(msg, kInteractiveTimeoutMs), this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this,
-            [this, op, onSuccess, onError](QDBusPendingCallWatcher *w) {
-                w->deleteLater();
-                const QDBusMessage reply = w->reply();
-                if (reply.type() != QDBusMessage::ReplyMessage) {
-                    const QString err = LerpDBus::formatError(QDBusError(reply));
-                    qCInfo(lcSystemdBridge) << op << "failed:" << err;
-                    if (onError)
-                        onError(err);
-                    else
-                        emit operationFinished(op, false, err);
-                    return;
-                }
-                if (onSuccess) {
-                    onSuccess(reply);
-                } else {
-                    emit operationFinished(op, true, QString());
-                }
-            });
+    LerpDBus::callAsyncInteractive(
+        this, systemdBus(), service, path, interface, method, args,
+        [this, op, onSuccess](const QDBusMessage &reply) {
+            if (onSuccess)
+                onSuccess(reply);
+            else
+                emit operationFinished(op, true, QString());
+        },
+        [this, op, onError](const QDBusError &dbusErr) {
+            const QString err = LerpDBus::formatError(dbusErr);
+            qCInfo(lcSystemdBridge) << op << "failed:" << err;
+            if (onError)
+                onError(err);
+            else
+                emit operationFinished(op, false, err);
+        },
+        kInteractiveTimeoutMs);
 }
 
 // Timedate (org.freedesktop.timedate1)
@@ -647,32 +923,23 @@ QString SystemdBridge::readLocalTimezone(const QString &localtimePath, const QSt
 QVariantMap SystemdBridge::timedateStatus()
 {
     ensureSubscribed();
+    return queryTimedateOnBus(systemdBus(), timedateService());
+}
 
-    bool ok = false;
-    const QVariantMap props = getAllProperties(
-        systemdBus(), timedateService(), QString::fromLatin1(kTimedatePath),
-        QString::fromLatin1(kTimedateInterface), &ok);
-
-    QVariantMap result;
-    if (ok) {
-        QString tz = props.value(QStringLiteral("Timezone")).toString();
-        if (tz.isEmpty())
-            tz = readLocalTimezone();
-        result.insert(QStringLiteral("available"), true);
-        result.insert(QStringLiteral("timezone"), tz);
-        result.insert(QStringLiteral("ntp"), props.value(QStringLiteral("NTP")).toBool());
-        result.insert(QStringLiteral("ntpSynchronized"),
-                      props.value(QStringLiteral("NTPSynchronized")).toBool());
-        result.insert(QStringLiteral("canNtp"), props.value(QStringLiteral("CanNTP")).toBool());
-        return result;
-    }
-
-    result.insert(QStringLiteral("available"), false);
-    result.insert(QStringLiteral("timezone"), readLocalTimezone());
-    result.insert(QStringLiteral("ntp"), false);
-    result.insert(QStringLiteral("ntpSynchronized"), false);
-    result.insert(QStringLiteral("canNtp"), false);
-    return result;
+void SystemdBridge::refreshTimedate()
+{
+    ensureSubscribed();
+    const QDBusConnection::BusType busType = systemdBusType();
+    const QString service = timedateService();
+    m_async.run(
+        QStringLiteral("timedate"),
+        [busType, service]() {
+            LerpDBus::ScopedConnection scoped(busType, "lerp-systemd-timedate");
+            return queryTimedateOnBus(scoped.connection(), service);
+        },
+        [this](QVariantMap info) {
+            emit timedateReady(info);
+        });
 }
 
 QStringList SystemdBridge::parseTzDataZi(const QString &path)
@@ -747,26 +1014,29 @@ QStringList SystemdBridge::listTimezones() const
 {
     const QString override = qEnvironmentVariable("LERP_ZONEINFO_DIR");
     if (override.isEmpty()) {
-        QDBusConnection bus = systemdBus();
-        if (bus.isConnected()) {
-            QDBusMessage msg = QDBusMessage::createMethodCall(
-                timedateService(), QString::fromLatin1(kTimedatePath),
-                QString::fromLatin1(kTimedateInterface), QStringLiteral("ListTimezones"));
-            const QDBusMessage reply = bus.call(msg, QDBus::Block, kQueryTimeoutMs);
-            if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
-                const QStringList zones = variantToStringList(reply.arguments().at(0));
-                if (!zones.isEmpty())
-                    return zones;
-            }
-        }
+        const QDBusConnection bus = systemdBus();
+        return queryTimezones(&bus, timedateService(), override);
     }
+    return queryTimezones(nullptr, QString(), override);
+}
 
-    const QString zoneRoot = override.isEmpty() ? QStringLiteral("/usr/share/zoneinfo") : override;
-
-    QStringList zones = parseTzDataZi(zoneRoot + QStringLiteral("/tzdata.zi"));
-    if (!zones.isEmpty())
-        return zones;
-    return scanZoneinfoDir(zoneRoot);
+void SystemdBridge::refreshTimezones()
+{
+    const QDBusConnection::BusType busType = systemdBusType();
+    const QString service = timedateService();
+    const QString override = qEnvironmentVariable("LERP_ZONEINFO_DIR");
+    m_async.run(
+        QStringLiteral("timezones"),
+        [busType, service, override]() {
+            if (override.isEmpty()) {
+                LerpDBus::ScopedConnection scoped(busType, "lerp-systemd-timezones");
+                return queryTimezones(&scoped.connection(), service, override);
+            }
+            return queryTimezones(nullptr, service, override);
+        },
+        [this](QStringList timezones) {
+            emit timezonesReady(timezones);
+        });
 }
 
 void SystemdBridge::setTimezone(const QString &tz)
@@ -815,39 +1085,23 @@ void SystemdBridge::setNtp(bool enabled)
 QVariantMap SystemdBridge::hostnameInfo()
 {
     ensureSubscribed();
+    return queryHostnameOnBus(systemdBus(), hostnameService());
+}
 
-    bool ok = false;
-    const QVariantMap props = getAllProperties(
-        systemdBus(), hostnameService(), QString::fromLatin1(kHostnamePath),
-        QString::fromLatin1(kHostnameInterface), &ok);
-
-    QVariantMap result;
-    if (ok) {
-        QString hostname = props.value(QStringLiteral("Hostname")).toString();
-        QString staticName = props.value(QStringLiteral("StaticHostname")).toString();
-        const QString prettyName = props.value(QStringLiteral("PrettyHostname")).toString();
-        if (staticName.isEmpty())
-            staticName = hostname.isEmpty() ? readFallbackHostname() : hostname;
-        if (hostname.isEmpty())
-            hostname = staticName;
-
-        result.insert(QStringLiteral("available"), true);
-        result.insert(QStringLiteral("hostname"), hostname);
-        result.insert(QStringLiteral("staticHostname"), staticName);
-        result.insert(QStringLiteral("prettyHostname"), prettyName);
-        result.insert(QStringLiteral("chassis"), props.value(QStringLiteral("Chassis")).toString());
-        result.insert(QStringLiteral("iconName"), props.value(QStringLiteral("IconName")).toString());
-        return result;
-    }
-
-    const QString fallback = readFallbackHostname();
-    result.insert(QStringLiteral("available"), false);
-    result.insert(QStringLiteral("hostname"), fallback);
-    result.insert(QStringLiteral("staticHostname"), fallback);
-    result.insert(QStringLiteral("prettyHostname"), QString());
-    result.insert(QStringLiteral("chassis"), QString());
-    result.insert(QStringLiteral("iconName"), QString());
-    return result;
+void SystemdBridge::refreshHostname()
+{
+    ensureSubscribed();
+    const QDBusConnection::BusType busType = systemdBusType();
+    const QString service = hostnameService();
+    m_async.run(
+        QStringLiteral("hostname"),
+        [busType, service]() {
+            LerpDBus::ScopedConnection scoped(busType, "lerp-systemd-hostname");
+            return queryHostnameOnBus(scoped.connection(), service);
+        },
+        [this](QVariantMap info) {
+            emit hostnameReady(info);
+        });
 }
 
 void SystemdBridge::setHostname(const QString &staticName, const QString &prettyName)
@@ -934,55 +1188,25 @@ QVariantMap SystemdBridge::parseLocaleConf(const QString &path)
 QVariantMap SystemdBridge::localeStatus()
 {
     ensureSubscribed();
+    return queryLocaleOnBus(systemdBus(), localeService(),
+                            qEnvironmentVariable("LANG", QStringLiteral("C")));
+}
 
-    bool ok = false;
-    const QVariantMap props = getAllProperties(
-        systemdBus(), localeService(), QString::fromLatin1(kLocalePath),
-        QString::fromLatin1(kLocaleInterface), &ok);
-
-    QVariantMap result;
-    if (ok) {
-        const QStringList localeList = variantToStringList(props.value(QStringLiteral("Locale")));
-        QString lang = extractLangFromList(localeList);
-        QString source = QStringLiteral("locale1");
-        if (lang.isEmpty()) {
-            const QVariantMap conf = parseLocaleConf();
-            lang = conf.value(QStringLiteral("lang")).toString();
-            if (!lang.isEmpty())
-                source = QStringLiteral("locale.conf");
-        }
-        if (lang.isEmpty()) {
-            lang = qEnvironmentVariable("LANG", QStringLiteral("C"));
-            source = QStringLiteral("env");
-        }
-
-        result.insert(QStringLiteral("available"), true);
-        result.insert(QStringLiteral("lang"), lang);
-        result.insert(QStringLiteral("localeList"), localeList);
-        result.insert(QStringLiteral("vconsoleKeymap"),
-                      props.value(QStringLiteral("VConsoleKeymap")).toString());
-        result.insert(QStringLiteral("x11Layout"),
-                      props.value(QStringLiteral("X11Layout")).toString());
-        result.insert(QStringLiteral("source"), source);
-        return result;
-    }
-
-    const QVariantMap conf = parseLocaleConf();
-    QString lang = conf.value(QStringLiteral("lang")).toString();
-    QStringList localeList = conf.value(QStringLiteral("localeList")).toStringList();
-    QString source = QStringLiteral("locale.conf");
-    if (lang.isEmpty()) {
-        lang = qEnvironmentVariable("LANG", QStringLiteral("C"));
-        source = QStringLiteral("env");
-    }
-
-    result.insert(QStringLiteral("available"), false);
-    result.insert(QStringLiteral("lang"), lang);
-    result.insert(QStringLiteral("localeList"), localeList);
-    result.insert(QStringLiteral("vconsoleKeymap"), QString());
-    result.insert(QStringLiteral("x11Layout"), QString());
-    result.insert(QStringLiteral("source"), source);
-    return result;
+void SystemdBridge::refreshLocale()
+{
+    ensureSubscribed();
+    const QDBusConnection::BusType busType = systemdBusType();
+    const QString service = localeService();
+    const QString envLang = qEnvironmentVariable("LANG", QStringLiteral("C"));
+    m_async.run(
+        QStringLiteral("locale"),
+        [busType, service, envLang]() {
+            LerpDBus::ScopedConnection scoped(busType, "lerp-systemd-locale");
+            return queryLocaleOnBus(scoped.connection(), service, envLang);
+        },
+        [this](QVariantMap info) {
+            emit localeReady(info);
+        });
 }
 
 void SystemdBridge::setLocale(const QString &lang)
@@ -1013,111 +1237,26 @@ void SystemdBridge::setLocale(const QString &lang)
 
 // Systemd units and sharing summary (org.freedesktop.systemd1)
 
-bool SystemdBridge::isSystemdAvailable()
-{
-    bool ok = false;
-    const QVariant state = getProperty(
-        systemdBus(), systemdService(), QString::fromLatin1(kSystemdPath),
-        QString::fromLatin1(kSystemdManagerInterface), QStringLiteral("SystemState"), &ok);
-    if (!ok)
-        return false;
-    const QString s = state.toString();
-    return !s.isEmpty() && s != QLatin1String("offline");
-}
-
 QVariantMap SystemdBridge::unitStatus(const QString &unit)
 {
     ensureSubscribed();
+    return queryUnitStatusOnBus(systemdBus(), systemdService(), unit);
+}
 
-    QVariantMap result;
-    result.insert(QStringLiteral("exists"), false);
-    result.insert(QStringLiteral("installed"), false);
-    result.insert(QStringLiteral("enabled"), false);
-    result.insert(QStringLiteral("active"), false);
-    result.insert(QStringLiteral("activeState"), QString());
-    result.insert(QStringLiteral("subState"), QString());
-    result.insert(QStringLiteral("unitFileState"), QString());
-    result.insert(QStringLiteral("loadState"), QString());
-
-    const QString trimmed = unit.trimmed();
-    if (!isValidUnitName(trimmed))
-        return result;
-
-    QDBusConnection bus = systemdBus();
-    const QString svc = systemdService();
-    bool systemdReachable = false;
-
-    if (bus.isConnected()) {
-        QString unitFileState;
-        {
-            QDBusMessage msg = QDBusMessage::createMethodCall(
-                svc, QString::fromLatin1(kSystemdPath),
-                QString::fromLatin1(kSystemdManagerInterface),
-                QStringLiteral("GetUnitFileState"));
-            msg << trimmed;
-            const QDBusMessage reply = bus.call(msg, QDBus::Block, kQueryTimeoutMs);
-            if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
-                systemdReachable = true;
-                unitFileState = reply.arguments().at(0).toString();
-            } else if (reply.errorName() != QLatin1String("org.freedesktop.DBus.Error.ServiceUnknown")
-                       && reply.errorName() != QLatin1String("org.freedesktop.DBus.Error.NoReply")
-                       && reply.errorName() != QLatin1String("org.freedesktop.DBus.Error.NameHasNoOwner")) {
-                systemdReachable = true;
-            }
-        }
-
-        QString loadState;
-        QString activeState;
-        QString subState;
-        {
-            QDBusMessage msg = QDBusMessage::createMethodCall(
-                svc, QString::fromLatin1(kSystemdPath),
-                QString::fromLatin1(kSystemdManagerInterface), QStringLiteral("LoadUnit"));
-            msg << trimmed;
-            const QDBusMessage reply = bus.call(msg, QDBus::Block, kQueryTimeoutMs);
-            if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
-                systemdReachable = true;
-                const QString unitPath = reply.arguments().at(0).value<QDBusObjectPath>().path();
-                if (!unitPath.isEmpty()) {
-                    bool propsOk = false;
-                    const QVariantMap props = getAllProperties(
-                        bus, svc, unitPath, QString::fromLatin1(kSystemdUnitInterface), &propsOk);
-                    if (propsOk) {
-                        loadState = props.value(QStringLiteral("LoadState")).toString();
-                        activeState = props.value(QStringLiteral("ActiveState")).toString();
-                        subState = props.value(QStringLiteral("SubState")).toString();
-                        if (unitFileState.isEmpty())
-                            unitFileState = props.value(QStringLiteral("UnitFileState")).toString();
-                    }
-                }
-            }
-        }
-
-        if (systemdReachable) {
-            const bool installed = (loadState == QLatin1String("loaded"));
-            const bool exists = installed
-                || (!loadState.isEmpty() && loadState != QLatin1String("not-found"))
-                || !unitFileState.isEmpty();
-            const bool enabled = isEnabledFileState(unitFileState);
-            const bool active = activeState == QLatin1String("active")
-                || activeState == QLatin1String("reloading");
-
-            result.insert(QStringLiteral("exists"), exists);
-            result.insert(QStringLiteral("installed"), installed);
-            result.insert(QStringLiteral("enabled"), enabled);
-            result.insert(QStringLiteral("active"), active);
-            result.insert(QStringLiteral("activeState"), activeState);
-            result.insert(QStringLiteral("subState"), subState);
-            result.insert(QStringLiteral("unitFileState"), unitFileState);
-            result.insert(QStringLiteral("loadState"), loadState);
-            return result;
-        }
-    }
-
-    const bool onDisk = unitFileExistsOnDisk(trimmed);
-    result.insert(QStringLiteral("exists"), onDisk);
-    result.insert(QStringLiteral("installed"), onDisk);
-    return result;
+void SystemdBridge::refreshUnitStatus(const QString &unit)
+{
+    ensureSubscribed();
+    const QDBusConnection::BusType busType = systemdBusType();
+    const QString service = systemdService();
+    m_async.run(
+        QStringLiteral("unitStatus:") + unit,
+        [busType, service, unit]() {
+            LerpDBus::ScopedConnection scoped(busType, "lerp-systemd-unit");
+            return queryUnitStatusOnBus(scoped.connection(), service, unit);
+        },
+        [this, unit](QVariantMap status) {
+            emit unitStatusReady(unit, status);
+        });
 }
 
 void SystemdBridge::startOrStopUnit(const QString &unit, bool start, const QString &op)
@@ -1237,101 +1376,31 @@ void SystemdBridge::setUnitEnabled(const QString &unit, bool enabled, bool now)
         });
 }
 
-QVariantMap SystemdBridge::resolveServiceGroup(const QStringList &candidates, bool systemdOk)
-{
-    QVariantMap out;
-    out.insert(QStringLiteral("installed"), false);
-    out.insert(QStringLiteral("active"), false);
-    out.insert(QStringLiteral("enabled"), false);
-    out.insert(QStringLiteral("unit"), QString());
-    out.insert(QStringLiteral("activeState"), QString());
-    out.insert(QStringLiteral("subState"), QString());
-    out.insert(QStringLiteral("unitFileState"), QString());
-
-    for (const QString &candidate : candidates) {
-        if (systemdOk) {
-            const QVariantMap st = unitStatus(candidate);
-            if (st.value(QStringLiteral("installed")).toBool()) {
-                out.insert(QStringLiteral("installed"), true);
-                out.insert(QStringLiteral("active"), st.value(QStringLiteral("active")).toBool());
-                out.insert(QStringLiteral("enabled"), st.value(QStringLiteral("enabled")).toBool());
-                out.insert(QStringLiteral("unit"), candidate);
-                out.insert(QStringLiteral("activeState"),
-                           st.value(QStringLiteral("activeState")).toString());
-                out.insert(QStringLiteral("subState"),
-                           st.value(QStringLiteral("subState")).toString());
-                out.insert(QStringLiteral("unitFileState"),
-                           st.value(QStringLiteral("unitFileState")).toString());
-                return out;
-            }
-        } else if (unitFileExistsOnDisk(candidate)) {
-            out.insert(QStringLiteral("installed"), true);
-            out.insert(QStringLiteral("unit"), candidate);
-            return out;
-        }
-    }
-
-    return out;
-}
-
 QVariantMap SystemdBridge::sharingInfo()
 {
     ensureSubscribed();
+    return querySharingOnBus(systemdBus(), systemdService(), hostnameService(), currentUserName());
+}
 
-    const bool systemdOk = isSystemdAvailable();
-    const QVariantMap host = hostnameInfo();
-    QString staticHost = host.value(QStringLiteral("staticHostname")).toString();
-    if (staticHost.isEmpty())
-        staticHost = host.value(QStringLiteral("hostname")).toString();
-    if (staticHost.isEmpty())
-        staticHost = readFallbackHostname();
+void SystemdBridge::refreshSharing()
+{
+    ensureSubscribed();
+    const QDBusConnection::BusType busType = systemdBusType();
+    const QString systemdSvc = systemdService();
+    const QString hostnameSvc = hostnameService();
+    const QString user = currentUserName();
+    m_async.run(
+        QStringLiteral("sharing"),
+        [busType, systemdSvc, hostnameSvc, user]() {
+            LerpDBus::ScopedConnection scoped(busType, "lerp-systemd-sharing");
+            return querySharingOnBus(scoped.connection(), systemdSvc, hostnameSvc, user);
+        },
+        [this](QVariantMap info) {
+            emit sharingReady(info);
+        });
+}
 
-    QString prettyHost = host.value(QStringLiteral("prettyHostname")).toString();
-    if (prettyHost.isEmpty())
-        prettyHost = staticHost;
-
-    const QStringList ips = localIpv4Addresses();
-    const QString primaryIp = ips.isEmpty() ? QString() : ips.first();
-
-    const QVariantMap ssh =
-        resolveServiceGroup({QStringLiteral("sshd.service"), QStringLiteral("ssh.service")},
-                            systemdOk);
-    const QVariantMap rdp = resolveServiceGroup(
-        {QStringLiteral("xrdp.service"), QStringLiteral("gnome-remote-desktop.service"),
-         QStringLiteral("wayvnc.service")},
-        systemdOk);
-    const QVariantMap smb =
-        resolveServiceGroup({QStringLiteral("smb.service"), QStringLiteral("smbd.service")},
-                            systemdOk);
-    const QVariantMap mdns =
-        resolveServiceGroup({QStringLiteral("avahi-daemon.service")}, systemdOk);
-
-    QVariantMap result;
-    result.insert(QStringLiteral("systemdOk"), systemdOk);
-    result.insert(QStringLiteral("hostname"), staticHost);
-    result.insert(QStringLiteral("staticHostname"), staticHost);
-    result.insert(QStringLiteral("pretty"), prettyHost);
-    result.insert(QStringLiteral("prettyHostname"), prettyHost);
-    result.insert(QStringLiteral("user"), currentUserName());
-    result.insert(QStringLiteral("ip"), primaryIp);
-    result.insert(QStringLiteral("localIps"), ips);
-
-    auto insertService = [&result](const QString &prefix, const QVariantMap &svc) {
-        result.insert(prefix, svc);
-        result.insert(prefix + QStringLiteral("Installed"),
-                      svc.value(QStringLiteral("installed")).toBool());
-        result.insert(prefix + QStringLiteral("Active"),
-                      svc.value(QStringLiteral("active")).toBool());
-        result.insert(prefix + QStringLiteral("Enabled"),
-                      svc.value(QStringLiteral("enabled")).toBool());
-        result.insert(prefix + QStringLiteral("Unit"),
-                      svc.value(QStringLiteral("unit")).toString());
-    };
-
-    insertService(QStringLiteral("ssh"), ssh);
-    insertService(QStringLiteral("rdp"), rdp);
-    insertService(QStringLiteral("smb"), smb);
-    insertService(QStringLiteral("mdns"), mdns);
-
-    return result;
+void SystemdBridge::cancelPending()
+{
+    m_async.cancelAll();
 }

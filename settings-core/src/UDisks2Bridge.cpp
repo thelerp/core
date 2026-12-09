@@ -1,5 +1,6 @@
 #include "UDisks2Bridge.h"
 #include "DBusHelpers.h"
+#include "PosixHelpers.h"
 
 #include <QByteArray>
 #include <QDBusArgument>
@@ -8,8 +9,6 @@
 #include <QDBusMessage>
 #include <QDBusMetaType>
 #include <QDBusObjectPath>
-#include <QDBusPendingCall>
-#include <QDBusPendingCallWatcher>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -45,9 +44,6 @@ constexpr int kQueryTimeoutMs = 2000;
 constexpr int kInteractiveTimeoutMs = 120000;
 constexpr int kMaxWalkDepth = 128;
 
-constexpr auto kDBusService = "org.freedesktop.DBus";
-constexpr auto kDBusPath = "/org/freedesktop/DBus";
-constexpr auto kDBusInterface = "org.freedesktop.DBus";
 constexpr auto kPropsInterface = "org.freedesktop.DBus.Properties";
 constexpr auto kObjectManagerInterface = "org.freedesktop.DBus.ObjectManager";
 
@@ -71,11 +67,18 @@ void ensureMetaTypesRegistered()
     });
 }
 
-QDBusConnection udisksBus()
+QDBusConnection::BusType udisksBusType()
 {
     if (qEnvironmentVariable("LERP_UDISKS_BUS") == QLatin1String("session"))
-        return QDBusConnection::sessionBus();
-    return QDBusConnection::systemBus();
+        return QDBusConnection::SessionBus;
+    return QDBusConnection::SystemBus;
+}
+
+QDBusConnection udisksBus()
+{
+    return udisksBusType() == QDBusConnection::SessionBus
+        ? QDBusConnection::sessionBus()
+        : QDBusConnection::systemBus();
 }
 
 QString udisksServiceName()
@@ -362,6 +365,221 @@ QVariantMap computeDiskSummary()
     };
 }
 
+QVariantList queryVolumesOnBus(const QDBusConnection &conn, const QString &service)
+{
+    ensureMetaTypesRegistered();
+    QVariantList out;
+    if (!conn.isConnected())
+        return out;
+
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        service, QString::fromLatin1(kUDisksRootPath),
+        QString::fromLatin1(kObjectManagerInterface), QStringLiteral("GetManagedObjects"));
+    const QDBusMessage reply = conn.call(msg, QDBus::Block, kQueryTimeoutMs);
+    if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty())
+        return out;
+
+    const UDisksManagedObjectsMap objects = demarshalManagedObjects(reply.arguments().at(0));
+
+    QHash<QString, QVariantMap> drives;
+    QHash<QString, QVariantMap> blocks;
+    QHash<QString, QString> cleartextToBacking;
+    for (auto it = objects.cbegin(); it != objects.cend(); ++it) {
+        const QString path = it.key().path();
+        const UDisksInterfaceMap &ifaces = it.value();
+        if (ifaces.contains(QString::fromLatin1(kUDisksDriveInterface)))
+            drives.insert(path, ifaces.value(QString::fromLatin1(kUDisksDriveInterface)));
+        if (ifaces.contains(QString::fromLatin1(kUDisksBlockInterface)))
+            blocks.insert(path, ifaces.value(QString::fromLatin1(kUDisksBlockInterface)));
+        if (ifaces.contains(QString::fromLatin1(kUDisksEncryptedInterface))) {
+            const QString clearPath = extractObjectPath(
+                ifaces.value(QString::fromLatin1(kUDisksEncryptedInterface))
+                    .value(QStringLiteral("CleartextDevice")));
+            if (!clearPath.isEmpty())
+                cleartextToBacking.insert(clearPath, path);
+        }
+    }
+
+    const QString blockPrefix = QString::fromLatin1(kUDisksBlockPrefix);
+
+    for (auto it = objects.cbegin(); it != objects.cend(); ++it) {
+        const QString objPath = it.key().path();
+        if (!objPath.startsWith(blockPrefix))
+            continue;
+
+        const UDisksInterfaceMap &ifaces = it.value();
+        if (!ifaces.contains(QString::fromLatin1(kUDisksBlockInterface)))
+            continue;
+
+        const bool hasFs = ifaces.contains(QString::fromLatin1(kUDisksFilesystemInterface));
+        const bool hasEnc = ifaces.contains(QString::fromLatin1(kUDisksEncryptedInterface));
+        if (!hasFs && !hasEnc)
+            continue;
+
+        const QVariantMap blockProps = ifaces.value(QString::fromLatin1(kUDisksBlockInterface));
+        if (blockProps.value(QStringLiteral("HintIgnore")).toBool())
+            continue;
+
+        const QVariantMap fsProps = hasFs
+            ? ifaces.value(QString::fromLatin1(kUDisksFilesystemInterface))
+            : QVariantMap{};
+        const QVariantMap encProps = hasEnc
+            ? ifaces.value(QString::fromLatin1(kUDisksEncryptedInterface))
+            : QVariantMap{};
+        const QVariantMap partProps = ifaces.value(QString::fromLatin1(kUDisksPartitionInterface));
+
+        const QString cleartextPath = hasEnc
+            ? extractObjectPath(encProps.value(QStringLiteral("CleartextDevice")))
+            : QString();
+        if (hasEnc && !cleartextPath.isEmpty()) {
+            const auto clearIt = objects.constFind(QDBusObjectPath(cleartextPath));
+            if (clearIt != objects.cend()
+                && clearIt->contains(QString::fromLatin1(kUDisksBlockInterface))
+                && (clearIt->contains(QString::fromLatin1(kUDisksFilesystemInterface))
+                    || clearIt->contains(QString::fromLatin1(kUDisksEncryptedInterface)))) {
+                continue;
+            }
+        }
+
+        const bool hasLoop = ifaces.contains(QString::fromLatin1(kUDisksLoopInterface));
+        const QString fsType = blockProps.value(QStringLiteral("IdType")).toString();
+        const bool readOnly = blockProps.value(QStringLiteral("ReadOnly")).toBool();
+        if (hasLoop) {
+            if (fsType.compare(QLatin1String("squashfs"), Qt::CaseInsensitive) == 0)
+                continue;
+            const QVariantMap loopProps = ifaces.value(QString::fromLatin1(kUDisksLoopInterface));
+            const QString backingFile = decodeCStringBytes(
+                extractByteArray(loopProps.value(QStringLiteral("BackingFile"))));
+            if (readOnly
+                && (backingFile.endsWith(QLatin1String(".snap"), Qt::CaseInsensitive)
+                    || backingFile.endsWith(QLatin1String(".appimage"), Qt::CaseInsensitive)
+                    || backingFile.startsWith(QLatin1String("/var/lib/snapd/")))) {
+                continue;
+            }
+        }
+
+        const QString preferredDev = decodeCStringBytes(
+            extractByteArray(blockProps.value(QStringLiteral("PreferredDevice"))));
+        const QString rawDev = decodeCStringBytes(
+            extractByteArray(blockProps.value(QStringLiteral("Device"))));
+        const QString resolvedDev = !preferredDev.isEmpty() ? preferredDev : rawDev;
+        const QString devPath = !resolvedDev.isEmpty() ? resolvedDev : objPath;
+        const QString rawDevPath = !rawDev.isEmpty() ? rawDev : resolvedDev;
+        const QString name = !resolvedDev.isEmpty()
+            ? QFileInfo(resolvedDev).fileName()
+            : objPath.mid(blockPrefix.size());
+
+        QString cryptoBackingPath = extractObjectPath(
+            blockProps.value(QStringLiteral("CryptoBackingDevice")));
+        if (cryptoBackingPath.isEmpty())
+            cryptoBackingPath = cleartextToBacking.value(objPath);
+
+        bool backingHintIgnore = false;
+        QString drivePath = extractObjectPath(blockProps.value(QStringLiteral("Drive")));
+
+        QString cursor = cryptoBackingPath;
+        for (int depth = 0; !cursor.isEmpty() && depth < 4; ++depth) {
+            const QVariantMap backing = blocks.value(cursor);
+            if (backing.isEmpty())
+                break;
+            if (backing.value(QStringLiteral("HintIgnore")).toBool())
+                backingHintIgnore = true;
+            if (drivePath.isEmpty())
+                drivePath = extractObjectPath(backing.value(QStringLiteral("Drive")));
+            QString next = extractObjectPath(backing.value(QStringLiteral("CryptoBackingDevice")));
+            if (next.isEmpty())
+                next = cleartextToBacking.value(cursor);
+            cursor = next;
+        }
+        if (backingHintIgnore)
+            continue;
+
+        const QVariantMap driveProps = !drivePath.isEmpty() ? drives.value(drivePath) : QVariantMap{};
+        const QString bus = driveProps.value(QStringLiteral("ConnectionBus")).toString();
+        const bool removable = driveProps.value(QStringLiteral("Removable")).toBool()
+            || driveProps.value(QStringLiteral("MediaRemovable")).toBool();
+        const bool usb = bus.compare(QLatin1String("usb"), Qt::CaseInsensitive) == 0;
+        const bool ejectable = driveProps.value(QStringLiteral("Ejectable")).toBool();
+        const bool canPowerOff = driveProps.value(QStringLiteral("CanPowerOff")).toBool();
+        const bool optical = driveProps.value(QStringLiteral("Optical")).toBool();
+        const bool mediaAvailable = driveProps.value(QStringLiteral("MediaAvailable")).toBool();
+        const bool opticalBlank = driveProps.value(QStringLiteral("OpticalBlank")).toBool();
+        const QString model = driveProps.value(QStringLiteral("Model")).toString().trimmed();
+        const QString vendor = driveProps.value(QStringLiteral("Vendor")).toString().trimmed();
+
+        const QStringList mountPoints = hasFs
+            ? extractMountPoints(fsProps.value(QStringLiteral("MountPoints")))
+            : QStringList{};
+        const QString mountPoint = mountPoints.isEmpty() ? QString() : mountPoints.first();
+        const bool mounted = !mountPoint.isEmpty();
+
+        const QString idUsage = blockProps.value(QStringLiteral("IdUsage")).toString();
+        const QString uuid = blockProps.value(QStringLiteral("IdUUID")).toString();
+        const qint64 size = static_cast<qint64>(blockProps.value(QStringLiteral("Size")).toULongLong());
+        const bool system = blockProps.value(QStringLiteral("HintSystem")).toBool();
+        const bool hintAuto = blockProps.value(QStringLiteral("HintAuto")).toBool();
+
+        QString label = blockProps.value(QStringLiteral("IdLabel")).toString();
+        if (label.isEmpty())
+            label = blockProps.value(QStringLiteral("HintName")).toString();
+        if (label.isEmpty())
+            label = partProps.value(QStringLiteral("Name")).toString();
+
+        const bool isCryptoContainer = hasEnc
+            || idUsage == QLatin1String("crypto")
+            || fsType == QLatin1String("crypto_LUKS");
+        const bool encrypted = isCryptoContainer || !cryptoBackingPath.isEmpty();
+        const bool locked = isCryptoContainer && cleartextPath.isEmpty();
+
+        out.append(QVariantMap{
+            {QStringLiteral("objectPath"), objPath},
+            {QStringLiteral("devPath"), devPath},
+            {QStringLiteral("rawDevPath"), rawDevPath},
+            {QStringLiteral("name"), name},
+            {QStringLiteral("label"), label},
+            {QStringLiteral("mountPoint"), mountPoint},
+            {QStringLiteral("mountPoints"), mountPoints},
+            {QStringLiteral("size"), size},
+            {QStringLiteral("fsType"), fsType},
+            {QStringLiteral("uuid"), uuid},
+            {QStringLiteral("removable"), removable},
+            {QStringLiteral("usb"), usb},
+            {QStringLiteral("ejectable"), ejectable},
+            {QStringLiteral("canPowerOff"), canPowerOff},
+            {QStringLiteral("drivePath"), drivePath},
+            {QStringLiteral("encrypted"), encrypted},
+            {QStringLiteral("locked"), locked},
+            {QStringLiteral("cleartextPath"), cleartextPath},
+            {QStringLiteral("cryptoBackingPath"), cryptoBackingPath},
+            {QStringLiteral("hasFilesystem"), hasFs},
+            {QStringLiteral("mounted"), mounted},
+            {QStringLiteral("readOnly"), readOnly},
+            {QStringLiteral("system"), system},
+            {QStringLiteral("hintAuto"), hintAuto},
+            {QStringLiteral("loop"), hasLoop},
+            {QStringLiteral("optical"), optical},
+            {QStringLiteral("mediaAvailable"), mediaAvailable},
+            {QStringLiteral("opticalBlank"), opticalBlank},
+            {QStringLiteral("bus"), bus},
+            {QStringLiteral("model"), model},
+            {QStringLiteral("vendor"), vendor},
+        });
+    }
+
+    std::sort(out.begin(), out.end(), [](const QVariant &a, const QVariant &b) {
+        const QVariantMap ma = a.toMap();
+        const QVariantMap mb = b.toMap();
+        const QString da = ma.value(QStringLiteral("devPath")).toString();
+        const QString db = mb.value(QStringLiteral("devPath")).toString();
+        if (da != db)
+            return da < db;
+        return ma.value(QStringLiteral("objectPath")).toString()
+            < mb.value(QStringLiteral("objectPath")).toString();
+    });
+
+    return out;
+}
+
 } // namespace
 
 UDisks2Bridge::UDisks2Bridge(QObject *parent)
@@ -371,6 +589,7 @@ UDisks2Bridge::UDisks2Bridge(QObject *parent)
 
 UDisks2Bridge::~UDisks2Bridge()
 {
+    m_async.cancelAll();
     stopBreakdownThread();
 }
 
@@ -388,26 +607,7 @@ bool UDisks2Bridge::available() const
 {
     if (!m_availableChecked) {
         m_availableChecked = true;
-        QDBusConnection conn = udisksBus();
-        if (conn.isConnected()) {
-            const QString service = udisksServiceName();
-            QDBusMessage msg = QDBusMessage::createMethodCall(
-                QString::fromLatin1(kDBusService), QString::fromLatin1(kDBusPath),
-                QString::fromLatin1(kDBusInterface), QStringLiteral("NameHasOwner"));
-            msg << service;
-            const QDBusMessage reply = conn.call(msg, QDBus::Block, 1000);
-            if (reply.type() == QDBusMessage::ReplyMessage)
-                m_available = reply.arguments().value(0).toBool();
-
-            if (!m_available) {
-                QDBusMessage actMsg = QDBusMessage::createMethodCall(
-                    QString::fromLatin1(kDBusService), QString::fromLatin1(kDBusPath),
-                    QString::fromLatin1(kDBusInterface), QStringLiteral("ListActivatableNames"));
-                const QDBusMessage actReply = conn.call(actMsg, QDBus::Block, 1000);
-                if (actReply.type() == QDBusMessage::ReplyMessage && !actReply.arguments().isEmpty())
-                    m_available = actReply.arguments().at(0).toStringList().contains(service);
-            }
-        }
+        m_available = LerpDBus::isServiceKnown(udisksBus(), udisksServiceName());
     }
     return m_available;
 }
@@ -676,217 +876,31 @@ qint64 UDisks2Bridge::directorySizeBytes(const QString &path,
 QVariantList UDisks2Bridge::volumes()
 {
     ensureSubscribed();
-    QVariantList out;
-
-    QDBusConnection conn = udisksBus();
-    if (!conn.isConnected())
-        return out;
-
-    QDBusMessage msg = QDBusMessage::createMethodCall(
-        udisksServiceName(), QString::fromLatin1(kUDisksRootPath),
-        QString::fromLatin1(kObjectManagerInterface), QStringLiteral("GetManagedObjects"));
-    const QDBusMessage reply = conn.call(msg, QDBus::Block, kQueryTimeoutMs);
-    if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty())
-        return out;
-
-    const UDisksManagedObjectsMap objects = demarshalManagedObjects(reply.arguments().at(0));
-
-    QHash<QString, QVariantMap> drives;
-    QHash<QString, QVariantMap> blocks;
-    QHash<QString, QString> cleartextToBacking;
-    for (auto it = objects.cbegin(); it != objects.cend(); ++it) {
-        const QString path = it.key().path();
-        const UDisksInterfaceMap &ifaces = it.value();
-        if (ifaces.contains(QString::fromLatin1(kUDisksDriveInterface)))
-            drives.insert(path, ifaces.value(QString::fromLatin1(kUDisksDriveInterface)));
-        if (ifaces.contains(QString::fromLatin1(kUDisksBlockInterface)))
-            blocks.insert(path, ifaces.value(QString::fromLatin1(kUDisksBlockInterface)));
-        if (ifaces.contains(QString::fromLatin1(kUDisksEncryptedInterface))) {
-            const QString clearPath = extractObjectPath(
-                ifaces.value(QString::fromLatin1(kUDisksEncryptedInterface))
-                    .value(QStringLiteral("CleartextDevice")));
-            if (!clearPath.isEmpty())
-                cleartextToBacking.insert(clearPath, path);
-        }
-    }
-
-    const QString blockPrefix = QString::fromLatin1(kUDisksBlockPrefix);
-
-    for (auto it = objects.cbegin(); it != objects.cend(); ++it) {
-        const QString objPath = it.key().path();
-        if (!objPath.startsWith(blockPrefix))
-            continue;
-
-        const UDisksInterfaceMap &ifaces = it.value();
-        if (!ifaces.contains(QString::fromLatin1(kUDisksBlockInterface)))
-            continue;
-
-        const bool hasFs = ifaces.contains(QString::fromLatin1(kUDisksFilesystemInterface));
-        const bool hasEnc = ifaces.contains(QString::fromLatin1(kUDisksEncryptedInterface));
-        if (!hasFs && !hasEnc)
-            continue;
-
-        const QVariantMap blockProps = ifaces.value(QString::fromLatin1(kUDisksBlockInterface));
-        if (blockProps.value(QStringLiteral("HintIgnore")).toBool())
-            continue;
-
-        const QVariantMap fsProps = hasFs
-            ? ifaces.value(QString::fromLatin1(kUDisksFilesystemInterface))
-            : QVariantMap{};
-        const QVariantMap encProps = hasEnc
-            ? ifaces.value(QString::fromLatin1(kUDisksEncryptedInterface))
-            : QVariantMap{};
-        const QVariantMap partProps = ifaces.value(QString::fromLatin1(kUDisksPartitionInterface));
-
-        const QString cleartextPath = hasEnc
-            ? extractObjectPath(encProps.value(QStringLiteral("CleartextDevice")))
-            : QString();
-        if (hasEnc && !cleartextPath.isEmpty()) {
-            const auto clearIt = objects.constFind(QDBusObjectPath(cleartextPath));
-            if (clearIt != objects.cend()
-                && clearIt->contains(QString::fromLatin1(kUDisksBlockInterface))
-                && (clearIt->contains(QString::fromLatin1(kUDisksFilesystemInterface))
-                    || clearIt->contains(QString::fromLatin1(kUDisksEncryptedInterface)))) {
-                continue;
-            }
-        }
-
-        const bool hasLoop = ifaces.contains(QString::fromLatin1(kUDisksLoopInterface));
-        const QString fsType = blockProps.value(QStringLiteral("IdType")).toString();
-        const bool readOnly = blockProps.value(QStringLiteral("ReadOnly")).toBool();
-        if (hasLoop) {
-            if (fsType.compare(QLatin1String("squashfs"), Qt::CaseInsensitive) == 0)
-                continue;
-            const QVariantMap loopProps = ifaces.value(QString::fromLatin1(kUDisksLoopInterface));
-            const QString backingFile = decodeCStringBytes(
-                extractByteArray(loopProps.value(QStringLiteral("BackingFile"))));
-            if (readOnly
-                && (backingFile.endsWith(QLatin1String(".snap"), Qt::CaseInsensitive)
-                    || backingFile.endsWith(QLatin1String(".appimage"), Qt::CaseInsensitive)
-                    || backingFile.startsWith(QLatin1String("/var/lib/snapd/")))) {
-                continue;
-            }
-        }
-
-        const QString preferredDev = decodeCStringBytes(
-            extractByteArray(blockProps.value(QStringLiteral("PreferredDevice"))));
-        const QString rawDev = decodeCStringBytes(
-            extractByteArray(blockProps.value(QStringLiteral("Device"))));
-        const QString devPath = !preferredDev.isEmpty() ? preferredDev : rawDev;
-        const QString rawDevPath = !rawDev.isEmpty() ? rawDev : devPath;
-        const QString name = !devPath.isEmpty()
-            ? QFileInfo(devPath).fileName()
-            : objPath.mid(blockPrefix.size());
-
-        QString cryptoBackingPath = extractObjectPath(
-            blockProps.value(QStringLiteral("CryptoBackingDevice")));
-        if (cryptoBackingPath.isEmpty())
-            cryptoBackingPath = cleartextToBacking.value(objPath);
-
-        bool backingHintIgnore = false;
-        QString drivePath = extractObjectPath(blockProps.value(QStringLiteral("Drive")));
-
-        QString cursor = cryptoBackingPath;
-        for (int depth = 0; !cursor.isEmpty() && depth < 4; ++depth) {
-            const QVariantMap backing = blocks.value(cursor);
-            if (backing.isEmpty())
-                break;
-            if (backing.value(QStringLiteral("HintIgnore")).toBool())
-                backingHintIgnore = true;
-            if (drivePath.isEmpty())
-                drivePath = extractObjectPath(backing.value(QStringLiteral("Drive")));
-            QString next = extractObjectPath(backing.value(QStringLiteral("CryptoBackingDevice")));
-            if (next.isEmpty())
-                next = cleartextToBacking.value(cursor);
-            cursor = next;
-        }
-        if (backingHintIgnore)
-            continue;
-
-        const QVariantMap driveProps = !drivePath.isEmpty() ? drives.value(drivePath) : QVariantMap{};
-        const QString bus = driveProps.value(QStringLiteral("ConnectionBus")).toString();
-        const bool removable = driveProps.value(QStringLiteral("Removable")).toBool()
-            || driveProps.value(QStringLiteral("MediaRemovable")).toBool();
-        const bool usb = bus.compare(QLatin1String("usb"), Qt::CaseInsensitive) == 0;
-        const bool ejectable = driveProps.value(QStringLiteral("Ejectable")).toBool();
-        const bool canPowerOff = driveProps.value(QStringLiteral("CanPowerOff")).toBool();
-        const bool optical = driveProps.value(QStringLiteral("Optical")).toBool();
-        const bool mediaAvailable = driveProps.value(QStringLiteral("MediaAvailable")).toBool();
-        const bool opticalBlank = driveProps.value(QStringLiteral("OpticalBlank")).toBool();
-        const QString model = driveProps.value(QStringLiteral("Model")).toString().trimmed();
-        const QString vendor = driveProps.value(QStringLiteral("Vendor")).toString().trimmed();
-
-        const QStringList mountPoints = hasFs
-            ? extractMountPoints(fsProps.value(QStringLiteral("MountPoints")))
-            : QStringList{};
-        const QString mountPoint = mountPoints.isEmpty() ? QString() : mountPoints.first();
-        const bool mounted = !mountPoint.isEmpty();
-
-        const QString idUsage = blockProps.value(QStringLiteral("IdUsage")).toString();
-        const QString uuid = blockProps.value(QStringLiteral("IdUUID")).toString();
-        const qint64 size = static_cast<qint64>(blockProps.value(QStringLiteral("Size")).toULongLong());
-        const bool system = blockProps.value(QStringLiteral("HintSystem")).toBool();
-        const bool hintAuto = blockProps.value(QStringLiteral("HintAuto")).toBool();
-
-        QString label = blockProps.value(QStringLiteral("IdLabel")).toString();
-        if (label.isEmpty())
-            label = blockProps.value(QStringLiteral("HintName")).toString();
-        if (label.isEmpty())
-            label = partProps.value(QStringLiteral("Name")).toString();
-
-        const bool isCryptoContainer = hasEnc
-            || idUsage == QLatin1String("crypto")
-            || fsType == QLatin1String("crypto_LUKS");
-        const bool encrypted = isCryptoContainer || !cryptoBackingPath.isEmpty();
-        const bool locked = isCryptoContainer && cleartextPath.isEmpty();
-
-        out.append(QVariantMap{
-            {QStringLiteral("objectPath"), objPath},
-            {QStringLiteral("devPath"), devPath},
-            {QStringLiteral("rawDevPath"), rawDevPath},
-            {QStringLiteral("name"), name},
-            {QStringLiteral("label"), label},
-            {QStringLiteral("mountPoint"), mountPoint},
-            {QStringLiteral("mountPoints"), mountPoints},
-            {QStringLiteral("size"), size},
-            {QStringLiteral("fsType"), fsType},
-            {QStringLiteral("uuid"), uuid},
-            {QStringLiteral("removable"), removable},
-            {QStringLiteral("usb"), usb},
-            {QStringLiteral("ejectable"), ejectable},
-            {QStringLiteral("canPowerOff"), canPowerOff},
-            {QStringLiteral("drivePath"), drivePath},
-            {QStringLiteral("encrypted"), encrypted},
-            {QStringLiteral("locked"), locked},
-            {QStringLiteral("cleartextPath"), cleartextPath},
-            {QStringLiteral("cryptoBackingPath"), cryptoBackingPath},
-            {QStringLiteral("hasFilesystem"), hasFs},
-            {QStringLiteral("mounted"), mounted},
-            {QStringLiteral("readOnly"), readOnly},
-            {QStringLiteral("system"), system},
-            {QStringLiteral("hintAuto"), hintAuto},
-            {QStringLiteral("loop"), hasLoop},
-            {QStringLiteral("optical"), optical},
-            {QStringLiteral("mediaAvailable"), mediaAvailable},
-            {QStringLiteral("opticalBlank"), opticalBlank},
-            {QStringLiteral("bus"), bus},
-            {QStringLiteral("model"), model},
-            {QStringLiteral("vendor"), vendor},
-        });
-    }
-
-    std::sort(out.begin(), out.end(), [](const QVariant &a, const QVariant &b) {
-        const QVariantMap ma = a.toMap();
-        const QVariantMap mb = b.toMap();
-        const QString da = ma.value(QStringLiteral("devPath")).toString();
-        const QString db = mb.value(QStringLiteral("devPath")).toString();
-        if (da != db)
-            return da < db;
-        return ma.value(QStringLiteral("objectPath")).toString()
-            < mb.value(QStringLiteral("objectPath")).toString();
-    });
-
+    const QVariantList out = queryVolumesOnBus(udisksBus(), udisksServiceName());
+    m_volumesModel->update(out);
     return out;
+}
+
+void UDisks2Bridge::refreshVolumes()
+{
+    ensureSubscribed();
+    const QDBusConnection::BusType busType = udisksBusType();
+    const QString service = udisksServiceName();
+    m_async.run(
+        QStringLiteral("volumes"),
+        [busType, service]() {
+            LerpDBus::ScopedConnection scoped(busType, "lerp-udisks2-async");
+            return queryVolumesOnBus(scoped.connection(), service);
+        },
+        [this](QVariantList result) {
+            m_volumesModel->update(result);
+            emit volumesReady(result);
+        });
+}
+
+void UDisks2Bridge::cancelPending()
+{
+    m_async.cancelAll();
 }
 
 void UDisks2Bridge::mount(const QString &objectPath, const QVariantMap &options)
@@ -902,34 +916,22 @@ void UDisks2Bridge::mount(const QString &objectPath, const QVariantMap &options)
         dbusOpts.insert(QStringLiteral("options"), QStringLiteral("ro"));
 
     ensureSubscribed();
-    QDBusConnection conn = udisksBus();
-    if (!conn.isConnected()) {
-        emit operationFinished(op, objectPath, false, QStringLiteral("D-Bus is not connected."));
-        return;
-    }
-
-    QDBusMessage msg = QDBusMessage::createMethodCall(
-        udisksServiceName(), objectPath,
-        QString::fromLatin1(kUDisksFilesystemInterface), QStringLiteral("Mount"));
-    msg.setInteractiveAuthorizationAllowed(true);
-    msg << dbusOpts;
-
-    auto *watcher = new QDBusPendingCallWatcher(conn.asyncCall(msg, kInteractiveTimeoutMs), this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this,
-            [this, op, objectPath](QDBusPendingCallWatcher *w) {
-                w->deleteLater();
-                const QDBusMessage reply = w->reply();
-                if (reply.type() == QDBusMessage::ReplyMessage) {
-                    const QString mountPoint = reply.arguments().value(0).toString();
-                    emit mounted(objectPath, mountPoint);
-                    emit operationFinished(op, objectPath, true, QString());
-                    emit volumesChanged();
-                } else {
-                    emit operationFinished(
-                        op, objectPath, false,
-                        formatUDisksError(QDBusError(reply), QStringLiteral("Failed to mount volume.")));
-                }
-            });
+    LerpDBus::callAsyncInteractive(
+        this, udisksBus(), udisksServiceName(), objectPath,
+        QString::fromLatin1(kUDisksFilesystemInterface), QStringLiteral("Mount"),
+        {dbusOpts},
+        [this, op, objectPath](const QDBusMessage &reply) {
+            const QString mountPoint = reply.arguments().value(0).toString();
+            emit mounted(objectPath, mountPoint);
+            emit operationFinished(op, objectPath, true, QString());
+            emit volumesChanged();
+        },
+        [this, op, objectPath](const QDBusError &err) {
+            emit operationFinished(
+                op, objectPath, false,
+                formatUDisksError(err, QStringLiteral("Failed to mount volume.")));
+        },
+        kInteractiveTimeoutMs);
 }
 
 void UDisks2Bridge::unmount(const QString &objectPath, bool force)
@@ -940,37 +942,25 @@ void UDisks2Bridge::unmount(const QString &objectPath, bool force)
         return;
     }
 
-    ensureSubscribed();
-    QDBusConnection conn = udisksBus();
-    if (!conn.isConnected()) {
-        emit operationFinished(op, objectPath, false, QStringLiteral("D-Bus is not connected."));
-        return;
-    }
-
     QVariantMap dbusOpts;
     if (force)
         dbusOpts.insert(QStringLiteral("force"), true);
 
-    QDBusMessage msg = QDBusMessage::createMethodCall(
-        udisksServiceName(), objectPath,
-        QString::fromLatin1(kUDisksFilesystemInterface), QStringLiteral("Unmount"));
-    msg.setInteractiveAuthorizationAllowed(true);
-    msg << dbusOpts;
-
-    auto *watcher = new QDBusPendingCallWatcher(conn.asyncCall(msg, kInteractiveTimeoutMs), this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this,
-            [this, op, objectPath](QDBusPendingCallWatcher *w) {
-                w->deleteLater();
-                const QDBusMessage reply = w->reply();
-                if (reply.type() == QDBusMessage::ReplyMessage) {
-                    emit operationFinished(op, objectPath, true, QString());
-                    emit volumesChanged();
-                } else {
-                    emit operationFinished(
-                        op, objectPath, false,
-                        formatUDisksError(QDBusError(reply), QStringLiteral("Failed to unmount volume.")));
-                }
-            });
+    ensureSubscribed();
+    LerpDBus::callAsyncInteractive(
+        this, udisksBus(), udisksServiceName(), objectPath,
+        QString::fromLatin1(kUDisksFilesystemInterface), QStringLiteral("Unmount"),
+        {dbusOpts},
+        [this, op, objectPath](const QDBusMessage &) {
+            emit operationFinished(op, objectPath, true, QString());
+            emit volumesChanged();
+        },
+        [this, op, objectPath](const QDBusError &err) {
+            emit operationFinished(
+                op, objectPath, false,
+                formatUDisksError(err, QStringLiteral("Failed to unmount volume.")));
+        },
+        kInteractiveTimeoutMs);
 }
 
 void UDisks2Bridge::unlock(const QString &objectPath, const QString &passphrase)
@@ -990,34 +980,22 @@ void UDisks2Bridge::unlock(const QString &objectPath, const QString &passphrase)
     }
 
     ensureSubscribed();
-    QDBusConnection conn = udisksBus();
-    if (!conn.isConnected()) {
-        emit operationFinished(op, objectPath, false, QStringLiteral("D-Bus is not connected."));
-        return;
-    }
-
-    QDBusMessage msg = QDBusMessage::createMethodCall(
-        udisksServiceName(), objectPath,
-        QString::fromLatin1(kUDisksEncryptedInterface), QStringLiteral("Unlock"));
-    msg.setInteractiveAuthorizationAllowed(true);
-    msg << passphrase << QVariantMap{};
-
-    auto *watcher = new QDBusPendingCallWatcher(conn.asyncCall(msg, kInteractiveTimeoutMs), this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this,
-            [this, op, objectPath](QDBusPendingCallWatcher *w) {
-                w->deleteLater();
-                const QDBusMessage reply = w->reply();
-                if (reply.type() == QDBusMessage::ReplyMessage) {
-                    const QString cleartext = extractObjectPath(reply.arguments().value(0));
-                    emit unlocked(objectPath, cleartext);
-                    emit operationFinished(op, objectPath, true, QString());
-                    emit volumesChanged();
-                } else {
-                    emit operationFinished(
-                        op, objectPath, false,
-                        formatUDisksError(QDBusError(reply), QStringLiteral("Failed to unlock volume.")));
-                }
-            });
+    LerpDBus::callAsyncInteractive(
+        this, udisksBus(), udisksServiceName(), objectPath,
+        QString::fromLatin1(kUDisksEncryptedInterface), QStringLiteral("Unlock"),
+        {passphrase, QVariantMap{}},
+        [this, op, objectPath](const QDBusMessage &reply) {
+            const QString cleartext = extractObjectPath(reply.arguments().value(0));
+            emit unlocked(objectPath, cleartext);
+            emit operationFinished(op, objectPath, true, QString());
+            emit volumesChanged();
+        },
+        [this, op, objectPath](const QDBusError &err) {
+            emit operationFinished(
+                op, objectPath, false,
+                formatUDisksError(err, QStringLiteral("Failed to unlock volume.")));
+        },
+        kInteractiveTimeoutMs);
 }
 
 void UDisks2Bridge::lock(const QString &objectPath)
@@ -1029,32 +1007,20 @@ void UDisks2Bridge::lock(const QString &objectPath)
     }
 
     ensureSubscribed();
-    QDBusConnection conn = udisksBus();
-    if (!conn.isConnected()) {
-        emit operationFinished(op, objectPath, false, QStringLiteral("D-Bus is not connected."));
-        return;
-    }
-
-    QDBusMessage msg = QDBusMessage::createMethodCall(
-        udisksServiceName(), objectPath,
-        QString::fromLatin1(kUDisksEncryptedInterface), QStringLiteral("Lock"));
-    msg.setInteractiveAuthorizationAllowed(true);
-    msg << QVariantMap{};
-
-    auto *watcher = new QDBusPendingCallWatcher(conn.asyncCall(msg, kInteractiveTimeoutMs), this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this,
-            [this, op, objectPath](QDBusPendingCallWatcher *w) {
-                w->deleteLater();
-                const QDBusMessage reply = w->reply();
-                if (reply.type() == QDBusMessage::ReplyMessage) {
-                    emit operationFinished(op, objectPath, true, QString());
-                    emit volumesChanged();
-                } else {
-                    emit operationFinished(
-                        op, objectPath, false,
-                        formatUDisksError(QDBusError(reply), QStringLiteral("Failed to lock volume.")));
-                }
-            });
+    LerpDBus::callAsyncInteractive(
+        this, udisksBus(), udisksServiceName(), objectPath,
+        QString::fromLatin1(kUDisksEncryptedInterface), QStringLiteral("Lock"),
+        {QVariantMap{}},
+        [this, op, objectPath](const QDBusMessage &) {
+            emit operationFinished(op, objectPath, true, QString());
+            emit volumesChanged();
+        },
+        [this, op, objectPath](const QDBusError &err) {
+            emit operationFinished(
+                op, objectPath, false,
+                formatUDisksError(err, QStringLiteral("Failed to lock volume.")));
+        },
+        kInteractiveTimeoutMs);
 }
 
 void UDisks2Bridge::eject(const QString &drivePath)
@@ -1066,32 +1032,20 @@ void UDisks2Bridge::eject(const QString &drivePath)
     }
 
     ensureSubscribed();
-    QDBusConnection conn = udisksBus();
-    if (!conn.isConnected()) {
-        emit operationFinished(op, drivePath, false, QStringLiteral("D-Bus is not connected."));
-        return;
-    }
-
-    QDBusMessage msg = QDBusMessage::createMethodCall(
-        udisksServiceName(), drivePath,
-        QString::fromLatin1(kUDisksDriveInterface), QStringLiteral("Eject"));
-    msg.setInteractiveAuthorizationAllowed(true);
-    msg << QVariantMap{};
-
-    auto *watcher = new QDBusPendingCallWatcher(conn.asyncCall(msg, kInteractiveTimeoutMs), this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this,
-            [this, op, drivePath](QDBusPendingCallWatcher *w) {
-                w->deleteLater();
-                const QDBusMessage reply = w->reply();
-                if (reply.type() == QDBusMessage::ReplyMessage) {
-                    emit operationFinished(op, drivePath, true, QString());
-                    emit volumesChanged();
-                } else {
-                    emit operationFinished(
-                        op, drivePath, false,
-                        formatUDisksError(QDBusError(reply), QStringLiteral("Failed to eject drive.")));
-                }
-            });
+    LerpDBus::callAsyncInteractive(
+        this, udisksBus(), udisksServiceName(), drivePath,
+        QString::fromLatin1(kUDisksDriveInterface), QStringLiteral("Eject"),
+        {QVariantMap{}},
+        [this, op, drivePath](const QDBusMessage &) {
+            emit operationFinished(op, drivePath, true, QString());
+            emit volumesChanged();
+        },
+        [this, op, drivePath](const QDBusError &err) {
+            emit operationFinished(
+                op, drivePath, false,
+                formatUDisksError(err, QStringLiteral("Failed to eject drive.")));
+        },
+        kInteractiveTimeoutMs);
 }
 
 void UDisks2Bridge::powerOff(const QString &drivePath)
@@ -1103,37 +1057,37 @@ void UDisks2Bridge::powerOff(const QString &drivePath)
     }
 
     ensureSubscribed();
-    QDBusConnection conn = udisksBus();
-    if (!conn.isConnected()) {
-        emit operationFinished(op, drivePath, false, QStringLiteral("D-Bus is not connected."));
-        return;
-    }
-
-    QDBusMessage msg = QDBusMessage::createMethodCall(
-        udisksServiceName(), drivePath,
-        QString::fromLatin1(kUDisksDriveInterface), QStringLiteral("PowerOff"));
-    msg.setInteractiveAuthorizationAllowed(true);
-    msg << QVariantMap{};
-
-    auto *watcher = new QDBusPendingCallWatcher(conn.asyncCall(msg, kInteractiveTimeoutMs), this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this,
-            [this, op, drivePath](QDBusPendingCallWatcher *w) {
-                w->deleteLater();
-                const QDBusMessage reply = w->reply();
-                if (reply.type() == QDBusMessage::ReplyMessage) {
-                    emit operationFinished(op, drivePath, true, QString());
-                    emit volumesChanged();
-                } else {
-                    emit operationFinished(
-                        op, drivePath, false,
-                        formatUDisksError(QDBusError(reply), QStringLiteral("Failed to power off drive.")));
-                }
-            });
+    LerpDBus::callAsyncInteractive(
+        this, udisksBus(), udisksServiceName(), drivePath,
+        QString::fromLatin1(kUDisksDriveInterface), QStringLiteral("PowerOff"),
+        {QVariantMap{}},
+        [this, op, drivePath](const QDBusMessage &) {
+            emit operationFinished(op, drivePath, true, QString());
+            emit volumesChanged();
+        },
+        [this, op, drivePath](const QDBusError &err) {
+            emit operationFinished(
+                op, drivePath, false,
+                formatUDisksError(err, QStringLiteral("Failed to power off drive.")));
+        },
+        kInteractiveTimeoutMs);
 }
 
 QVariantMap UDisks2Bridge::diskSummary() const
 {
     return computeDiskSummary();
+}
+
+void UDisks2Bridge::refreshDiskSummary()
+{
+    m_async.run(
+        QStringLiteral("diskSummary"),
+        []() {
+            return computeDiskSummary();
+        },
+        [this](QVariantMap summary) {
+            emit diskSummaryReady(summary);
+        });
 }
 
 void UDisks2Bridge::refreshBreakdown()
@@ -1147,12 +1101,8 @@ void UDisks2Bridge::refreshBreakdown()
     QString homeDir = qEnvironmentVariable("HOME");
     if (homeDir.isEmpty() || !QDir::isAbsolutePath(homeDir))
         homeDir = QDir::homePath();
-    QString configHome = qEnvironmentVariable("XDG_CONFIG_HOME");
-    if (configHome.isEmpty() || !QDir::isAbsolutePath(configHome))
-        configHome = homeDir + QStringLiteral("/.config");
-    QString dataHome = qEnvironmentVariable("XDG_DATA_HOME");
-    if (dataHome.isEmpty() || !QDir::isAbsolutePath(dataHome))
-        dataHome = homeDir + QStringLiteral("/.local/share");
+    const QString configHome = LerpPosix::xdgDir("XDG_CONFIG_HOME", QStringLiteral(".config"));
+    const QString dataHome = LerpPosix::xdgDir("XDG_DATA_HOME", QStringLiteral(".local/share"));
 
     UDisks2Bridge *bridge = this;
 

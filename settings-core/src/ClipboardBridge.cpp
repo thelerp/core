@@ -68,23 +68,10 @@ constexpr size_t kMaxConcurrentIncoming = 4;
 constexpr size_t kMaxConcurrentOutgoing = 16;
 #endif
 
-QString resolveXdgBaseDir(const char *envName, const QString &homeFallbackSuffix)
-{
-    const QString env = qEnvironmentVariable(envName);
-    if (!env.isEmpty() && env.startsWith(QLatin1Char('/')))
-        return QDir::cleanPath(env);
-    return QDir::cleanPath(QDir::homePath() + homeFallbackSuffix);
-}
-
 QString defaultCacheDir()
 {
-    return resolveXdgBaseDir("XDG_CACHE_HOME", QStringLiteral("/.cache"))
+    return LerpPosix::xdgDir("XDG_CACHE_HOME", QStringLiteral(".cache"))
         + QStringLiteral("/lerp/bar");
-}
-
-QString defaultDataDir()
-{
-    return resolveXdgBaseDir("XDG_DATA_HOME", QStringLiteral("/.local/share"));
 }
 
 bool isValidCacheDirPath(const QString &path)
@@ -1519,6 +1506,12 @@ void ClipboardBridge::setActive(bool value)
     Q_EMIT activeChanged();
 }
 
+void ClipboardBridge::notifyEntriesChanged()
+{
+    m_entriesModel->update(entries());
+    Q_EMIT entriesChanged();
+}
+
 void ClipboardBridge::start(const QString &cacheDir)
 {
     if (!cacheDir.isEmpty() && !isValidCacheDirPath(cacheDir))
@@ -1603,7 +1596,7 @@ void ClipboardBridge::setMaxEntries(int limit)
     pruneEntriesLocked(&changed);
     if (changed) {
         saveHistory();
-        Q_EMIT entriesChanged();
+        notifyEntriesChanged();
     }
 }
 
@@ -1794,7 +1787,7 @@ bool ClipboardBridge::removeEntry(qint64 id)
     }
 
     saveHistory();
-    Q_EMIT entriesChanged();
+    notifyEntriesChanged();
     return true;
 }
 
@@ -1845,7 +1838,7 @@ void ClipboardBridge::wipe()
     }
 
     if (hadEntries)
-        Q_EMIT entriesChanged();
+        notifyEntriesChanged();
 }
 
 QVariantMap ClipboardBridge::emojiFontInfo() const
@@ -1912,7 +1905,7 @@ QVariantList ClipboardBridge::loadEmojiData(const QString &path) const
         return parseEmojiFile(QString::fromUtf8(raw));
     }
 
-    const QString dataHome = defaultDataDir();
+    const QString dataHome = LerpPosix::xdgDir("XDG_DATA_HOME", QStringLiteral(".local/share"));
     const QStringList testCandidates = {
         QStringLiteral("/usr/share/unicode/emoji/emoji-test.txt"),
         QStringLiteral("/usr/share/unicode/ucd/emoji/emoji-test.txt"),
@@ -2030,14 +2023,18 @@ void ClipboardBridge::loadHistory()
 
     if (m_cacheDir.isEmpty()) {
         if (hadEntries)
-            Q_EMIT entriesChanged();
+            notifyEntriesChanged();
+        else
+            m_entriesModel->update(entries());
         return;
     }
 
     const int cacheDirFd = LerpPosix::openDirNoFollow(m_cacheDir);
     if (cacheDirFd < 0) {
         if (hadEntries)
-            Q_EMIT entriesChanged();
+            notifyEntriesChanged();
+        else
+            m_entriesModel->update(entries());
         return;
     }
 
@@ -2046,7 +2043,9 @@ void ClipboardBridge::loadHistory()
     if (!readOk || raw.isEmpty()) {
         ::close(cacheDirFd);
         if (hadEntries)
-            Q_EMIT entriesChanged();
+            notifyEntriesChanged();
+        else
+            m_entriesModel->update(entries());
         return;
     }
 
@@ -2055,7 +2054,9 @@ void ClipboardBridge::loadHistory()
     if (err.error != QJsonParseError::NoError || !doc.isObject()) {
         ::close(cacheDirFd);
         if (hadEntries)
-            Q_EMIT entriesChanged();
+            notifyEntriesChanged();
+        else
+            m_entriesModel->update(entries());
         return;
     }
 
@@ -2147,7 +2148,9 @@ void ClipboardBridge::loadHistory()
 
     m_nextId = std::max(m_nextId, maxId);
     if (hadEntries || !d->entries.empty())
-        Q_EMIT entriesChanged();
+        notifyEntriesChanged();
+    else
+        m_entriesModel->update(entries());
 }
 
 bool ClipboardBridge::saveHistory() const
@@ -2285,7 +2288,7 @@ void ClipboardBridge::recordCapturedPayload(const QString &kind, const QString &
         const qint64 id = updated.id;
         d->entries.insert(d->entries.begin(), std::move(updated));
         saveHistory();
-        Q_EMIT entriesChanged();
+        notifyEntriesChanged();
         Q_EMIT entryAdded(id);
         return;
     }
@@ -2334,6 +2337,6 @@ void ClipboardBridge::recordCapturedPayload(const QString &kind, const QString &
     d->entries.insert(d->entries.begin(), std::move(entry));
     pruneEntriesLocked(nullptr);
     saveHistory();
-    Q_EMIT entriesChanged();
+    notifyEntriesChanged();
     Q_EMIT entryAdded(id);
 }

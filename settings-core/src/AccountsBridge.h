@@ -1,5 +1,8 @@
 #pragma once
 
+#include "AsyncTask.h"
+#include "KeyedListModel.h"
+
 #include <QDBusObjectPath>
 #include <QObject>
 #include <QSet>
@@ -10,7 +13,7 @@
 
 #include <functional>
 
-// LerpSystem.AccountsBridge: native D-Bus bridge for org.freedesktop.Accounts
+// LerpSettingsBackend.AccountsBridge: native D-Bus bridge for org.freedesktop.Accounts
 // with /etc/passwd and /etc/group fallback and display-manager auto-login
 // detection. All privileged mutations run asynchronously with interactive
 // Polkit authorization enabled.
@@ -19,12 +22,17 @@ class AccountsBridge : public QObject
     Q_OBJECT
     QML_ELEMENT
     QML_SINGLETON
+    Q_PROPERTY(QAbstractListModel *usersModel READ usersModel CONSTANT)
 
 public:
     explicit AccountsBridge(QObject *parent = nullptr);
 
+    QAbstractListModel *usersModel() const { return m_usersModel; }
+
     Q_INVOKABLE void subscribe();
     Q_INVOKABLE QVariantMap usersInfo();
+    Q_INVOKABLE void refreshUsers();
+    Q_INVOKABLE void cancelPending();
 
     Q_INVOKABLE void createUser(const QString &username, const QString &fullName, bool isAdmin);
     Q_INVOKABLE void deleteUser(qint64 uid, bool removeFiles);
@@ -48,6 +56,7 @@ public:
 
 signals:
     void usersChanged();
+    void usersReady(const QVariantMap &info);
     void operationFinished(const QString &op, bool ok, const QString &error);
 
 private slots:
@@ -64,4 +73,6 @@ private:
                       const std::function<void(const QString &userPath)> &callback);
 
     bool m_subscribed = false;
+    KeyedListModel *m_usersModel = new KeyedListModel(QStringLiteral("uid"), this);
+    LerpAsync::Runner m_async{this};
 };
