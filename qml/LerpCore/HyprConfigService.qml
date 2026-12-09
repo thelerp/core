@@ -10,6 +10,8 @@ Scope {
 
     readonly property var inputCfg: Settings.input || ({})
     readonly property var systemCfg: Settings.system || ({})
+    readonly property string kbLayout: inputCfg.kbLayout !== undefined ? String(inputCfg.kbLayout).trim() : ""
+    readonly property string kbOptions: inputCfg.kbOptions !== undefined ? String(inputCfg.kbOptions).trim() : ""
     readonly property int kbRepeatRate: inputCfg.kbRepeatRate !== undefined ? Number(inputCfg.kbRepeatRate) : 35
     readonly property int kbRepeatDelay: inputCfg.kbRepeatDelay !== undefined ? Number(inputCfg.kbRepeatDelay) : 250
     readonly property real mouseSens: inputCfg.mouseSens !== undefined ? Number(inputCfg.mouseSens) : 0
@@ -37,7 +39,7 @@ Scope {
     readonly property bool centerNewWindows: systemCfg.centerNewWindows !== false
 
     readonly property string inputSig: [
-        kbRepeatRate, kbRepeatDelay, mouseSens, mouseNatural,
+        kbLayout, kbOptions, kbRepeatRate, kbRepeatDelay, mouseSens, mouseNatural,
         tpNatural, tpTap, tpDwt, tpScroll, tpClickfinger, tpTapAndDrag, tpDragLock,
         tpThreeFingerDrag, tpDisableOnMouse, tpSwipeDistance, tpSwipeInvert, tpThreeFingerTap,
         tpGestureSpaces, tpGestureMissionControl, tpGestureAppExpose, tpGestureSwitcher,
@@ -74,9 +76,16 @@ Scope {
             + ", notifications = " + b(tpGestureNotifications)
             + " }) end";
 
+        var kbExtra = "";
+        if (kbLayout !== "" && /^[a-zA-Z0-9_,+-]+$/.test(kbLayout))
+            kbExtra += ', kb_layout = "' + kbLayout + '"';
+        if (inputCfg.kbOptions !== undefined && /^[a-zA-Z0-9_,:+-]*$/.test(kbOptions))
+            kbExtra += ', kb_options = "' + kbOptions + '"';
+
         HyprlandRequest.requestAsync(Hyprland.requestSocketPath,
             "eval hl.config({ input = { repeat_rate = " + Math.round(kbRepeatRate)
             + ", repeat_delay = " + Math.round(kbRepeatDelay)
+            + kbExtra
             + ", sensitivity = " + mouseSens.toFixed(2)
             + ", natural_scroll = " + b(mouseNatural)
             + ", touchpad = { " + tp + " } }"

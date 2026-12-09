@@ -184,6 +184,12 @@
     "input": {
       "globalOnly": true,
       "fields": {
+        "kbLayout": {
+          "type": "string"
+        },
+        "kbOptions": {
+          "type": "string"
+        },
         "kbRepeatRate": {
           "type": "number",
           "min": 10,

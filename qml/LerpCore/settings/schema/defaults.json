@@ -104,6 +104,8 @@
       "highContrast": false
     },
     "input": {
+      "kbLayout": "",
+      "kbOptions": "grp:alt_shift_toggle",
       "kbRepeatRate": 35,
       "kbRepeatDelay": 250,
       "mouseSens": 0,
