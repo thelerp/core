@@ -52,6 +52,7 @@ class SettingsStore : public QObject
     Q_PROPERTY(int generation READ generation NOTIFY generationChanged)
     Q_PROPERTY(int schemaVersion READ schemaVersion CONSTANT)
     Q_PROPERTY(QVariantList diagnostics READ diagnostics NOTIFY diagnosticsChanged)
+    Q_PROPERTY(QVariantMap locked READ lockedKeys NOTIFY lockedChanged)
 
 public:
     explicit SettingsStore(QObject *parent = nullptr);
@@ -93,6 +94,9 @@ public:
     Q_INVOKABLE QStringList modifiedKeys(const QString &section) const;
     Q_INVOKABLE QVariantMap modifiedSummary() const;
 
+    Q_INVOKABLE bool isLocked(const QString &section, const QString &key) const;
+    Q_INVOKABLE QVariantMap lockedKeys() const;
+
     // Per-monitor overlays: global values, overridden by
     // $XDG_CONFIG_HOME/lerp/monitors/<name>/config.json. Only keys that are
     // not global-only can vary per monitor; the returned map carries
@@ -125,6 +129,7 @@ signals:
     void readyChanged();
     void generationChanged();
     void diagnosticsChanged();
+    void lockedChanged();
 
 private slots:
     void onDBusSectionChanged(const QString &section, const QString &json);
@@ -137,6 +142,9 @@ private:
     void sendDBusAsync(const QString &method, const QVariantList &args);
 
     void loadSystemBase();
+    void loadLocks();
+    void enforceLocksOnValues();
+    bool isSectionFullyLocked(const QString &section) const;
     QVariantMap effectiveDefaults(const QString &section) const;
     void loadFromDisk(bool initial, bool fromExternalWatch = false);
     void resetToDefaults();
@@ -184,8 +192,11 @@ private:
     QString m_configHome;
     QString m_path;
     QString m_systemConfigPath;
+    QString m_locksFilePath;
     bool m_readOnly = false;
     QHash<QString, QVariantMap> m_effectiveDefaults;
+    QSet<QString> m_lockedSections;
+    QHash<QString, QSet<QString>> m_lockedKeys;
     QHash<QString, QVariantMap> m_values;
     QHash<QString, QVariantMap> m_quarantineSections;
     QHash<QString, QSet<QString>> m_dirtyKeys;

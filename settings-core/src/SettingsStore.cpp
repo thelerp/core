@@ -3,6 +3,7 @@
 #include "Defaults.h"
 #include "Json.h"
 #include "Schema.h"
+#include "SchemaKeys.h"
 #include "SettingsFile.h"
 
 #include <QDBusAbstractAdaptor>
@@ -41,6 +42,14 @@ QString resolveSystemConfigPath()
     if (!fromEnv.isEmpty())
         return fromEnv;
     return QStringLiteral("/etc/lerp/config.json");
+}
+
+QString resolveLocksFilePath()
+{
+    const QString fromEnv = qEnvironmentVariable("LERP_LOCKS_FILE").trimmed();
+    if (!fromEnv.isEmpty())
+        return fromEnv;
+    return QStringLiteral("/etc/lerp/locks.json");
 }
 
 QString resolveDBusServiceName()
@@ -202,6 +211,7 @@ SettingsStore::SettingsStore(QObject *parent)
     , m_configHome(xdgConfigHome())
     , m_path(m_configHome + QStringLiteral("/lerp/config.json"))
     , m_systemConfigPath(resolveSystemConfigPath())
+    , m_locksFilePath(resolveLocksFilePath())
     , m_readOnly(qgetenv("LERP_SETTINGS_READ_ONLY") == "1")
     , m_dbusService(resolveDBusServiceName())
 {
@@ -385,19 +395,19 @@ void SettingsStore::onDBusSectionChanged(const QString &section, const QString &
     bumpGeneration({section}, keysBySection, false);
 }
 
-QVariantMap SettingsStore::appearance() const { return m_values.value(QStringLiteral("appearance")); }
-QVariantMap SettingsStore::glass() const { return m_values.value(QStringLiteral("glass")); }
-QVariantMap SettingsStore::bar() const { return m_values.value(QStringLiteral("bar")); }
-QVariantMap SettingsStore::dock() const { return m_values.value(QStringLiteral("dock")); }
-QVariantMap SettingsStore::widgets() const { return m_values.value(QStringLiteral("widgets")); }
-QVariantMap SettingsStore::tokens() const { return m_values.value(QStringLiteral("tokens")); }
-QVariantMap SettingsStore::plugins() const { return m_values.value(QStringLiteral("plugins")); }
-QVariantMap SettingsStore::titlebars() const { return m_values.value(QStringLiteral("titlebars")); }
-QVariantMap SettingsStore::input() const { return m_values.value(QStringLiteral("input")); }
-QVariantMap SettingsStore::power() const { return m_values.value(QStringLiteral("power")); }
-QVariantMap SettingsStore::notifications() const { return m_values.value(QStringLiteral("notifications")); }
-QVariantMap SettingsStore::spotlight() const { return m_values.value(QStringLiteral("spotlight")); }
-QVariantMap SettingsStore::system() const { return m_values.value(QStringLiteral("system")); }
+QVariantMap SettingsStore::appearance() const { return m_values.value(LerpSchema::Appearance::Section); }
+QVariantMap SettingsStore::glass() const { return m_values.value(LerpSchema::Glass::Section); }
+QVariantMap SettingsStore::bar() const { return m_values.value(LerpSchema::Bar::Section); }
+QVariantMap SettingsStore::dock() const { return m_values.value(LerpSchema::Dock::Section); }
+QVariantMap SettingsStore::widgets() const { return m_values.value(LerpSchema::Widgets::Section); }
+QVariantMap SettingsStore::tokens() const { return m_values.value(LerpSchema::Tokens::Section); }
+QVariantMap SettingsStore::plugins() const { return m_values.value(LerpSchema::Plugins::Section); }
+QVariantMap SettingsStore::titlebars() const { return m_values.value(LerpSchema::Titlebars::Section); }
+QVariantMap SettingsStore::input() const { return m_values.value(LerpSchema::Input::Section); }
+QVariantMap SettingsStore::power() const { return m_values.value(LerpSchema::Power::Section); }
+QVariantMap SettingsStore::notifications() const { return m_values.value(LerpSchema::Notifications::Section); }
+QVariantMap SettingsStore::spotlight() const { return m_values.value(LerpSchema::Spotlight::Section); }
+QVariantMap SettingsStore::system() const { return m_values.value(LerpSchema::System::Section); }
 
 QString SettingsStore::configHome() const { return m_configHome; }
 QString SettingsStore::path() const { return m_path; }
@@ -421,6 +431,12 @@ bool SettingsStore::set(const QString &section, const QString &key,
 {
     if (!knownSection(section))
         return false;
+    if (m_lockedSections.contains(section) || isLocked(section, key)) {
+        addDiagnostic(QStringLiteral("config.locked"),
+                      section + QLatin1Char('.') + key,
+                      QStringLiteral("setting is locked by administrator policy"));
+        return false;
+    }
     if (m_readOnly) {
         if (!canForwardDBus())
             return false;
@@ -442,6 +458,12 @@ bool SettingsStore::applySectionPatch(const QString &section, const QVariantMap 
 
     for (auto it = values.cbegin(); it != values.cend(); ++it) {
         const QString key = it.key();
+        if (m_lockedSections.contains(section) || isLocked(section, key)) {
+            addDiagnostic(QStringLiteral("config.locked"),
+                          section + QLatin1Char('.') + key,
+                          QStringLiteral("setting is locked by administrator policy"));
+            continue;
+        }
         if (!Schema::instance().knows(section, key)) {
             m_quarantineSections[section].insert(key, it.value());
             m_dirtyKeys[section].insert(key);
@@ -480,10 +502,20 @@ bool SettingsStore::patch(const QString &section, const QVariantMap &values)
         return false;
 
     if (m_readOnly) {
-        if (!canForwardDBus())
+        QVariantMap allowed;
+        for (auto it = values.cbegin(); it != values.cend(); ++it) {
+            if (m_lockedSections.contains(section) || isLocked(section, it.key())) {
+                addDiagnostic(QStringLiteral("config.locked"),
+                              section + QLatin1Char('.') + it.key(),
+                              QStringLiteral("setting is locked by administrator policy"));
+                continue;
+            }
+            allowed.insert(it.key(), it.value());
+        }
+        if (allowed.isEmpty() || !canForwardDBus())
             return false;
         sendDBusAsync(QStringLiteral("Patch"),
-                      {section, encodeJsonObject(QJsonObject::fromVariantMap(values))});
+                      {section, encodeJsonObject(QJsonObject::fromVariantMap(allowed))});
         return true;
     }
 
@@ -502,10 +534,29 @@ bool SettingsStore::patchBatch(const QVariantMap &sectionPatches)
         return false;
 
     if (m_readOnly) {
-        if (!canForwardDBus())
+        QVariantMap allowedBatch;
+        for (auto it = sectionPatches.cbegin(); it != sectionPatches.cend(); ++it) {
+            const QString section = it.key();
+            if (!knownSection(section) || it.value().typeId() != QMetaType::QVariantMap)
+                continue;
+            const QVariantMap patchValues = it.value().toMap();
+            QVariantMap allowedSection;
+            for (auto vit = patchValues.cbegin(); vit != patchValues.cend(); ++vit) {
+                if (m_lockedSections.contains(section) || isLocked(section, vit.key())) {
+                    addDiagnostic(QStringLiteral("config.locked"),
+                                  section + QLatin1Char('.') + vit.key(),
+                                  QStringLiteral("setting is locked by administrator policy"));
+                    continue;
+                }
+                allowedSection.insert(vit.key(), vit.value());
+            }
+            if (!allowedSection.isEmpty())
+                allowedBatch.insert(section, allowedSection);
+        }
+        if (allowedBatch.isEmpty() || !canForwardDBus())
             return false;
         sendDBusAsync(QStringLiteral("PatchBatch"),
-                      {encodeJsonObject(QJsonObject::fromVariantMap(sectionPatches))});
+                      {encodeJsonObject(QJsonObject::fromVariantMap(allowedBatch))});
         return true;
     }
 
@@ -535,6 +586,11 @@ bool SettingsStore::reset(const QString &section)
 {
     if (!knownSection(section))
         return false;
+    if (isSectionFullyLocked(section)) {
+        addDiagnostic(QStringLiteral("config.locked"), section,
+                      QStringLiteral("section is locked by administrator policy"));
+        return false;
+    }
     if (m_readOnly) {
         if (!canForwardDBus())
             return false;
@@ -544,7 +600,11 @@ bool SettingsStore::reset(const QString &section)
 
     const QVariantMap oldValues = m_values.value(section);
     const QVariantMap oldQuarantine = m_quarantineSections.value(section);
-    const QVariantMap nextValues = effectiveDefaults(section);
+    QVariantMap nextValues = effectiveDefaults(section);
+    for (auto it = oldValues.cbegin(); it != oldValues.cend(); ++it) {
+        if (isLocked(section, it.key()))
+            nextValues.insert(it.key(), it.value());
+    }
 
     m_values.insert(section, nextValues);
     m_quarantineSections.remove(section);
@@ -638,7 +698,7 @@ QVariantMap SettingsStore::defaults(const QString &section) const
 
 bool SettingsStore::isModified(const QString &section, const QString &key) const
 {
-    if (!knownSection(section))
+    if (!knownSection(section) || isLocked(section, key))
         return false;
     const QVariantMap defs = effectiveDefaults(section);
     if (!defs.contains(key))
@@ -657,7 +717,7 @@ QStringList SettingsStore::modifiedKeys(const QString &section) const
     const QVariantMap current = m_values.value(section);
     QStringList out;
     for (auto it = defs.cbegin(); it != defs.cend(); ++it) {
-        if (!current.contains(it.key()))
+        if (isLocked(section, it.key()) || !current.contains(it.key()))
             continue;
         if (!variantValuesEqual(current.value(it.key()), it.value()))
             out.append(it.key());
@@ -674,6 +734,57 @@ QVariantMap SettingsStore::modifiedSummary() const
             summary.insert(section, keys);
     }
     return summary;
+}
+
+bool SettingsStore::isLocked(const QString &section, const QString &key) const
+{
+    if (!knownSection(section) || key.isEmpty())
+        return false;
+    const auto it = m_lockedKeys.constFind(section);
+    if (it != m_lockedKeys.cend()) {
+        if (it.value().contains(key))
+            return true;
+        qsizetype dot = key.lastIndexOf(QLatin1Char('.'));
+        while (dot > 0) {
+            if (it.value().contains(key.left(dot)))
+                return true;
+            dot = key.lastIndexOf(QLatin1Char('.'), dot - 1);
+        }
+    }
+    if (m_lockedSections.contains(section) && Schema::instance().knows(section, key))
+        return true;
+    return false;
+}
+
+QVariantMap SettingsStore::lockedKeys() const
+{
+    QVariantMap result;
+    for (const QString &section : Defaults::instance().sections()) {
+        const auto it = m_lockedKeys.constFind(section);
+        if (it == m_lockedKeys.cend() || it.value().isEmpty())
+            continue;
+        QStringList keys = it.value().values();
+        keys.sort();
+        result.insert(section, keys);
+    }
+    return result;
+}
+
+bool SettingsStore::isSectionFullyLocked(const QString &section) const
+{
+    if (m_lockedSections.contains(section))
+        return true;
+    const QVariantMap defs = Defaults::instance().section(section);
+    if (defs.isEmpty())
+        return false;
+    const auto it = m_lockedKeys.constFind(section);
+    if (it == m_lockedKeys.cend())
+        return false;
+    for (auto defIt = defs.cbegin(); defIt != defs.cend(); ++defIt) {
+        if (!it.value().contains(defIt.key()))
+            return false;
+    }
+    return true;
 }
 
 QVariantMap SettingsStore::forScreen(const QString &section,
@@ -729,7 +840,8 @@ QVariantMap SettingsStore::forScreen(const QString &section,
     for (auto it = overlay.begin(); it != overlay.end(); ++it) {
         const QString &key = it.key();
         if (!Schema::instance().knows(section, key)
-            || Schema::instance().isGlobalOnly(section, key))
+            || Schema::instance().isGlobalOnly(section, key)
+            || isLocked(section, key))
             continue;
 
         bool ok = true;
@@ -768,6 +880,12 @@ bool SettingsStore::setForScreen(const QString &section,
         addDiagnostic(QStringLiteral("config.unknown-key"),
                       section + QLatin1Char('.') + key,
                       QStringLiteral("unknown settings key"));
+        return false;
+    }
+    if (m_lockedSections.contains(section) || isLocked(section, key)) {
+        addDiagnostic(QStringLiteral("config.locked"),
+                      section + QLatin1Char('.') + key,
+                      QStringLiteral("setting is locked by administrator policy"));
         return false;
     }
     if (m_readOnly) {
@@ -1002,6 +1120,119 @@ void SettingsStore::loadSystemBase()
     }
 }
 
+void SettingsStore::loadLocks()
+{
+    QSet<QString> nextLockedSections;
+    QHash<QString, QSet<QString>> nextLockedKeys;
+
+    auto commit = [&]() {
+        if (nextLockedSections != m_lockedSections || nextLockedKeys != m_lockedKeys) {
+            m_lockedSections = std::move(nextLockedSections);
+            m_lockedKeys = std::move(nextLockedKeys);
+            emit lockedChanged();
+        }
+    };
+
+    if (m_locksFilePath.isEmpty()) {
+        commit();
+        return;
+    }
+
+    QByteArray bytes;
+    QString error;
+    bool exists = false;
+    if (!readBoundedRegularFile(m_locksFilePath, kMaxConfigFileBytes, true,
+                                &bytes, &error, &exists)) {
+        if (exists)
+            addDiagnostic(QStringLiteral("locks.parse"), m_locksFilePath, error);
+        commit();
+        return;
+    }
+
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson(bytes, &parseError);
+    if (parseError.error != QJsonParseError::NoError) {
+        addDiagnostic(QStringLiteral("locks.parse"), m_locksFilePath,
+                      QStringLiteral("%1 at offset %2")
+                          .arg(parseError.errorString())
+                          .arg(parseError.offset));
+        commit();
+        return;
+    }
+    if (!doc.isObject()) {
+        addDiagnostic(QStringLiteral("locks.parse"), m_locksFilePath,
+                      QStringLiteral("top-level JSON value is not an object"));
+        commit();
+        return;
+    }
+
+    const QJsonObject raw = doc.object();
+    const Defaults &embedded = Defaults::instance();
+    const Schema &schema = Schema::instance();
+
+    for (const QString &section : embedded.sections()) {
+        if (!raw.contains(section))
+            continue;
+        const QJsonValue sectionValue = raw.value(section);
+        if (!sectionValue.isArray()) {
+            addDiagnostic(QStringLiteral("locks.type"),
+                          m_locksFilePath + QLatin1Char(':') + section,
+                          QStringLiteral("expected an array of key names; ignoring lock entry"));
+            continue;
+        }
+        QSet<QString> sectionLocks;
+        const QJsonArray arr = sectionValue.toArray();
+        for (const QJsonValue &entry : arr) {
+            if (!entry.isString())
+                continue;
+            const QString key = entry.toString();
+            if (key == QLatin1String("*")) {
+                nextLockedSections.insert(section);
+                const QVariantMap defs = embedded.section(section);
+                for (auto it = defs.cbegin(); it != defs.cend(); ++it)
+                    sectionLocks.insert(it.key());
+            } else if (schema.knows(section, key)) {
+                sectionLocks.insert(key);
+            }
+        }
+        if (!sectionLocks.isEmpty())
+            nextLockedKeys.insert(section, std::move(sectionLocks));
+    }
+
+    commit();
+}
+
+void SettingsStore::enforceLocksOnValues()
+{
+    if (m_lockedSections.isEmpty() && m_lockedKeys.isEmpty())
+        return;
+
+    for (const QString &section : Defaults::instance().sections()) {
+        if (!m_values.contains(section))
+            continue;
+        if (!m_lockedSections.contains(section) && !m_lockedKeys.contains(section))
+            continue;
+
+        const QVariantMap defs = effectiveDefaults(section);
+        QVariantMap &current = m_values[section];
+        for (auto it = defs.cbegin(); it != defs.cend(); ++it) {
+            const QString &key = it.key();
+            if (isLocked(section, key)) {
+                current.insert(key, it.value());
+            } else if (it.value().typeId() == QMetaType::QVariantMap
+                       && current.value(key).typeId() == QMetaType::QVariantMap) {
+                bool ok = true;
+                bool normalized = false;
+                QString code;
+                QString message;
+                current.insert(key, mergeNested(section, key, it.value().toMap(),
+                                                current.value(key).toMap(), &ok,
+                                                &normalized, &code, &message));
+            }
+        }
+    }
+}
+
 void SettingsStore::loadFromDisk(bool initial, bool fromExternalWatch)
 {
     // Skip delayed inotify flushes while a live D-Bus writer broadcasts newer values.
@@ -1011,6 +1242,7 @@ void SettingsStore::loadFromDisk(bool initial, bool fromExternalWatch)
     clearDiagnostics();
     m_overlayCache.clear();
     loadSystemBase();
+    loadLocks();
 
     const QHash<QString, QVariantMap> oldValues = m_values;
     const QHash<QString, QVariantMap> oldQuarantine = m_quarantineSections;
@@ -1048,6 +1280,8 @@ void SettingsStore::loadFromDisk(bool initial, bool fromExternalWatch)
         addDiagnostic(QStringLiteral("config.parse"), m_path, error);
         if (initial)
             resetToDefaults();
+        else
+            enforceLocksOnValues();
         finish(!initial);
         scheduleRetry();
         return;
@@ -1083,6 +1317,7 @@ void SettingsStore::loadFromDisk(bool initial, bool fromExternalWatch)
                 scheduleSave();
             }
         } else {
+            enforceLocksOnValues();
             addDiagnostic(QStringLiteral("config.missing"), m_path,
                           QStringLiteral("config.json disappeared; keeping the current values"));
         }
@@ -1179,6 +1414,10 @@ QVariantMap SettingsStore::parseSection(const QString &section,
 
     for (auto it = defaults.begin(); it != defaults.end(); ++it) {
         const QString key = it.key();
+        if (isLocked(section, key)) {
+            out.insert(key, it.value());
+            continue;
+        }
         if (!raw.contains(key)) {
             out.insert(key, it.value());
             continue;
@@ -1264,7 +1503,7 @@ QVariantMap SettingsStore::mergeNested(const QString &section,
         const QString childPath =
             path.isEmpty() ? key : path + QLatin1Char('.') + key;
 
-        if (!values.contains(key)) {
+        if (isLocked(section, childPath) || !values.contains(key)) {
             out.insert(key, it.value());
             continue;
         }
@@ -1356,31 +1595,31 @@ bool SettingsStore::knownSection(const QString &section) const
 
 void SettingsStore::emitSectionSignal(const QString &section)
 {
-    if (section == QLatin1String("appearance"))
+    if (section == LerpSchema::Appearance::Section)
         emit appearanceChanged();
-    else if (section == QLatin1String("glass"))
+    else if (section == LerpSchema::Glass::Section)
         emit glassChanged();
-    else if (section == QLatin1String("bar"))
+    else if (section == LerpSchema::Bar::Section)
         emit barChanged();
-    else if (section == QLatin1String("dock"))
+    else if (section == LerpSchema::Dock::Section)
         emit dockChanged();
-    else if (section == QLatin1String("widgets"))
+    else if (section == LerpSchema::Widgets::Section)
         emit widgetsChanged();
-    else if (section == QLatin1String("tokens"))
+    else if (section == LerpSchema::Tokens::Section)
         emit tokensChanged();
-    else if (section == QLatin1String("plugins"))
+    else if (section == LerpSchema::Plugins::Section)
         emit pluginsChanged();
-    else if (section == QLatin1String("titlebars"))
+    else if (section == LerpSchema::Titlebars::Section)
         emit titlebarsChanged();
-    else if (section == QLatin1String("input"))
+    else if (section == LerpSchema::Input::Section)
         emit inputChanged();
-    else if (section == QLatin1String("power"))
+    else if (section == LerpSchema::Power::Section)
         emit powerChanged();
-    else if (section == QLatin1String("notifications"))
+    else if (section == LerpSchema::Notifications::Section)
         emit notificationsChanged();
-    else if (section == QLatin1String("spotlight"))
+    else if (section == LerpSchema::Spotlight::Section)
         emit spotlightChanged();
-    else if (section == QLatin1String("system"))
+    else if (section == LerpSchema::System::Section)
         emit systemChanged();
 }
 

@@ -1,6 +1,7 @@
 #include <QtTest>
 
 #include "Defaults.h"
+#include "SchemaKeys.h"
 #include "SettingsStore.h"
 
 #include "TestSupport.h"
@@ -76,6 +77,9 @@ private slots:
     void modifiedTrackingAndSystemBaseComparison();
     void systemBaseRejectsSymlinkAndOversizedFiles();
     void reloadPicksUpUpdatedSystemBaseWhenNoUserFileExists();
+    void adminPolicyLocksEnforceImmutabilityAndSystemBase();
+    void adminPolicyLocksIgnoreMissingInvalidSymlinkAndOversizedFiles();
+    void generatedSchemaKeysMatchRuntimeSchema();
 };
 
 void TestStore::missingFileUsesDefaultsAndDoesNotWrite()
@@ -1340,6 +1344,220 @@ void TestStore::reloadPicksUpUpdatedSystemBaseWhenNoUserFileExists()
     QCOMPARE(barSpy.count(), 1);
     QCOMPARE(dockSpy.count(), 1);
     QCOMPARE(changedSpy.count(), 1);
+}
+
+void TestStore::adminPolicyLocksEnforceImmutabilityAndSystemBase()
+{
+    StoreFixture fixture;
+    QVERIFY(fixture.isValid());
+
+    QTemporaryDir policyDir;
+    QVERIFY(policyDir.isValid());
+    const QString sysPath = policyDir.filePath(QStringLiteral("system-config.json"));
+    const QString locksPath = policyDir.filePath(QStringLiteral("locks.json"));
+
+    const bool hadSysEnv = qEnvironmentVariableIsSet("LERP_SYSTEM_CONFIG");
+    const QByteArray oldSysEnv = qgetenv("LERP_SYSTEM_CONFIG");
+    const bool hadLocksEnv = qEnvironmentVariableIsSet("LERP_LOCKS_FILE");
+    const QByteArray oldLocksEnv = qgetenv("LERP_LOCKS_FILE");
+    auto restoreEnv = qScopeGuard([&]() {
+        if (hadSysEnv)
+            qputenv("LERP_SYSTEM_CONFIG", oldSysEnv);
+        else
+            qunsetenv("LERP_SYSTEM_CONFIG");
+        if (hadLocksEnv)
+            qputenv("LERP_LOCKS_FILE", oldLocksEnv);
+        else
+            qunsetenv("LERP_LOCKS_FILE");
+    });
+
+    // System base sets bar.highContrast=true and power.idleLockMinutes=5.
+    QVERIFY(StoreFixture::writeJson(
+        sysPath,
+        QJsonObject{{QStringLiteral("bar"), QJsonObject{{QStringLiteral("highContrast"), true}}},
+                    {QStringLiteral("power"), QJsonObject{{QStringLiteral("idleLockMinutes"), 5}}}}));
+
+    // Admin policy locks bar.highContrast and the entire power section.
+    QVERIFY(StoreFixture::writeJson(
+        locksPath,
+        QJsonObject{{QStringLiteral("bar"),
+                     QJsonArray{QStringLiteral("highContrast"), QStringLiteral("unknownKey")}},
+                    {QStringLiteral("power"), QJsonArray{QStringLiteral("*")}},
+                    {QStringLiteral("bogusSection"), QJsonArray{QStringLiteral("foo")}}}));
+
+    // User config tries to override both locked keys and an unlocked key.
+    QVERIFY(StoreFixture::writeJson(
+        fixture.configPath(),
+        QJsonObject{{QStringLiteral("_version"), 1},
+                    {QStringLiteral("bar"),
+                     QJsonObject{{QStringLiteral("highContrast"), false},
+                                 {QStringLiteral("barHeight"), 38}}},
+                    {QStringLiteral("power"),
+                     QJsonObject{{QStringLiteral("idleLockMinutes"), 60},
+                                 {QStringLiteral("keepAwake"), true}}}}));
+
+    qputenv("LERP_SYSTEM_CONFIG", sysPath.toLocal8Bit());
+    qputenv("LERP_LOCKS_FILE", locksPath.toLocal8Bit());
+
+    SettingsStore store;
+    QCOMPARE(store.ready(), true);
+
+    // isLocked() reflects specific key and wildcard section locks.
+    QCOMPARE(store.isLocked(QStringLiteral("bar"), QStringLiteral("highContrast")), true);
+    QCOMPARE(store.isLocked(QStringLiteral("bar"), QStringLiteral("barHeight")), false);
+    QCOMPARE(store.isLocked(QStringLiteral("bar"), QStringLiteral("unknownKey")), false);
+    QCOMPARE(store.isLocked(QStringLiteral("power"), QStringLiteral("idleLockMinutes")), true);
+    QCOMPARE(store.isLocked(QStringLiteral("power"), QStringLiteral("keepAwake")), true);
+    QCOMPARE(store.isLocked(QStringLiteral("bogusSection"), QStringLiteral("foo")), false);
+
+    // lockedKeys() lists only valid locked schema keys.
+    const QVariantMap locked = store.lockedKeys();
+    QVERIFY(!locked.contains(QStringLiteral("bogusSection")));
+    QCOMPARE(locked.value(QStringLiteral("bar")).toStringList(),
+             QStringList{QStringLiteral("highContrast")});
+    const QStringList powerLocked = locked.value(QStringLiteral("power")).toStringList();
+    QVERIFY(powerLocked.contains(QStringLiteral("idleLockMinutes")));
+    QVERIFY(powerLocked.contains(QStringLiteral("keepAwake")));
+    QCOMPARE(powerLocked.size(), Defaults::instance().section(QStringLiteral("power")).size());
+
+    // User overrides for locked keys are ignored in favor of system base / defaults.
+    QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("highContrast")).toBool(), true);
+    QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 38);
+    QCOMPARE(store.get(QStringLiteral("power"), QStringLiteral("idleLockMinutes")).toInt(), 5);
+    QCOMPARE(store.get(QStringLiteral("power"), QStringLiteral("keepAwake")).toBool(), false);
+
+    // Locked keys are never reported as modified.
+    QCOMPARE(store.isModified(QStringLiteral("bar"), QStringLiteral("highContrast")), false);
+    QCOMPARE(store.isModified(QStringLiteral("power"), QStringLiteral("idleLockMinutes")), false);
+    QCOMPARE(store.isModified(QStringLiteral("power"), QStringLiteral("keepAwake")), false);
+    QCOMPARE(store.isModified(QStringLiteral("bar"), QStringLiteral("barHeight")), true);
+
+    // set() rejects locked keys without mutating them.
+    const int genBefore = store.generation();
+    QCOMPARE(store.set(QStringLiteral("bar"), QStringLiteral("highContrast"), false), false);
+    QCOMPARE(store.set(QStringLiteral("power"), QStringLiteral("idleLockMinutes"), 30), false);
+    QCOMPARE(store.set(QStringLiteral("power"), QStringLiteral("keepAwake"), true), false);
+    QCOMPARE(store.generation(), genBefore);
+    QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("highContrast")).toBool(), true);
+    QCOMPARE(store.get(QStringLiteral("power"), QStringLiteral("idleLockMinutes")).toInt(), 5);
+    QCOMPARE(store.get(QStringLiteral("power"), QStringLiteral("keepAwake")).toBool(), false);
+
+    // patch() skips locked keys while applying unlocked ones, and rejects fully locked sections.
+    QCOMPARE(store.patch(QStringLiteral("power"),
+                         QVariantMap{{QStringLiteral("idleLockMinutes"), 45}}),
+             false);
+    QCOMPARE(store.patch(QStringLiteral("bar"),
+                         QVariantMap{{QStringLiteral("highContrast"), false},
+                                     {QStringLiteral("barHeight"), 34}}),
+             true);
+    QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("highContrast")).toBool(), true);
+    QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 34);
+
+    // Per-monitor overlay writes also reject locked keys.
+    QCOMPARE(store.setForScreen(QStringLiteral("bar"), QStringLiteral("DP-1"),
+                                QStringLiteral("highContrast"), false),
+             false);
+
+    // reset() on partially locked section resets unlocked keys while preserving locked state.
+    QVERIFY(store.reset(QStringLiteral("bar")));
+    QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("barHeight")).toInt(), 28);
+    QCOMPARE(store.get(QStringLiteral("bar"), QStringLiteral("highContrast")).toBool(), true);
+    QCOMPARE(store.isLocked(QStringLiteral("bar"), QStringLiteral("highContrast")), true);
+
+    // reset() on wildcard-locked section is rejected and preserves locked values & lock state.
+    QCOMPARE(store.reset(QStringLiteral("power")), false);
+    QCOMPARE(store.get(QStringLiteral("power"), QStringLiteral("idleLockMinutes")).toInt(), 5);
+    QCOMPARE(store.isLocked(QStringLiteral("power"), QStringLiteral("idleLockMinutes")), true);
+
+    // Updating locks.json and reloading emits lockedChanged() and updates enforcement.
+    QSignalSpy lockedSpy(&store, &SettingsStore::lockedChanged);
+    QVERIFY(StoreFixture::writeJson(locksPath, QJsonObject{}));
+    QVERIFY(store.reload());
+    QCOMPARE(lockedSpy.count(), 1);
+    QVERIFY(store.lockedKeys().isEmpty());
+    QCOMPARE(store.isLocked(QStringLiteral("bar"), QStringLiteral("highContrast")), false);
+    QCOMPARE(store.isLocked(QStringLiteral("power"), QStringLiteral("idleLockMinutes")), false);
+}
+
+void TestStore::adminPolicyLocksIgnoreMissingInvalidSymlinkAndOversizedFiles()
+{
+    StoreFixture fixture;
+    QVERIFY(fixture.isValid());
+
+    QTemporaryDir locksDir;
+    QVERIFY(locksDir.isValid());
+
+    const bool hadLocksEnv = qEnvironmentVariableIsSet("LERP_LOCKS_FILE");
+    const QByteArray oldLocksEnv = qgetenv("LERP_LOCKS_FILE");
+    auto restoreEnv = qScopeGuard([&]() {
+        if (hadLocksEnv)
+            qputenv("LERP_LOCKS_FILE", oldLocksEnv);
+        else
+            qunsetenv("LERP_LOCKS_FILE");
+    });
+
+    // Missing locks file is ignored silently.
+    const QString missingPath = locksDir.filePath(QStringLiteral("missing-locks.json"));
+    qputenv("LERP_LOCKS_FILE", missingPath.toLocal8Bit());
+    {
+        SettingsStore store;
+        QCOMPARE(store.ready(), true);
+        QVERIFY(store.lockedKeys().isEmpty());
+        QVERIFY(diagnosticsWithCode(store, QStringLiteral("locks.parse")).isEmpty());
+    }
+
+    // Malformed locks JSON does not fail startup.
+    const QString badPath = locksDir.filePath(QStringLiteral("bad-locks.json"));
+    QVERIFY(StoreFixture::writeBytes(badPath, QByteArrayLiteral("{broken")));
+    qputenv("LERP_LOCKS_FILE", badPath.toLocal8Bit());
+    {
+        SettingsStore store;
+        QCOMPARE(store.ready(), true);
+        QVERIFY(store.lockedKeys().isEmpty());
+        QCOMPARE(diagnosticsWithCode(store, QStringLiteral("locks.parse")).size(), 1);
+    }
+
+    // Symlinked locks file is rejected safely (O_NOFOLLOW).
+    const QString realTarget = locksDir.filePath(QStringLiteral("real-locks.json"));
+    const QString symlinkPath = locksDir.filePath(QStringLiteral("symlink-locks.json"));
+    QVERIFY(StoreFixture::writeJson(
+        realTarget,
+        QJsonObject{{QStringLiteral("bar"), QJsonArray{QStringLiteral("highContrast")}}}));
+    QVERIFY(QFile::link(realTarget, symlinkPath));
+    qputenv("LERP_LOCKS_FILE", symlinkPath.toLocal8Bit());
+    {
+        SettingsStore store;
+        QCOMPARE(store.ready(), true);
+        QVERIFY(store.lockedKeys().isEmpty());
+        QCOMPARE(store.isLocked(QStringLiteral("bar"), QStringLiteral("highContrast")), false);
+        QCOMPARE(diagnosticsWithCode(store, QStringLiteral("locks.parse")).size(), 1);
+    }
+
+    // Oversized (>2 MiB) locks file is rejected safely.
+    const QString hugePath = locksDir.filePath(QStringLiteral("huge-locks.json"));
+    QByteArray hugePayload = QByteArrayLiteral("{\"bar\":[\"highContrast\"]}");
+    hugePayload.append(QByteArray((2 * 1024 * 1024) + 64, ' '));
+    QVERIFY(StoreFixture::writeBytes(hugePath, hugePayload));
+    qputenv("LERP_LOCKS_FILE", hugePath.toLocal8Bit());
+    {
+        SettingsStore store;
+        QCOMPARE(store.ready(), true);
+        QVERIFY(store.lockedKeys().isEmpty());
+        QCOMPARE(diagnosticsWithCode(store, QStringLiteral("locks.parse")).size(), 1);
+    }
+}
+
+void TestStore::generatedSchemaKeysMatchRuntimeSchema()
+{
+    QVERIFY(LerpSchema::kSectionCount > 0);
+    QVERIFY(LerpSchema::kKeyCount > 0);
+    QCOMPARE(LerpSchema::kSectionCount, Defaults::instance().sections().size());
+    QCOMPARE(LerpSchema::Bar::Section, QLatin1StringView("bar"));
+    QCOMPARE(LerpSchema::Bar::HighContrast, QLatin1StringView("highContrast"));
+    QCOMPARE(LerpSchema::Power::Section, QLatin1StringView("power"));
+    QCOMPARE(LerpSchema::Power::IdleLockMinutes, QLatin1StringView("idleLockMinutes"));
+    QCOMPARE(LerpSchema::Tokens::SpaceXs, QLatin1StringView("space.xs"));
+    QCOMPARE(LerpSchema::Notifications::NotifDnd, QLatin1StringView("notifDnd"));
 }
 
 QTEST_GUILESS_MAIN(TestStore)

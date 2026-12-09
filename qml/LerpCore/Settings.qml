@@ -43,6 +43,7 @@ QtObject {
     readonly property var notifications: root.toJs(SettingsStore.notifications)
     readonly property var spotlight: root.toJs(SettingsStore.spotlight)
     readonly property var system: root.toJs(SettingsStore.system)
+    readonly property var locked: root.toJs(SettingsStore.locked)
 
     function resolveGlassMode(g, profile) {
         if (!g || g.enabled === false || g.blurEnabled === false) return "none";
@@ -72,6 +73,9 @@ QtObject {
     function isModified(section, key) { return SettingsStore.isModified(section, key); }
     function modifiedKeys(section) { return root.toJs(SettingsStore.modifiedKeys(section)); }
     function modifiedSummary() { return root.toJs(SettingsStore.modifiedSummary()); }
+
+    function isLocked(section, key) { return SettingsStore.isLocked(section, key); }
+    function lockedKeys() { return root.toJs(SettingsStore.lockedKeys()); }
 
     function defaults(section) { return root.toJs(SettingsStore.defaults(section)); }
     function defaultsBar() { return root.toJs(SettingsStore.defaults("bar")); }
