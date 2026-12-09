@@ -2,14 +2,14 @@ pragma Singleton
 
 import QtQuick
 import Quickshell
-import Quickshell.Io
 import Quickshell.Hyprland
 import Quickshell.Services.Pipewire
+import LerpSystem
 import "lib/I18n.js" as I18n
 import "lib/Recording.js" as Recording
 
-// Privacy dots come from the PipeWire link graph. The recorder is a short
-// shell pipeline started after a delay and stopped through its PID file.
+// Privacy dots come from the PipeWire link graph. Screen recording is
+// controlled via LerpSystem.RecorderBridge after a short countdown delay.
 Scope {
     id: root
 
@@ -25,7 +25,6 @@ Scope {
     property int runSerial: 0
     property int launchedSerial: 0
 
-    readonly property string runtimeSpec: ""
     readonly property string micColor: "#FF9F0A"
     readonly property string camColor: "#30D158"
     readonly property string shareColor: "#BF5AF2"
@@ -34,8 +33,6 @@ Scope {
     readonly property var privacyDots: buildDots()
     readonly property bool privacyAny: privacyDots.length > 0
     readonly property var privacyRows: buildRows()
-
-    readonly property string recorderScript: Paths.asset("lerp-recorder.sh")
 
     function str(value) {
         return value === undefined || value === null ? "" : String(value);
@@ -158,12 +155,12 @@ Scope {
             launchDelay.stop();
             recording = false;
             if (recRun) {
-                Quickshell.execDetached(["/bin/sh", root.recorderScript, "stop", runtimeSpec]);
+                RecorderBridge.stopRecording();
                 forceStop.restart();
             }
             return;
         }
-        if (recRun || recorder.running)
+        if (recRun || RecorderBridge.running)
             return;
 
         var dir = recordDirectory();
@@ -193,15 +190,9 @@ Scope {
         objects: Pipewire.linkGroups.values
     }
 
-    Process {
-        id: orphanScan
-        command: ["/bin/sh", root.recorderScript, "orphans"]
-    }
-
-    Process {
-        id: recorder
-        running: root.recRun
-        onExited: (code, status) => {
+    Connections {
+        target: RecorderBridge
+        function onRecordingFinished(ok, message) {
             if (root.launchedSerial !== root.runSerial)
                 return;
             root.recRun = false;
@@ -209,10 +200,6 @@ Scope {
             forceStop.stop();
             root.recording = false;
             root.launchedSerial = 0;
-            Quickshell.execDetached(["/bin/sh", root.recorderScript, "cleanup",
-                                     root.runtimeSpec,
-                                     root.recAllOutputs ? "1" : "0", root.recordFile,
-                                     String(code), String(root.recOutputCount)]);
         }
     }
 
@@ -221,12 +208,17 @@ Scope {
         interval: 900
         onTriggered: {
             root.launchedSerial = root.runSerial;
-            recorder.command = ["/bin/sh", root.recorderScript, "record",
-                                root.runtimeSpec, root.recordFile,
-                                root.recordOutputs().join("\n"),
-                                root.recordAudioSetting() ? "1" : "0",
-                                root.recAllOutputs ? "1" : "0"];
-            root.recRun = true;
+            var started = RecorderBridge.startRecording(
+                root.recordFile,
+                root.recordOutputs(),
+                root.recordAudioSetting(),
+                root.recAllOutputs);
+            if (started) {
+                root.recRun = true;
+            } else {
+                root.recording = false;
+                root.launchedSerial = 0;
+            }
         }
     }
 
@@ -245,5 +237,5 @@ Scope {
         onTriggered: root.recSecs++
     }
 
-    Component.onCompleted: orphanScan.running = true
+    Component.onCompleted: RecorderBridge.cleanupOrphans()
 }

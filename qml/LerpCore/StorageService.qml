@@ -20,6 +20,7 @@ Scope {
     property string errorText: ""
     property var blockingApps: []
     property var volumes: []
+    readonly property var volumesModel: root._bridge && root._bridge.volumesModel !== undefined ? root._bridge.volumesModel : null
 
     property string _pendingOp: ""
     property string _pendingTarget: ""
@@ -50,20 +51,29 @@ Scope {
         _pendingLockQueue = [];
     }
 
-    function refreshVolumes() {
-        if (!root._bridge || typeof root._bridge.volumes !== "function") {
-            volumes = [];
-            return [];
-        }
-        var raw = root._bridge.volumes();
+    function _normalizeVolumes(raw) {
         var list = [];
         if (raw && typeof raw === "object" && typeof raw.length === "number") {
             for (var i = 0; i < raw.length; i++) {
                 if (raw[i]) list.push(raw[i]);
             }
         }
-        volumes = list;
         return list;
+    }
+
+    function refreshVolumes() {
+        if (!root._bridge) {
+            volumes = [];
+            return [];
+        }
+        if (typeof root._bridge.refreshVolumes === "function")
+            root._bridge.refreshVolumes();
+        if (typeof root._bridge.volumes === "function") {
+            var list = _normalizeVolumes(root._bridge.volumes());
+            volumes = list;
+            return list;
+        }
+        return volumes;
     }
 
     function _findVolume(target) {
@@ -348,7 +358,14 @@ Scope {
         ignoreUnknownSignals: true
 
         function onVolumesChanged() {
-            root.refreshVolumes();
+            if (root._bridge && typeof root._bridge.refreshVolumes === "function")
+                root._bridge.refreshVolumes();
+            else
+                root.refreshVolumes();
+        }
+
+        function onVolumesReady(vols) {
+            root.volumes = root._normalizeVolumes(vols);
         }
 
         function onUnlocked(objectPath, cleartextPath) {

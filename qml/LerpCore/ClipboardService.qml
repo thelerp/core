@@ -34,6 +34,7 @@ Scope {
     property string clipState: "unknown"
     property bool _clipStarted: false
     property var clipEntries: []
+    readonly property var clipModel: root._bridge && root._bridge.entriesModel !== undefined ? root._bridge.entriesModel : null
     property bool clipLoading: false
     readonly property string clipDir: Paths.cache("lerp/bar")
     readonly property string clipTimes: clipDir + "/clip-times"
