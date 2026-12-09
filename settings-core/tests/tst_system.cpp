@@ -1,4 +1,6 @@
+#include "A11yBridge.h"
 #include "AccountsBridge.h"
+#include "AsyncTask.h"
 #include "BackdropShape.h"
 #include "Brightness.h"
 #include "CapsLock.h"
@@ -6,16 +8,24 @@
 #include "GSettingsBridge.h"
 #include "HyprlandRequest.h"
 #include "ImeBridge.h"
+#include "KeyedListModel.h"
 #include "NetworkBridge.h"
 #include "NetworkHelpers.h"
 #include "PortalDialogs.h"
 #include "PortalSettings.h"
+#include "PowerBridge.h"
+#include "PrintersBridge.h"
 #include "ProcessInfo.h"
+#include "RecorderBridge.h"
+#include "SecurityBridge.h"
+#include "ShortcutsBridge.h"
+#include "SysHelper.h"
 #include "SystemInfo.h"
 #include "SystemInhibitor.h"
 #include "SystemdBridge.h"
 #include "ThemeSync.h"
 #include "UDisks2Bridge.h"
+#include "UpdatesBridge.h"
 
 #include <QDBusAbstractAdaptor>
 #include <QDBusArgument>
@@ -44,15 +54,20 @@
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QThreadPool>
 #include <QWaitCondition>
 #include <QtTest>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <linux/capability.h>
 #include <linux/rfkill.h>
+#include <memory>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -862,6 +877,578 @@ public slots:
     }
 };
 
+using TestPermissionMap = QMap<QString, QStringList>;
+Q_DECLARE_METATYPE(TestPermissionMap)
+
+class MockPermissionStore : public QObject, protected QDBusContext
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.impl.portal.PermissionStore")
+
+public:
+    QMap<QString, QMap<QString, TestPermissionMap>> store;
+    int listCalls = 0;
+    int lookupCalls = 0;
+    int deleteCalls = 0;
+    QString lastDeletedTable;
+    QString lastDeletedId;
+    QString lastDeletedApp;
+
+public slots:
+    QStringList List(const QString &table)
+    {
+        ++listCalls;
+        return store.value(table).keys();
+    }
+
+    TestPermissionMap Lookup(const QString &table, const QString &id, QDBusVariant &data)
+    {
+        ++lookupCalls;
+        data = QDBusVariant(QVariant(QString()));
+        return store.value(table).value(id);
+    }
+
+    void DeletePermission(const QString &table, const QString &id, const QString &app)
+    {
+        ++deleteCalls;
+        lastDeletedTable = table;
+        lastDeletedId = id;
+        lastDeletedApp = app;
+        if (store.contains(table) && store[table].contains(id)) {
+            store[table][id].remove(app);
+            if (store[table][id].isEmpty())
+                store[table].remove(id);
+        }
+    }
+};
+
+using TestPowerProfileList = QList<QVariantMap>;
+Q_DECLARE_METATYPE(TestPowerProfileList)
+
+class MockPowerProfiles : public QObject, protected QDBusContext
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.UPower.PowerProfiles")
+    Q_PROPERTY(QString ActiveProfile READ activeProfile WRITE setActiveProfile)
+    Q_PROPERTY(TestPowerProfileList Profiles READ profiles)
+
+public:
+    QString currentProfile = QStringLiteral("balanced");
+    TestPowerProfileList availableProfiles = {
+        QVariantMap{{QStringLiteral("Profile"), QStringLiteral("power-saver")},
+                    {QStringLiteral("Driver"), QStringLiteral("platform_profile")}},
+        QVariantMap{{QStringLiteral("Profile"), QStringLiteral("balanced")},
+                    {QStringLiteral("Driver"), QStringLiteral("platform_profile")}},
+        QVariantMap{{QStringLiteral("Profile"), QStringLiteral("performance")},
+                    {QStringLiteral("Driver"), QStringLiteral("platform_profile")}},
+    };
+    int setCalls = 0;
+    QString lastSetProfile;
+    bool lastSetPolkit = false;
+
+    QString activeProfile() const { return currentProfile; }
+    void setActiveProfile(const QString &profile)
+    {
+        ++setCalls;
+        lastSetProfile = profile;
+        if (calledFromDBus())
+            lastSetPolkit = message().isInteractiveAuthorizationAllowed();
+        currentProfile = profile;
+    }
+
+    TestPowerProfileList profiles() const { return availableProfiles; }
+};
+
+struct TestUPowerHistoryItem
+{
+    quint32 ts = 0;
+    double pct = 0.0;
+    quint32 state = 0;
+};
+Q_DECLARE_METATYPE(TestUPowerHistoryItem)
+Q_DECLARE_METATYPE(QList<TestUPowerHistoryItem>)
+
+QDBusArgument &operator<<(QDBusArgument &arg, const TestUPowerHistoryItem &item)
+{
+    arg.beginStructure();
+    arg << item.ts << item.pct << item.state;
+    arg.endStructure();
+    return arg;
+}
+
+const QDBusArgument &operator>>(const QDBusArgument &arg, TestUPowerHistoryItem &item)
+{
+    arg.beginStructure();
+    arg >> item.ts >> item.pct >> item.state;
+    arg.endStructure();
+    return arg;
+}
+
+class MockUPowerDevice : public QObject, protected QDBusContext
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.UPower.Device")
+    Q_PROPERTY(bool ChargeThresholdSupported READ chargeThresholdSupported)
+    Q_PROPERTY(bool ChargeThresholdEnabled READ chargeThresholdEnabled)
+    Q_PROPERTY(quint32 ChargeStartThreshold READ chargeStartThreshold)
+    Q_PROPERTY(quint32 ChargeEndThreshold READ chargeEndThreshold)
+
+public:
+    QList<TestUPowerHistoryItem> historyItems;
+    int getHistoryCalls = 0;
+    QString lastType;
+    quint32 lastTimespan = 0;
+    quint32 lastResolution = 0;
+
+    bool thresholdSupported = true;
+    bool thresholdEnabled = false;
+    quint32 startThreshold = 75U;
+    quint32 endThreshold = 80U;
+    int enableThresholdCalls = 0;
+    bool lastEnableThreshold = false;
+    bool lastEnableThresholdPolkit = false;
+
+    bool chargeThresholdSupported() const { return thresholdSupported; }
+    bool chargeThresholdEnabled() const { return thresholdEnabled; }
+    quint32 chargeStartThreshold() const { return startThreshold; }
+    quint32 chargeEndThreshold() const { return endThreshold; }
+
+public slots:
+    QList<TestUPowerHistoryItem> GetHistory(const QString &type,
+                                            quint32 timespan,
+                                            quint32 resolution)
+    {
+        ++getHistoryCalls;
+        lastType = type;
+        lastTimespan = timespan;
+        lastResolution = resolution;
+        return historyItems;
+    }
+
+    void EnableChargeThreshold(bool enabled)
+    {
+        ++enableThresholdCalls;
+        lastEnableThreshold = enabled;
+        if (calledFromDBus())
+            lastEnableThresholdPolkit = message().isInteractiveAuthorizationAllowed();
+        thresholdEnabled = enabled;
+    }
+};
+
+class MockA11yHyprServer : public QThread
+{
+    Q_OBJECT
+
+public:
+    QString path;
+    QHash<QString, QByteArray> replies;
+    QByteArray defaultReply = QByteArrayLiteral("ok");
+    QStringList receivedCommands;
+    QMutex mutex;
+
+    QMutex readyMutex;
+    QWaitCondition readyCond;
+    bool initialized = false;
+    bool ready = false;
+
+    void run() override
+    {
+        QLocalServer server;
+        QLocalServer::removeServer(path);
+        const bool ok = server.listen(path);
+
+        if (ok) {
+            connect(&server, &QLocalServer::newConnection, &server, [&]() {
+                while (QLocalSocket *socket = server.nextPendingConnection()) {
+                    connect(socket, &QLocalSocket::readyRead, socket, [&, socket]() {
+                        const QString cmd = QString::fromUtf8(socket->readAll());
+                        QByteArray resp;
+                        {
+                            QMutexLocker lock(&mutex);
+                            receivedCommands.append(cmd);
+                            resp = replies.value(cmd, defaultReply);
+                        }
+                        socket->write(resp);
+                        socket->flush();
+                        socket->disconnectFromServer();
+                    });
+                    connect(socket, &QLocalSocket::disconnected, socket, &QObject::deleteLater);
+                }
+            });
+        }
+
+        {
+            QMutexLocker lock(&readyMutex);
+            ready = ok;
+            initialized = true;
+            readyCond.wakeAll();
+        }
+
+        if (ok)
+            exec();
+    }
+};
+
+class MockSsipServer : public QThread
+{
+    Q_OBJECT
+
+public:
+    QString path;
+    QStringList receivedCommands;
+    QList<QByteArray> receivedData;
+    QMutex mutex;
+
+    QMutex readyMutex;
+    QWaitCondition readyCond;
+    bool initialized = false;
+    bool ready = false;
+
+    void run() override
+    {
+        QLocalServer server;
+        QLocalServer::removeServer(path);
+        const bool ok = server.listen(path);
+
+        if (ok) {
+            connect(&server, &QLocalServer::newConnection, &server, [&]() {
+                while (QLocalSocket *socket = server.nextPendingConnection()) {
+                    struct ConnState
+                    {
+                        QByteArray buffer;
+                        bool inDataMode = false;
+                        QByteArray dataAccum;
+                    };
+                    auto state = std::make_shared<ConnState>();
+                    connect(socket, &QLocalSocket::readyRead, socket, [&, socket, state]() {
+                        state->buffer.append(socket->readAll());
+                        while (true) {
+                            const qsizetype nl = state->buffer.indexOf('\n');
+                            if (nl < 0)
+                                break;
+                            QByteArray line = state->buffer.left(nl);
+                            state->buffer.remove(0, nl + 1);
+                            if (line.endsWith('\r'))
+                                line.chop(1);
+
+                            if (state->inDataMode) {
+                                if (line == ".") {
+                                    {
+                                        QMutexLocker lock(&mutex);
+                                        receivedData.append(state->dataAccum);
+                                    }
+                                    state->dataAccum.clear();
+                                    state->inDataMode = false;
+                                    socket->write("225 OK\r\n");
+                                    socket->flush();
+                                } else {
+                                    if (!state->dataAccum.isEmpty())
+                                        state->dataAccum.append("\r\n");
+                                    state->dataAccum.append(line);
+                                }
+                                continue;
+                            }
+
+                            {
+                                QMutexLocker lock(&mutex);
+                                receivedCommands.append(QString::fromUtf8(line));
+                            }
+
+                            if (line.startsWith("SET SELF CLIENT_NAME ")) {
+                                socket->write("208 OK\r\n");
+                            } else if (line == "LIST SYNTHESIS_VOICES") {
+                                socket->write("249-en-us\ten\tnone\r\n"
+                                              "249-en-gb\ten\tnone\r\n"
+                                              "249 OK\r\n");
+                            } else if (line.startsWith("SET SELF RATE ")) {
+                                socket->write("203 OK\r\n");
+                            } else if (line.startsWith("SET SELF SYNTHESIS_VOICE ")) {
+                                socket->write("209 OK\r\n");
+                            } else if (line == "SPEAK") {
+                                state->inDataMode = true;
+                                state->dataAccum.clear();
+                                socket->write("230 OK\r\n");
+                            } else if (line == "QUIT") {
+                                socket->write("231 OK\r\n");
+                            } else {
+                                socket->write("300 ERR UNKNOWN\r\n");
+                            }
+                            socket->flush();
+                        }
+                    });
+                    connect(socket, &QLocalSocket::disconnected, socket, &QObject::deleteLater);
+                }
+            });
+        }
+
+        {
+            QMutexLocker lock(&readyMutex);
+            ready = ok;
+            initialized = true;
+            readyCond.wakeAll();
+        }
+
+        if (ok)
+            exec();
+    }
+};
+
+struct TestPolkitSubject
+{
+    QString kind;
+    QVariantMap details;
+};
+Q_DECLARE_METATYPE(TestPolkitSubject)
+
+struct TestPolkitAuthResult
+{
+    bool isAuthorized = false;
+    bool isChallenge = false;
+    QMap<QString, QString> details;
+};
+Q_DECLARE_METATYPE(TestPolkitAuthResult)
+
+QDBusArgument &operator<<(QDBusArgument &arg, const TestPolkitSubject &subject)
+{
+    arg.beginStructure();
+    arg << subject.kind << subject.details;
+    arg.endStructure();
+    return arg;
+}
+
+const QDBusArgument &operator>>(const QDBusArgument &arg, TestPolkitSubject &subject)
+{
+    arg.beginStructure();
+    arg >> subject.kind >> subject.details;
+    arg.endStructure();
+    return arg;
+}
+
+QDBusArgument &operator<<(QDBusArgument &arg, const TestPolkitAuthResult &result)
+{
+    arg.beginStructure();
+    arg << result.isAuthorized << result.isChallenge << result.details;
+    arg.endStructure();
+    return arg;
+}
+
+const QDBusArgument &operator>>(const QDBusArgument &arg, TestPolkitAuthResult &result)
+{
+    arg.beginStructure();
+    arg >> result.isAuthorized >> result.isChallenge >> result.details;
+    arg.endStructure();
+    return arg;
+}
+
+class MockPolkitAuthority : public QObject, protected QDBusContext
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.PolicyKit1.Authority")
+
+public:
+    bool authorizeNext = false;
+    int callCount = 0;
+    QString lastActionId;
+    QString lastSubjectKind;
+    QString lastCallerName;
+    quint32 lastFlags = 0;
+
+public slots:
+    TestPolkitAuthResult CheckAuthorization(const TestPolkitSubject &subject,
+                                            const QString &actionId,
+                                            const QMap<QString, QString> &details,
+                                            quint32 flags,
+                                            const QString &cancellationId)
+    {
+        Q_UNUSED(details)
+        Q_UNUSED(cancellationId)
+        ++callCount;
+        lastActionId = actionId;
+        lastSubjectKind = subject.kind;
+        lastCallerName = subject.details.value(QStringLiteral("name")).toString();
+        lastFlags = flags;
+        return TestPolkitAuthResult{authorizeNext, false, {}};
+    }
+};
+
+class MockSysHelper : public QObject, protected QDBusContext
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.lerp.SysHelper")
+
+public:
+    bool denyNext = false;
+    int chargeThresholdCalls = 0;
+    QString lastBatteryName;
+    uint lastLimitPercent = 0;
+    int ufwEnabledCalls = 0;
+    bool lastUfwEnabled = false;
+    int ufwOptionsCalls = 0;
+    bool lastBlockAll = false;
+    bool lastStealth = false;
+    bool lastLogging = false;
+    bool lastPolkit = false;
+
+public slots:
+    Q_SCRIPTABLE void SetChargeThreshold(const QString &batteryName, uint limitPercent)
+    {
+        ++chargeThresholdCalls;
+        lastBatteryName = batteryName;
+        lastLimitPercent = limitPercent;
+        if (calledFromDBus())
+            lastPolkit = message().isInteractiveAuthorizationAllowed();
+        if (denyNext) {
+            sendErrorReply(QStringLiteral("org.freedesktop.DBus.Error.AccessDenied"),
+                           QStringLiteral("Not authorized."));
+        }
+    }
+
+    Q_SCRIPTABLE void SetUfwEnabled(bool enabled)
+    {
+        ++ufwEnabledCalls;
+        lastUfwEnabled = enabled;
+        if (calledFromDBus())
+            lastPolkit = message().isInteractiveAuthorizationAllowed();
+        if (denyNext) {
+            sendErrorReply(QStringLiteral("org.freedesktop.DBus.Error.AccessDenied"),
+                           QStringLiteral("Not authorized."));
+        }
+    }
+
+    Q_SCRIPTABLE void SetUfwOptions(bool blockAll, bool stealth, bool logging)
+    {
+        ++ufwOptionsCalls;
+        lastBlockAll = blockAll;
+        lastStealth = stealth;
+        lastLogging = logging;
+        if (calledFromDBus())
+            lastPolkit = message().isInteractiveAuthorizationAllowed();
+        if (denyNext) {
+            sendErrorReply(QStringLiteral("org.freedesktop.DBus.Error.AccessDenied"),
+                           QStringLiteral("Not authorized."));
+        }
+    }
+};
+
+class MockRichNmManager : public QObject, protected QDBusContext
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.NetworkManager")
+    Q_PROPERTY(QList<QDBusObjectPath> ActiveConnections READ activeConnections)
+
+public:
+    QList<QDBusObjectPath> devices;
+    QList<QDBusObjectPath> activeCons;
+
+    QList<QDBusObjectPath> activeConnections() const { return activeCons; }
+
+public slots:
+    QList<QDBusObjectPath> GetDevices() const { return devices; }
+};
+
+class MockRichAccounts : public QObject, protected QDBusContext
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.Accounts")
+
+public:
+    QList<QDBusObjectPath> cachedUsers;
+
+public slots:
+    QList<QDBusObjectPath> ListCachedUsers() const { return cachedUsers; }
+};
+
+class MockRichAccountsUser : public QObject
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.Accounts.User")
+    Q_PROPERTY(QString UserName READ userName)
+    Q_PROPERTY(quint64 Uid READ uid)
+    Q_PROPERTY(bool SystemAccount READ systemAccount)
+    Q_PROPERTY(int AccountType READ accountType)
+    Q_PROPERTY(QString RealName READ realName)
+    Q_PROPERTY(QString HomeDirectory READ homeDirectory)
+    Q_PROPERTY(QString Shell READ shell)
+    Q_PROPERTY(QString IconFile READ iconFile)
+    Q_PROPERTY(bool Locked READ locked)
+    Q_PROPERTY(bool AutomaticLogin READ automaticLogin)
+
+public:
+    QString propUserName;
+    quint64 propUid = 1000;
+    bool propSystemAccount = false;
+    int propAccountType = 0;
+    QString propRealName;
+    QString propHomeDirectory;
+    QString propShell = QStringLiteral("/bin/bash");
+    QString propIconFile;
+    bool propLocked = false;
+    bool propAutomaticLogin = false;
+
+    QString userName() const { return propUserName; }
+    quint64 uid() const { return propUid; }
+    bool systemAccount() const { return propSystemAccount; }
+    int accountType() const { return propAccountType; }
+    QString realName() const { return propRealName; }
+    QString homeDirectory() const { return propHomeDirectory; }
+    QString shell() const { return propShell; }
+    QString iconFile() const { return propIconFile; }
+    bool locked() const { return propLocked; }
+    bool automaticLogin() const { return propAutomaticLogin; }
+};
+
+class MockRichSystemd : public QObject
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.systemd1.Manager")
+
+public:
+    QString unitFileState = QStringLiteral("enabled");
+    QDBusObjectPath unitPath = QDBusObjectPath(QStringLiteral("/org/freedesktop/systemd1/unit/sshd_2eservice"));
+
+public slots:
+    void Subscribe() {}
+    void Unsubscribe() {}
+
+    QString GetUnitFileState(const QString &unit) const
+    {
+        Q_UNUSED(unit)
+        return unitFileState;
+    }
+
+    QDBusObjectPath LoadUnit(const QString &unit) const
+    {
+        Q_UNUSED(unit)
+        return unitPath;
+    }
+};
+
+class MockRichSystemdUnit : public QObject
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.systemd1.Unit")
+    Q_PROPERTY(QString LoadState READ loadState)
+    Q_PROPERTY(QString ActiveState READ activeState)
+    Q_PROPERTY(QString SubState READ subState)
+    Q_PROPERTY(QString UnitFileState READ unitFileState)
+
+public:
+    QString propLoadState = QStringLiteral("loaded");
+    QString propActiveState = QStringLiteral("active");
+    QString propSubState = QStringLiteral("running");
+    QString propUnitFileState = QStringLiteral("enabled");
+
+    QString loadState() const { return propLoadState; }
+    QString activeState() const { return propActiveState; }
+    QString subState() const { return propSubState; }
+    QString unitFileState() const { return propUnitFileState; }
+};
+
+class MockSignalEmitter : public QObject
+{
+    Q_OBJECT
+};
+
 class TestSystem : public QObject
 {
     Q_OBJECT
@@ -914,6 +1501,21 @@ private slots:
     void udisks2BridgeHelpersAndMockDBus();
     void networkBridgeWifiMockDBus();
     void imeBridgeAndProcessTerminate();
+    void securityBridgeHelpersAndMockDBus();
+    void powerBridgeHelpersAndMockDBus();
+    void printersBridgeHelpersAndPaperSize();
+    void printersBridgeSaneScanners();
+    void a11yBridgeHelpersStateAndHyprSocket();
+    void a11yBridgeSsipSpeech();
+    void evdevLayoutsKbdBacklightAndIpv4();
+    void updatesBridgeHelpersAndNativeProbes();
+    void shortcutsBridgePersistenceAndHyprSocket();
+    void recorderBridgeHelpersAndEncoderProbe();
+    void keyedListModelSurgicalDiff();
+    void asyncRunnerGenerationCancellation();
+    void sysHelperValidatorsAndPolkitAuth();
+    void liveDbusSignalSubscriptions();
+    void asyncRefreshAndReactiveModels();
 };
 
 void TestSystem::portalSchemeParsing()
@@ -928,13 +1530,12 @@ void TestSystem::portalSchemeParsing()
 
 void TestSystem::backlightNetlinkAndUeventFilter()
 {
-    const QByteArray matchPacket(
-        "change@/devices/pci0000:00/backlight/intel_backlight\0ACTION=change\0SUBSYSTEM=backlight\0",
-        91);
-    const QByteArray otherSubsystem(
-        "change@/devices/virtual/power_supply/BAT0\0ACTION=change\0SUBSYSTEM=power_supply\0", 80);
-    const QByteArray partialMatch(
-        "change@/devices/backlight\0SUBSYSTEM=backlight_extra\0", 52);
+    const QByteArray matchPacket = QByteArrayLiteral(
+        "change@/devices/pci0000:00/backlight/intel_backlight\0ACTION=change\0SUBSYSTEM=backlight\0");
+    const QByteArray otherSubsystem = QByteArrayLiteral(
+        "change@/devices/virtual/power_supply/BAT0\0ACTION=change\0SUBSYSTEM=power_supply\0");
+    const QByteArray partialMatch = QByteArrayLiteral(
+        "change@/devices/backlight\0SUBSYSTEM=backlight_extra\0");
 
     QVERIFY(Brightness::isBacklightUevent(matchPacket));
     QVERIFY(!Brightness::isBacklightUevent(otherSubsystem));
@@ -3012,10 +3613,18 @@ void TestSystem::securityValidatorsAndRejectionGuards()
     QVERIFY(!GSettingsBridge::isAllowedWriteKey(QStringLiteral("org.example.arbitrary"),
                                                 QStringLiteral("any-key")));
     QVERIFY(!GSettingsBridge::isAllowedWriteKey(QStringLiteral("org.gnome.desktop.interface"),
-                                                QStringLiteral("gtk-theme")));
+                                                QStringLiteral("clock-format")));
     QVERIFY(!GSettingsBridge::isAllowedWriteKey(QString(), QStringLiteral("mode")));
     QVERIFY(!GSettingsBridge::isAllowedWriteKey(QStringLiteral("org.gnome.system.proxy"), QString()));
 
+    QVERIFY(GSettingsBridge::isAllowedWriteKey(QStringLiteral("org.gnome.desktop.interface"),
+                                               QStringLiteral("color-scheme")));
+    QVERIFY(GSettingsBridge::isAllowedWriteKey(QStringLiteral("org.gnome.desktop.interface"),
+                                               QStringLiteral("gtk-theme")));
+    QVERIFY(GSettingsBridge::isAllowedWriteKey(QStringLiteral("org.gnome.desktop.interface"),
+                                               QStringLiteral("icon-theme")));
+    QVERIFY(GSettingsBridge::isAllowedWriteKey(QStringLiteral("org.gnome.desktop.interface"),
+                                               QStringLiteral("font-name")));
     QVERIFY(GSettingsBridge::isAllowedWriteKey(QStringLiteral("org.gnome.desktop.interface"),
                                                QStringLiteral("overlay-scrolling")));
     QVERIFY(GSettingsBridge::isAllowedWriteKey(QStringLiteral("org.gnome.desktop.a11y.interface"),
@@ -4971,6 +5580,3592 @@ void TestSystem::imeBridgeAndProcessTerminate()
     QTest::qWait(50);
     readOnServer([&]() { setCalls = server.controller->setCalls; });
     QCOMPARE(setCalls, 1);
+}
+
+void TestSystem::securityBridgeHelpersAndMockDBus()
+{
+    // parseSecureBootBytes
+    QCOMPARE(SecurityBridge::parseSecureBootBytes(QByteArray("\0\0\0\0\x01", 5)),
+             QStringLiteral("enabled"));
+    QCOMPARE(SecurityBridge::parseSecureBootBytes(QByteArray("\x06\0\0\0\x01", 5)),
+             QStringLiteral("enabled"));
+    QCOMPARE(SecurityBridge::parseSecureBootBytes(QByteArray("\0\0\0\0\0", 5)),
+             QStringLiteral("disabled"));
+    QCOMPARE(SecurityBridge::parseSecureBootBytes(QByteArray()),
+             QStringLiteral("unknown"));
+    QCOMPARE(SecurityBridge::parseSecureBootBytes(QByteArray("\0\0\0\0", 4)),
+             QStringLiteral("unknown"));
+    QCOMPARE(SecurityBridge::parseSecureBootBytes(QByteArray("\0\0\0\0\x02", 5)),
+             QStringLiteral("unknown"));
+    QCOMPARE(SecurityBridge::parseSecureBootBytes(QByteArray("\0\0\0\0\xff", 5)),
+             QStringLiteral("unknown"));
+
+    // parseUfwConf
+    {
+        const QVariantMap parsed = SecurityBridge::parseUfwConf(QStringLiteral(
+            "# /etc/ufw/ufw.conf\n"
+            "# ENABLED=no\n"
+            "ENABLED=yes\n"
+            "LOGLEVEL=low\n"));
+        QCOMPARE(parsed.value(QStringLiteral("enabled")).toBool(), true);
+        QCOMPARE(parsed.value(QStringLiteral("logLevel")).toString(), QStringLiteral("low"));
+        QCOMPARE(parsed.value(QStringLiteral("logging")).toBool(), true);
+    }
+    {
+        const QVariantMap parsed = SecurityBridge::parseUfwConf(QStringLiteral(
+            "ENABLED=\"no\" # disabled\n"
+            "LOGLEVEL='off' # quiet\n"));
+        QCOMPARE(parsed.value(QStringLiteral("enabled")).toBool(), false);
+        QCOMPARE(parsed.value(QStringLiteral("logLevel")).toString(), QStringLiteral("off"));
+        QCOMPARE(parsed.value(QStringLiteral("logging")).toBool(), false);
+    }
+    {
+        const QVariantMap parsed = SecurityBridge::parseUfwConf(QStringLiteral(
+            "ENABLED = \"YES\" # inline comment\n"
+            "LOGLEVEL = 'medium' # inline comment\n"));
+        QCOMPARE(parsed.value(QStringLiteral("enabled")).toBool(), true);
+        QCOMPARE(parsed.value(QStringLiteral("logLevel")).toString(), QStringLiteral("medium"));
+        QCOMPARE(parsed.value(QStringLiteral("logging")).toBool(), true);
+    }
+
+    // parseDefaultUfw
+    QCOMPARE(SecurityBridge::parseDefaultUfw(QStringLiteral(
+                 "# default policy\nDEFAULT_INPUT_POLICY=\"ACCEPT\"\n")),
+             false);
+    QCOMPARE(SecurityBridge::parseDefaultUfw(QStringLiteral(
+                 "DEFAULT_INPUT_POLICY=\"DROP\"\n")),
+             true);
+    QCOMPARE(SecurityBridge::parseDefaultUfw(QStringLiteral(
+                 "DEFAULT_INPUT_POLICY='REJECT' # strict\n")),
+             true);
+    QCOMPARE(SecurityBridge::parseDefaultUfw(QStringLiteral(
+                 "# DEFAULT_INPUT_POLICY=\"ACCEPT\"\n")),
+             true);
+
+    // parseUfwBeforeRules
+    QCOMPARE(SecurityBridge::parseUfwBeforeRules(QStringLiteral(
+                 "# ok icmp codes for INPUT\n"
+                 "-A ufw-before-input -p icmp --icmp-type echo-request -j DROP\n")),
+             true);
+    QCOMPARE(SecurityBridge::parseUfwBeforeRules(QStringLiteral(
+                 "-A ufw-before-input -p icmp --icmp-type echo-request -j ACCEPT\n")),
+             false);
+    QCOMPARE(SecurityBridge::parseUfwBeforeRules(QStringLiteral(
+                 "# -A ufw-before-input -p icmp --icmp-type echo-request -j DROP\n")),
+             false);
+
+    // scanPamForFprintd
+    {
+        QTemporaryDir pamDir;
+        QTemporaryDir outsideDir;
+        QVERIFY(pamDir.isValid());
+        QVERIFY(outsideDir.isValid());
+
+        // Commented-only file must not match.
+        QVERIFY(writeBytes(pamDir.filePath(QStringLiteral("system-auth")),
+                           "# auth sufficient pam_fprintd.so\n"
+                           "auth required pam_unix.so # pam_fprintd.so\n"));
+        QCOMPARE(SecurityBridge::scanPamForFprintd(pamDir.path()), false);
+
+        // Symlink pointing outside pamDir must be rejected (AT_SYMLINK_NOFOLLOW / O_NOFOLLOW).
+        const QString outsideFile = outsideDir.filePath(QStringLiteral("evil-pam"));
+        QVERIFY(writeBytes(outsideFile, "auth sufficient pam_fprintd.so\n"));
+        QVERIFY(QFile::link(outsideFile, pamDir.filePath(QStringLiteral("symlinked-auth"))));
+        QCOMPARE(SecurityBridge::scanPamForFprintd(pamDir.path()), false);
+
+        // Regular file with uncommented pam_fprintd.so must match.
+        QVERIFY(writeBytes(pamDir.filePath(QStringLiteral("login")),
+                           "auth sufficient pam_fprintd.so\n"));
+        QCOMPARE(SecurityBridge::scanPamForFprintd(pamDir.path()), true);
+    }
+
+    // mapPortalCategory (all 7 categories + audio alias + unknowns)
+    QCOMPARE(SecurityBridge::mapPortalCategory(QStringLiteral("location"), QStringLiteral("location")),
+             QStringLiteral("location"));
+    QCOMPARE(SecurityBridge::mapPortalCategory(QStringLiteral("devices"), QStringLiteral("camera")),
+             QStringLiteral("camera"));
+    QCOMPARE(SecurityBridge::mapPortalCategory(QStringLiteral("devices"), QStringLiteral("microphone")),
+             QStringLiteral("microphone"));
+    QCOMPARE(SecurityBridge::mapPortalCategory(QStringLiteral("devices"), QStringLiteral("audio")),
+             QStringLiteral("microphone"));
+    QCOMPARE(SecurityBridge::mapPortalCategory(QStringLiteral("screencast"), QStringLiteral("screencast")),
+             QStringLiteral("screencast"));
+    QCOMPARE(SecurityBridge::mapPortalCategory(QStringLiteral("documents"), QStringLiteral("doc1")),
+             QStringLiteral("files"));
+    QCOMPARE(SecurityBridge::mapPortalCategory(QStringLiteral("background"), QStringLiteral("background")),
+             QStringLiteral("background"));
+    QCOMPARE(SecurityBridge::mapPortalCategory(QStringLiteral("notifications"), QStringLiteral("notifications")),
+             QStringLiteral("notifications"));
+    QCOMPARE(SecurityBridge::mapPortalCategory(QStringLiteral("devices"), QStringLiteral("speakers")),
+             QString());
+    QCOMPARE(SecurityBridge::mapPortalCategory(QStringLiteral("unknown"), QStringLiteral("foo")),
+             QString());
+
+    // privacyInfo(), firewallStatus(), fingerprintInfo() with filesystem overrides
+    QTemporaryDir efiDir;
+    QTemporaryDir etcDir;
+    QTemporaryDir pamDir;
+    QVERIFY(efiDir.isValid());
+    QVERIFY(etcDir.isValid());
+    QVERIFY(pamDir.isValid());
+
+    QVERIFY(writeBytes(
+        efiDir.filePath(QStringLiteral("SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")),
+        QByteArray("\x06\0\0\0\x01", 5)));
+    QVERIFY(QDir().mkpath(etcDir.filePath(QStringLiteral("ufw"))));
+    QVERIFY(QDir().mkpath(etcDir.filePath(QStringLiteral("default"))));
+    QVERIFY(writeBytes(etcDir.filePath(QStringLiteral("ufw/ufw.conf")),
+                       "ENABLED=yes\nLOGLEVEL=medium\n"));
+    QVERIFY(writeBytes(etcDir.filePath(QStringLiteral("default/ufw")),
+                       "DEFAULT_INPUT_POLICY=\"DROP\"\n"));
+    QVERIFY(writeBytes(etcDir.filePath(QStringLiteral("ufw/before.rules")),
+                       "-A ufw-before-input -p icmp --icmp-type echo-request -j DROP\n"));
+    QVERIFY(writeBytes(pamDir.filePath(QStringLiteral("sudo")),
+                       "auth sufficient pam_fprintd.so\n"));
+
+    ScopedEnvVar envSecBus("LERP_SECURITY_BUS", "session");
+    ScopedEnvVar envEfi("LERP_EFIVARS_ROOT", efiDir.path().toUtf8());
+    ScopedEnvVar envEtc("LERP_ETC_ROOT", etcDir.path().toUtf8());
+    ScopedEnvVar envPam("LERP_PAM_DIR", pamDir.path().toUtf8());
+
+    SecurityBridge bridge;
+    {
+        const QVariantMap fw = bridge.firewallStatus();
+        QCOMPARE(fw.value(QStringLiteral("backend")).toString(), QStringLiteral("ufw"));
+        QCOMPARE(fw.value(QStringLiteral("active")).toBool(), true);
+        QCOMPARE(fw.value(QStringLiteral("blockAll")).toBool(), true);
+        QCOMPARE(fw.value(QStringLiteral("stealth")).toBool(), true);
+        QCOMPARE(fw.value(QStringLiteral("logging")).toBool(), true);
+        QCOMPARE(fw.value(QStringLiteral("loggingLevel")).toString(), QStringLiteral("medium"));
+
+        const QVariantMap fp = bridge.fingerprintInfo();
+        QCOMPARE(fp.value(QStringLiteral("pamEnabled")).toBool(), true);
+    }
+
+    // Mock session-bus D-Bus test for org.freedesktop.impl.portal.PermissionStore
+    if (!QDBusConnection::sessionBus().isConnected())
+        QSKIP("session D-Bus is unavailable");
+
+    qDBusRegisterMetaType<TestPermissionMap>();
+
+    struct MockPermissionStoreThread : QThread
+    {
+        QString connName;
+        QMap<QString, QMap<QString, TestPermissionMap>> initialStore;
+
+        QMutex readyMutex;
+        QWaitCondition readyCond;
+        bool initialized = false;
+        bool ready = false;
+
+        MockPermissionStore *permStore = nullptr;
+
+        void run() override
+        {
+            QDBusConnection bus =
+                QDBusConnection::connectToBus(QDBusConnection::SessionBus, connName);
+            MockPermissionStore mock;
+            mock.store = initialStore;
+            permStore = &mock;
+
+            const QString serviceName =
+                QStringLiteral("org.freedesktop.impl.portal.PermissionStore");
+            const QString objectPath =
+                QStringLiteral("/org/freedesktop/impl/portal/PermissionStore");
+
+            bool objReg = false;
+            bool svcReg = false;
+            auto cleanup = qScopeGuard([&]() {
+                if (bus.isConnected()) {
+                    if (svcReg)
+                        bus.unregisterService(serviceName);
+                    if (objReg)
+                        bus.unregisterObject(objectPath);
+                }
+                permStore = nullptr;
+                bus = QDBusConnection(QString());
+                QDBusConnection::disconnectFromBus(connName);
+            });
+
+            const bool ok = bus.isConnected()
+                && (objReg = bus.registerObject(objectPath, &mock,
+                                                QDBusConnection::ExportAllSlots))
+                && (svcReg = bus.registerService(serviceName));
+
+            {
+                QMutexLocker lock(&readyMutex);
+                ready = ok;
+                initialized = true;
+                readyCond.wakeAll();
+            }
+
+            if (ok)
+                exec();
+        }
+    };
+
+    MockPermissionStoreThread server;
+    server.connName =
+        QStringLiteral("lerp-mock-permstore-p%1").arg(QCoreApplication::applicationPid());
+    server.initialStore[QStringLiteral("devices")][QStringLiteral("camera")][QStringLiteral("org.mozilla.firefox")] =
+        {QStringLiteral("yes")};
+    server.initialStore[QStringLiteral("devices")][QStringLiteral("microphone")][QStringLiteral("com.obsproject.Studio")] =
+        {QStringLiteral("yes")};
+    server.initialStore[QStringLiteral("devices")][QStringLiteral("speakers")][QStringLiteral("ignored.App")] =
+        {QStringLiteral("yes")};
+    server.initialStore[QStringLiteral("location")][QStringLiteral("location")][QStringLiteral("org.gnome.Maps")] =
+        {QStringLiteral("EXACT"), QStringLiteral("0")};
+    server.start();
+    auto stopServer = qScopeGuard([&]() {
+        server.quit();
+        server.wait(3000);
+    });
+
+    {
+        QMutexLocker lock(&server.readyMutex);
+        while (!server.initialized)
+            server.readyCond.wait(&server.readyMutex, 3000);
+    }
+    QVERIFY(server.ready);
+
+    auto readOnServer = [&](auto fn) {
+        QMetaObject::invokeMethod(server.permStore, std::move(fn), Qt::BlockingQueuedConnection);
+    };
+
+    const QVariantMap priv = bridge.privacyInfo();
+    QCOMPARE(priv.value(QStringLiteral("portalAvailable")).toBool(), true);
+    QCOMPARE(priv.value(QStringLiteral("sbState")).toString(), QStringLiteral("enabled"));
+    QCOMPARE(priv.value(QStringLiteral("fwBackend")).toString(), QStringLiteral("ufw"));
+    QCOMPARE(priv.value(QStringLiteral("fwActive")).toBool(), true);
+
+    const QVariantList perms = priv.value(QStringLiteral("permissions")).toList();
+    QCOMPARE(perms.size(), 3);
+
+    auto findPerm = [&](const QString &appId) -> QVariantMap {
+        for (const QVariant &v : perms) {
+            const QVariantMap m = v.toMap();
+            if (m.value(QStringLiteral("appId")).toString() == appId)
+                return m;
+        }
+        return {};
+    };
+
+    const QVariantMap mapsPerm = findPerm(QStringLiteral("org.gnome.Maps"));
+    QCOMPARE(mapsPerm.value(QStringLiteral("category")).toString(), QStringLiteral("location"));
+    QCOMPARE(mapsPerm.value(QStringLiteral("table")).toString(), QStringLiteral("location"));
+    QCOMPARE(mapsPerm.value(QStringLiteral("permId")).toString(), QStringLiteral("location"));
+    QCOMPARE(mapsPerm.value(QStringLiteral("perms")).toString(), QStringLiteral("EXACT, 0"));
+
+    const QVariantMap ffPerm = findPerm(QStringLiteral("org.mozilla.firefox"));
+    QCOMPARE(ffPerm.value(QStringLiteral("category")).toString(), QStringLiteral("camera"));
+    QCOMPARE(ffPerm.value(QStringLiteral("table")).toString(), QStringLiteral("devices"));
+    QCOMPARE(ffPerm.value(QStringLiteral("permId")).toString(), QStringLiteral("camera"));
+    QCOMPARE(ffPerm.value(QStringLiteral("perms")).toString(), QStringLiteral("yes"));
+
+    const QVariantMap obsPerm = findPerm(QStringLiteral("com.obsproject.Studio"));
+    QCOMPARE(obsPerm.value(QStringLiteral("category")).toString(), QStringLiteral("microphone"));
+    QCOMPARE(obsPerm.value(QStringLiteral("table")).toString(), QStringLiteral("devices"));
+    QCOMPARE(obsPerm.value(QStringLiteral("permId")).toString(), QStringLiteral("microphone"));
+    QCOMPARE(obsPerm.value(QStringLiteral("perms")).toString(), QStringLiteral("yes"));
+
+    QSignalSpy opSpy(&bridge, &SecurityBridge::operationFinished);
+    QSignalSpy privSpy(&bridge, &SecurityBridge::privacyChanged);
+
+    // Invalid params rejected synchronously.
+    bridge.revokePortalPermission(QString(), QStringLiteral("camera"),
+                                  QStringLiteral("org.mozilla.firefox"));
+    QCOMPARE(opSpy.count(), 1);
+    QCOMPARE(opSpy.at(0).at(0).toString(), QStringLiteral("revokePortalPermission"));
+    QCOMPARE(opSpy.at(0).at(1).toBool(), false);
+    opSpy.clear();
+
+    // Valid async DeletePermission call.
+    bridge.revokePortalPermission(QStringLiteral("devices"), QStringLiteral("camera"),
+                                  QStringLiteral("org.mozilla.firefox"));
+    QTRY_COMPARE_WITH_TIMEOUT(opSpy.count(), 1, 2000);
+    QCOMPARE(opSpy.at(0).at(0).toString(), QStringLiteral("revokePortalPermission"));
+    QCOMPARE(opSpy.at(0).at(1).toBool(), true);
+    QCOMPARE(opSpy.at(0).at(2).toString(), QString());
+    QCOMPARE(privSpy.count(), 1);
+
+    int deleteCalls = 0;
+    QString delTable, delId, delApp;
+    readOnServer([&]() {
+        deleteCalls = server.permStore->deleteCalls;
+        delTable = server.permStore->lastDeletedTable;
+        delId = server.permStore->lastDeletedId;
+        delApp = server.permStore->lastDeletedApp;
+    });
+    QCOMPARE(deleteCalls, 1);
+    QCOMPARE(delTable, QStringLiteral("devices"));
+    QCOMPARE(delId, QStringLiteral("camera"));
+    QCOMPARE(delApp, QStringLiteral("org.mozilla.firefox"));
+
+    // Verify revoked entry is gone on subsequent privacyInfo().
+    const QVariantList afterPerms =
+        bridge.privacyInfo().value(QStringLiteral("permissions")).toList();
+    QCOMPARE(afterPerms.size(), 2);
+}
+
+void TestSystem::powerBridgeHelpersAndMockDBus()
+{
+    // isValidPowerProfile
+    QVERIFY(PowerBridge::isValidPowerProfile(QStringLiteral("power-saver")));
+    QVERIFY(PowerBridge::isValidPowerProfile(QStringLiteral("balanced")));
+    QVERIFY(PowerBridge::isValidPowerProfile(QStringLiteral("performance")));
+    QVERIFY(!PowerBridge::isValidPowerProfile(QString()));
+    QVERIFY(!PowerBridge::isValidPowerProfile(QStringLiteral("turbo")));
+    QVERIFY(!PowerBridge::isValidPowerProfile(QStringLiteral("Balanced")));
+    QVERIFY(!PowerBridge::isValidPowerProfile(QStringLiteral("power-saver\n")));
+
+    // parseSysfsBattery: empty dir
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const QVariantMap info = PowerBridge::parseSysfsBattery(root.path());
+        QCOMPARE(info.value(QStringLiteral("present")).toBool(), false);
+        QCOMPARE(info.value(QStringLiteral("ac")).toBool(), false);
+        QVERIFY(info.value(QStringLiteral("history")).toList().isEmpty());
+    }
+
+    // parseSysfsBattery: AC-only + scope=Device skipped + present=0 skipped
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+
+        QVERIFY(makeDevice(root.path(), QStringLiteral("AC0")));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("AC0"), QStringLiteral("type"), "Mains\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("AC0"), QStringLiteral("online"), "1\n"));
+
+        QVERIFY(makeDevice(root.path(), QStringLiteral("BAT0_absent")));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT0_absent"), QStringLiteral("type"), "Battery\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT0_absent"), QStringLiteral("present"), "0\n"));
+
+        QVERIFY(makeDevice(root.path(), QStringLiteral("hidpp_battery_0")));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("hidpp_battery_0"), QStringLiteral("type"), "Battery\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("hidpp_battery_0"), QStringLiteral("scope"), "Device\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("hidpp_battery_0"), QStringLiteral("present"), "1\n"));
+
+        const QVariantMap info = PowerBridge::parseSysfsBattery(root.path());
+        QCOMPARE(info.value(QStringLiteral("present")).toBool(), false);
+        QCOMPARE(info.value(QStringLiteral("ac")).toBool(), true);
+    }
+
+    // parseSysfsBattery: energy_full/energy_full_design health math + charge_control_end_threshold
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+
+        QVERIFY(makeDevice(root.path(), QStringLiteral("AC")));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("AC"), QStringLiteral("type"), "Mains\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("AC"), QStringLiteral("online"), "0\n"));
+
+        QVERIFY(makeDevice(root.path(), QStringLiteral("BAT0")));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT0"), QStringLiteral("type"), "Battery\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT0"), QStringLiteral("present"), "1\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT0"), QStringLiteral("capacity"), "67\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT0"), QStringLiteral("status"), "Discharging\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT0"), QStringLiteral("technology"), "Li-ion\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT0"), QStringLiteral("cycle_count"), "142\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT0"), QStringLiteral("energy_full"), "40000000\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT0"), QStringLiteral("energy_full_design"), "50000000\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT0"),
+                               QStringLiteral("charge_control_end_threshold"), "80\n"));
+
+        const QVariantMap info = PowerBridge::parseSysfsBattery(root.path());
+        QCOMPARE(info.value(QStringLiteral("present")).toBool(), true);
+        QCOMPARE(info.value(QStringLiteral("ac")).toBool(), false);
+        QCOMPARE(info.value(QStringLiteral("name")).toString(), QStringLiteral("BAT0"));
+        QCOMPARE(info.value(QStringLiteral("device")).toString(),
+                 QStringLiteral("/org/freedesktop/UPower/devices/battery_BAT0"));
+        QCOMPARE(info.value(QStringLiteral("percent")).toInt(), 67);
+        QCOMPARE(info.value(QStringLiteral("status")).toString(), QStringLiteral("Discharging"));
+        QCOMPARE(info.value(QStringLiteral("technology")).toString(), QStringLiteral("Li-ion"));
+        QCOMPARE(info.value(QStringLiteral("cycles")).toString(), QStringLiteral("142"));
+        QCOMPARE(info.value(QStringLiteral("health")).toInt(), 80);
+        QCOMPARE(info.value(QStringLiteral("limit")).toInt(), 80);
+        QCOMPARE(info.value(QStringLiteral("limitPath")).toString(),
+                 QDir::cleanPath(root.path()) + QStringLiteral("/BAT0/charge_control_end_threshold"));
+    }
+
+    // parseSysfsBattery: charge_full/charge_full_design fallback
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        QVERIFY(makeDevice(root.path(), QStringLiteral("BAT1")));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT1"), QStringLiteral("type"), "Battery\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT1"), QStringLiteral("present"), "1\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT1"), QStringLiteral("capacity"), "95\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT1"), QStringLiteral("status"), "Charging\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT1"), QStringLiteral("charge_full"), "4500000\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT1"), QStringLiteral("charge_full_design"), "5000000\n"));
+
+        const QVariantMap info = PowerBridge::parseSysfsBattery(root.path());
+        QCOMPARE(info.value(QStringLiteral("present")).toBool(), true);
+        QCOMPARE(info.value(QStringLiteral("name")).toString(), QStringLiteral("BAT1"));
+        QCOMPARE(info.value(QStringLiteral("health")).toInt(), 90);
+        QCOMPARE(info.value(QStringLiteral("limit")).toInt(), -1);
+        QCOMPARE(info.value(QStringLiteral("limitPath")).toString(), QString());
+    }
+
+    // isValidChargeLimitPath: accepts valid regular file under test root, rejects symlinks,
+    // traversal, and wrong filenames
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        ScopedEnvVar envRoot("LERP_POWER_SUPPLY_ROOT", root.path().toUtf8());
+
+        QVERIFY(makeDevice(root.path(), QStringLiteral("BAT0")));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT0"),
+                               QStringLiteral("charge_control_end_threshold"), "80\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT0"),
+                               QStringLiteral("charge_stop_threshold"), "80\n"));
+        QVERIFY(writeAttribute(root.path(), QStringLiteral("BAT0"),
+                               QStringLiteral("capacity"), "67\n"));
+
+        const QString cleanRoot = QDir::cleanPath(root.path());
+        const QString validEnd = cleanRoot + QStringLiteral("/BAT0/charge_control_end_threshold");
+        const QString validStop = cleanRoot + QStringLiteral("/BAT0/charge_stop_threshold");
+        QVERIFY(PowerBridge::isValidChargeLimitPath(validEnd));
+        QVERIFY(PowerBridge::isValidChargeLimitPath(validStop));
+
+        // Wrong filenames
+        QVERIFY(!PowerBridge::isValidChargeLimitPath(cleanRoot + QStringLiteral("/BAT0/capacity")));
+        QVERIFY(!PowerBridge::isValidChargeLimitPath(
+            cleanRoot + QStringLiteral("/BAT0/charge_control_start_threshold")));
+
+        // Traversal and non-clean / relative paths
+        QVERIFY(!PowerBridge::isValidChargeLimitPath(
+            cleanRoot + QStringLiteral("/BAT0/../BAT0/charge_control_end_threshold")));
+        QVERIFY(!PowerBridge::isValidChargeLimitPath(
+            cleanRoot + QStringLiteral("/../charge_control_end_threshold")));
+        QVERIFY(!PowerBridge::isValidChargeLimitPath(
+            QStringLiteral("BAT0/charge_control_end_threshold")));
+        QVERIFY(!PowerBridge::isValidChargeLimitPath(QString()));
+
+        // Symlink rejected (lstat checks S_ISREG)
+        QVERIFY(makeDevice(root.path(), QStringLiteral("BAT1")));
+        const QString symlinkPath = cleanRoot + QStringLiteral("/BAT1/charge_control_end_threshold");
+        QCOMPARE(::symlink(QFile::encodeName(validEnd).constData(),
+                           QFile::encodeName(symlinkPath).constData()),
+                 0);
+        QVERIFY(!PowerBridge::isValidChargeLimitPath(symlinkPath));
+
+        // Missing file rejected
+        QVERIFY(!PowerBridge::isValidChargeLimitPath(
+            cleanRoot + QStringLiteral("/BAT1/charge_stop_threshold")));
+    }
+
+    // Mock session-bus D-Bus test for UPower.PowerProfiles + UPower.Device.GetHistory
+    if (!QDBusConnection::sessionBus().isConnected())
+        QSKIP("session D-Bus is unavailable");
+
+    qDBusRegisterMetaType<TestPowerProfileList>();
+    qDBusRegisterMetaType<TestUPowerHistoryItem>();
+    qDBusRegisterMetaType<QList<TestUPowerHistoryItem>>();
+
+    struct MockPowerServerThread : QThread
+    {
+        QString connName;
+        QList<TestUPowerHistoryItem> history;
+
+        QMutex readyMutex;
+        QWaitCondition readyCond;
+        bool initialized = false;
+        bool ready = false;
+
+        MockPowerProfiles *profiles = nullptr;
+        MockUPowerDevice *device = nullptr;
+
+        void run() override
+        {
+            QDBusConnection bus =
+                QDBusConnection::connectToBus(QDBusConnection::SessionBus, connName);
+            MockPowerProfiles mockProfiles;
+            MockUPowerDevice mockDevice;
+            mockDevice.historyItems = history;
+
+            profiles = &mockProfiles;
+            device = &mockDevice;
+
+            const QString profilesSvc = QStringLiteral("org.freedesktop.UPower.PowerProfiles");
+            const QString profilesPath = QStringLiteral("/org/freedesktop/UPower/PowerProfiles");
+            const QString upowerSvc = QStringLiteral("org.freedesktop.UPower");
+            const QString batPath = QStringLiteral("/org/freedesktop/UPower/devices/battery_BAT0");
+
+            QStringList regObjects;
+            QStringList regServices;
+            auto cleanup = qScopeGuard([&]() {
+                if (bus.isConnected()) {
+                    for (const QString &s : regServices)
+                        bus.unregisterService(s);
+                    for (const QString &p : regObjects)
+                        bus.unregisterObject(p);
+                }
+                profiles = nullptr;
+                device = nullptr;
+                bus = QDBusConnection(QString());
+                QDBusConnection::disconnectFromBus(connName);
+            });
+
+            auto regObj = [&](const QString &p, QObject *obj,
+                              QDBusConnection::RegisterOptions opts) -> bool {
+                if (!bus.registerObject(p, obj, opts))
+                    return false;
+                regObjects.append(p);
+                return true;
+            };
+            auto regSvc = [&](const QString &s) -> bool {
+                if (!bus.registerService(s))
+                    return false;
+                regServices.append(s);
+                return true;
+            };
+
+            const bool ok = bus.isConnected()
+                && regObj(profilesPath, &mockProfiles, QDBusConnection::ExportAllProperties)
+                && regObj(batPath, &mockDevice,
+                          QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllProperties)
+                && regSvc(profilesSvc)
+                && regSvc(upowerSvc);
+
+            {
+                QMutexLocker lock(&readyMutex);
+                ready = ok;
+                initialized = true;
+                readyCond.wakeAll();
+            }
+
+            if (ok)
+                exec();
+        }
+    };
+
+    MockPowerServerThread server;
+    server.connName =
+        QStringLiteral("lerp-mock-power-p%1").arg(QCoreApplication::applicationPid());
+    server.history = {
+        {300U, 82.5, 2U},
+        {100U, 91.0, 2U},
+        {200U, 86.25, 1U},
+    };
+    server.start();
+    auto stopServer = qScopeGuard([&]() {
+        server.quit();
+        server.wait(3000);
+    });
+
+    {
+        QMutexLocker lock(&server.readyMutex);
+        while (!server.initialized)
+            server.readyCond.wait(&server.readyMutex, 3000);
+    }
+    QVERIFY(server.ready);
+
+    auto readOnServer = [&](auto fn) {
+        QMetaObject::invokeMethod(server.profiles, std::move(fn), Qt::BlockingQueuedConnection);
+    };
+
+    QTemporaryDir sysfsRoot;
+    QVERIFY(sysfsRoot.isValid());
+    QVERIFY(makeDevice(sysfsRoot.path(), QStringLiteral("BAT0")));
+    QVERIFY(writeAttribute(sysfsRoot.path(), QStringLiteral("BAT0"), QStringLiteral("type"), "Battery\n"));
+    QVERIFY(writeAttribute(sysfsRoot.path(), QStringLiteral("BAT0"), QStringLiteral("present"), "1\n"));
+    QVERIFY(writeAttribute(sysfsRoot.path(), QStringLiteral("BAT0"), QStringLiteral("capacity"), "82\n"));
+    QVERIFY(writeAttribute(sysfsRoot.path(), QStringLiteral("BAT0"), QStringLiteral("status"), "Discharging\n"));
+
+    ScopedEnvVar envPowerBus("LERP_POWER_BUS", "session");
+    ScopedEnvVar envPowerRoot("LERP_POWER_SUPPLY_ROOT", sysfsRoot.path().toUtf8());
+
+    PowerBridge bridge;
+
+    // powerProfileStatus()
+    const QVariantMap status = bridge.powerProfileStatus();
+    QCOMPARE(status.value(QStringLiteral("available")).toBool(), true);
+    QCOMPARE(status.value(QStringLiteral("activeProfile")).toString(), QStringLiteral("balanced"));
+    QCOMPARE(status.value(QStringLiteral("profiles")).toStringList(),
+             QStringList({QStringLiteral("power-saver"),
+                          QStringLiteral("balanced"),
+                          QStringLiteral("performance")}));
+    QCOMPARE(status.value(QStringLiteral("error")).toString(), QString());
+
+    // setPowerProfile() invalid rejected synchronously
+    QSignalSpy opSpy(&bridge, &PowerBridge::operationFinished);
+    QSignalSpy profSpy(&bridge, &PowerBridge::powerProfileChanged);
+    bridge.setPowerProfile(QStringLiteral("invalid-mode"));
+    QCOMPARE(opSpy.count(), 1);
+    QCOMPARE(opSpy.at(0).at(0).toString(), QStringLiteral("setPowerProfile"));
+    QCOMPARE(opSpy.at(0).at(1).toBool(), false);
+    opSpy.clear();
+
+    // setPowerProfile("power-saver") async D-Bus call
+    bridge.setPowerProfile(QStringLiteral("power-saver"));
+    QTRY_COMPARE_WITH_TIMEOUT(opSpy.count(), 1, 2000);
+    QCOMPARE(opSpy.at(0).at(0).toString(), QStringLiteral("setPowerProfile"));
+    QCOMPARE(opSpy.at(0).at(1).toBool(), true);
+    QCOMPARE(opSpy.at(0).at(2).toString(), QString());
+    QVERIFY(profSpy.count() >= 1);
+
+    int setCalls = 0;
+    QString lastProfile;
+    bool lastPolkit = false;
+    readOnServer([&]() {
+        setCalls = server.profiles->setCalls;
+        lastProfile = server.profiles->lastSetProfile;
+        lastPolkit = server.profiles->lastSetPolkit;
+    });
+    QCOMPARE(setCalls, 1);
+    QCOMPARE(lastProfile, QStringLiteral("power-saver"));
+    QCOMPARE(lastPolkit, true);
+    QCOMPARE(bridge.powerProfileStatus().value(QStringLiteral("activeProfile")).toString(),
+             QStringLiteral("power-saver"));
+
+    // batteryInfo() demarshals UPower.Device.GetHistory a(udu) sorted ascending by ts
+    const QVariantMap bat = bridge.batteryInfo();
+    QCOMPARE(bat.value(QStringLiteral("present")).toBool(), true);
+    const QVariantList hist = bat.value(QStringLiteral("history")).toList();
+    QCOMPARE(hist.size(), 3);
+    QCOMPARE(hist.at(0).toMap().value(QStringLiteral("ts")).toUInt(), 100U);
+    QCOMPARE(hist.at(0).toMap().value(QStringLiteral("pct")).toDouble(), 91.0);
+    QCOMPARE(hist.at(0).toMap().value(QStringLiteral("state")).toUInt(), 2U);
+    QCOMPARE(hist.at(1).toMap().value(QStringLiteral("ts")).toUInt(), 200U);
+    QCOMPARE(hist.at(1).toMap().value(QStringLiteral("pct")).toDouble(), 86.25);
+    QCOMPARE(hist.at(1).toMap().value(QStringLiteral("state")).toUInt(), 1U);
+    QCOMPARE(hist.at(2).toMap().value(QStringLiteral("ts")).toUInt(), 300U);
+    QCOMPARE(hist.at(2).toMap().value(QStringLiteral("pct")).toDouble(), 82.5);
+    QCOMPARE(hist.at(2).toMap().value(QStringLiteral("state")).toUInt(), 2U);
+
+    int histCalls = 0;
+    QString histType;
+    readOnServer([&]() {
+        histCalls = server.device->getHistoryCalls;
+        histType = server.device->lastType;
+    });
+    QCOMPARE(histCalls, 1);
+    QCOMPARE(histType, QStringLiteral("charge"));
+
+    // batteryInfo() exposes UPower.Device ChargeThreshold properties
+    QCOMPARE(bat.value(QStringLiteral("chargeThresholdSupported")).toBool(), true);
+    QCOMPARE(bat.value(QStringLiteral("chargeThresholdEnabled")).toBool(), false);
+    QCOMPARE(bat.value(QStringLiteral("chargeStartThreshold")).toInt(), 75);
+    QCOMPARE(bat.value(QStringLiteral("chargeEndThreshold")).toInt(), 80);
+
+    // setChargeThreshold(30) rejects out-of-range percentage synchronously
+    QSignalSpy batSpy(&bridge, &PowerBridge::batteryChanged);
+    opSpy.clear();
+    bridge.setChargeThreshold(30);
+    QCOMPARE(opSpy.count(), 1);
+    QCOMPARE(opSpy.at(0).at(0).toString(), QStringLiteral("setChargeThreshold"));
+    QCOMPARE(opSpy.at(0).at(1).toBool(), false);
+    QVERIFY(!opSpy.at(0).at(2).toString().isEmpty());
+    QCOMPARE(batSpy.count(), 0);
+
+    // setChargeThreshold(80) invokes EnableChargeThreshold(true) with interactive auth
+    opSpy.clear();
+    batSpy.clear();
+    bridge.setChargeThreshold(80);
+    QTRY_COMPARE_WITH_TIMEOUT(opSpy.count(), 1, 2000);
+    QCOMPARE(opSpy.at(0).at(0).toString(), QStringLiteral("setChargeThreshold"));
+    QCOMPARE(opSpy.at(0).at(1).toBool(), true);
+    QCOMPARE(opSpy.at(0).at(2).toString(), QString());
+    QCOMPARE(batSpy.count(), 1);
+
+    int enableCalls = 0;
+    bool lastEnable = false;
+    bool lastEnablePolkit = false;
+    readOnServer([&]() {
+        enableCalls = server.device->enableThresholdCalls;
+        lastEnable = server.device->lastEnableThreshold;
+        lastEnablePolkit = server.device->lastEnableThresholdPolkit;
+    });
+    QCOMPARE(enableCalls, 1);
+    QCOMPARE(lastEnable, true);
+    QCOMPARE(lastEnablePolkit, true);
+    QCOMPARE(bridge.batteryInfo().value(QStringLiteral("chargeThresholdEnabled")).toBool(), true);
+
+    // setChargeThreshold(100) invokes EnableChargeThreshold(false) with interactive auth
+    opSpy.clear();
+    batSpy.clear();
+    bridge.setChargeThreshold(100);
+    QTRY_COMPARE_WITH_TIMEOUT(opSpy.count(), 1, 2000);
+    QCOMPARE(opSpy.at(0).at(0).toString(), QStringLiteral("setChargeThreshold"));
+    QCOMPARE(opSpy.at(0).at(1).toBool(), true);
+    QCOMPARE(opSpy.at(0).at(2).toString(), QString());
+    QCOMPARE(batSpy.count(), 1);
+
+    readOnServer([&]() {
+        enableCalls = server.device->enableThresholdCalls;
+        lastEnable = server.device->lastEnableThreshold;
+        lastEnablePolkit = server.device->lastEnableThresholdPolkit;
+    });
+    QCOMPARE(enableCalls, 2);
+    QCOMPARE(lastEnable, false);
+    QCOMPARE(lastEnablePolkit, true);
+    QCOMPARE(bridge.batteryInfo().value(QStringLiteral("chargeThresholdEnabled")).toBool(), false);
+}
+
+void TestSystem::printersBridgeHelpersAndPaperSize()
+{
+    // normalizePaperSize
+    QCOMPARE(PrintersBridge::normalizePaperSize(QStringLiteral("A4")), QStringLiteral("A4"));
+    QCOMPARE(PrintersBridge::normalizePaperSize(QStringLiteral("a4")), QStringLiteral("A4"));
+    QCOMPARE(PrintersBridge::normalizePaperSize(QStringLiteral("iso_a4_210x297mm")),
+             QStringLiteral("A4"));
+    QCOMPARE(PrintersBridge::normalizePaperSize(QStringLiteral("na_letter_8.5x11in")),
+             QStringLiteral("Letter"));
+    QCOMPARE(PrintersBridge::normalizePaperSize(QStringLiteral("Legal")), QStringLiteral("Legal"));
+    QCOMPARE(PrintersBridge::normalizePaperSize(QStringLiteral("na_legal_8.5x14in")),
+             QStringLiteral("Legal"));
+    QCOMPARE(PrintersBridge::normalizePaperSize(QStringLiteral("Tabloid")), QString());
+    QCOMPARE(PrintersBridge::normalizePaperSize(QString()), QString());
+    QCOMPARE(PrintersBridge::normalizePaperSize(QStringLiteral("a4\nbad")), QString());
+    QCOMPARE(PrintersBridge::normalizePaperSize(QStringLiteral("a4\x01")), QString());
+
+    // isValidQueueName
+    QVERIFY(PrintersBridge::isValidQueueName(QStringLiteral("HP_LaserJet-4000")));
+    QVERIFY(PrintersBridge::isValidQueueName(QStringLiteral("office.printer1")));
+    QVERIFY(!PrintersBridge::isValidQueueName(QString()));
+    QVERIFY(!PrintersBridge::isValidQueueName(QStringLiteral(".")));
+    QVERIFY(!PrintersBridge::isValidQueueName(QStringLiteral("..")));
+    QVERIFY(!PrintersBridge::isValidQueueName(QStringLiteral("bad/queue")));
+    QVERIFY(!PrintersBridge::isValidQueueName(QStringLiteral("bad queue")));
+    QVERIFY(!PrintersBridge::isValidQueueName(QStringLiteral("bad#queue")));
+    QVERIFY(!PrintersBridge::isValidQueueName(QStringLiteral("bad\nqueue")));
+    QVERIFY(!PrintersBridge::isValidQueueName(QStringLiteral("bad\x01queue")));
+    QVERIFY(!PrintersBridge::isValidQueueName(QString(128, QLatin1Char('p'))));
+
+    // setPaperSize + detectPaperSize round-trip with temp XDG_CONFIG_HOME
+    QTemporaryDir cfgDir;
+    QVERIFY(cfgDir.isValid());
+    ScopedEnvVar envCfg("XDG_CONFIG_HOME", cfgDir.path().toUtf8());
+
+    PrintersBridge bridge;
+    QSignalSpy opSpy(&bridge, &PrintersBridge::operationFinished);
+    QSignalSpy chSpy(&bridge, &PrintersBridge::printersChanged);
+
+    bridge.setPaperSize(QStringLiteral("Letter"));
+    QCOMPARE(opSpy.count(), 1);
+    QCOMPARE(opSpy.at(0).at(0).toString(), QStringLiteral("setPaperSize"));
+    QCOMPARE(opSpy.at(0).at(1).toBool(), true);
+    QCOMPARE(opSpy.at(0).at(2).toString(), QString());
+    QCOMPARE(chSpy.count(), 1);
+    QCOMPARE(bridge.detectPaperSize(), QStringLiteral("Letter"));
+
+    opSpy.clear();
+    bridge.setPaperSize(QStringLiteral("Legal"));
+    QCOMPARE(opSpy.count(), 1);
+    QCOMPARE(opSpy.at(0).at(1).toBool(), true);
+    QCOMPARE(bridge.detectPaperSize(), QStringLiteral("Legal"));
+
+    // Invalid size rejected and does not overwrite persisted preference
+    opSpy.clear();
+    bridge.setPaperSize(QStringLiteral("Tabloid"));
+    QCOMPARE(opSpy.count(), 1);
+    QCOMPARE(opSpy.at(0).at(0).toString(), QStringLiteral("setPaperSize"));
+    QCOMPARE(opSpy.at(0).at(1).toBool(), false);
+    QVERIFY(!opSpy.at(0).at(2).toString().isEmpty());
+    QCOMPARE(bridge.detectPaperSize(), QStringLiteral("Legal"));
+}
+
+void TestSystem::printersBridgeSaneScanners()
+{
+    // formatScannerName: vendor+model+type
+    QCOMPARE(PrintersBridge::formatScannerName(QStringLiteral("Epson"),
+                                               QStringLiteral("Perfection V600"),
+                                               QStringLiteral("flatbed scanner"),
+                                               QStringLiteral("epson2:libusb:001:002")),
+             QStringLiteral("Epson Perfection V600 (flatbed scanner)"));
+
+    // formatScannerName: empty vendor and "Noname" vendor
+    QCOMPARE(PrintersBridge::formatScannerName(QString(),
+                                               QStringLiteral("CanoScan LiDE 400"),
+                                               QStringLiteral("flatbed scanner"),
+                                               QStringLiteral("pixma:04A91912")),
+             QStringLiteral("CanoScan LiDE 400 (flatbed scanner)"));
+    QCOMPARE(PrintersBridge::formatScannerName(QStringLiteral("Noname"),
+                                               QStringLiteral("Virtual Scanner"),
+                                               QString(),
+                                               QStringLiteral("test:0")),
+             QStringLiteral("Virtual Scanner"));
+
+    // formatScannerName: deduped vendor prefix (case-insensitive)
+    QCOMPARE(PrintersBridge::formatScannerName(QStringLiteral("Brother"),
+                                               QStringLiteral("Brother ADS-1700W"),
+                                               QStringLiteral("sheetfed scanner"),
+                                               QStringLiteral("airscan:e0:Brother")),
+             QStringLiteral("Brother ADS-1700W (sheetfed scanner)"));
+    QCOMPARE(PrintersBridge::formatScannerName(QStringLiteral("hp"),
+                                               QStringLiteral("HP ScanJet Pro"),
+                                               QStringLiteral("flatbed scanner"),
+                                               QStringLiteral("hpaio:/usb/scanjet")),
+             QStringLiteral("HP ScanJet Pro (flatbed scanner)"));
+
+    // formatScannerName: empty everything falls back to device name
+    QCOMPARE(PrintersBridge::formatScannerName(QString(),
+                                               QString(),
+                                               QString(),
+                                               QStringLiteral("escl:http://127.0.0.1:8080")),
+             QStringLiteral("escl:http://127.0.0.1:8080"));
+    QCOMPARE(PrintersBridge::formatScannerName(QStringLiteral("   "),
+                                               QStringLiteral(" "),
+                                               QStringLiteral("\t"),
+                                               QStringLiteral("  airscan:w0:demo  ")),
+             QStringLiteral("airscan:w0:demo"));
+
+    // Initial scanner properties on a fresh PrintersBridge
+    PrintersBridge bridge;
+    QVERIFY(bridge.scanners().isEmpty());
+    QCOMPARE(bridge.scanning(), false);
+}
+
+void TestSystem::a11yBridgeHelpersStateAndHyprSocket()
+{
+    // parseEnvFile
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString envPath = tmp.filePath(QStringLiteral("sample.env"));
+        QVERIFY(writeBytes(envPath, "alpha=one\r\nbeta=two=three\nempty=\ninvalidline\n"));
+        const QHash<QString, QString> parsed = A11yBridge::parseEnvFile(envPath);
+        QCOMPARE(parsed.value(QStringLiteral("alpha")), QStringLiteral("one"));
+        QCOMPARE(parsed.value(QStringLiteral("beta")), QStringLiteral("two=three"));
+        QVERIFY(parsed.contains(QStringLiteral("empty")));
+        QCOMPARE(parsed.value(QStringLiteral("empty")), QString());
+        QVERIFY(!parsed.contains(QStringLiteral("invalidline")));
+        QVERIFY(A11yBridge::parseEnvFile(tmp.filePath(QStringLiteral("missing.env"))).isEmpty());
+    }
+
+    // parseHyprOptionJson (float, int, str, bool as bool and as 0/1 int)
+    QCOMPARE(A11yBridge::parseHyprOptionJson(R"({"float": 2.5})", QStringLiteral("float")).toDouble(),
+             2.5);
+    QCOMPARE(A11yBridge::parseHyprOptionJson(R"({"int": 3})", QStringLiteral("int")).toInt(), 3);
+    QCOMPARE(A11yBridge::parseHyprOptionJson(R"({"str": "/tmp/shader.glsl"})", QStringLiteral("str"))
+                 .toString(),
+             QStringLiteral("/tmp/shader.glsl"));
+    QCOMPARE(A11yBridge::parseHyprOptionJson(R"({"bool": true})", QStringLiteral("bool")).toBool(),
+             true);
+    QCOMPARE(A11yBridge::parseHyprOptionJson(R"({"bool": false})", QStringLiteral("bool")).toBool(),
+             false);
+    QCOMPARE(A11yBridge::parseHyprOptionJson(R"({"int": 1})", QStringLiteral("bool")).toBool(),
+             true);
+    QCOMPARE(A11yBridge::parseHyprOptionJson(R"({"int": 0})", QStringLiteral("bool")).toBool(),
+             false);
+    QCOMPARE(A11yBridge::parseHyprOptionJson(R"({"float": 1.75})").toDouble(), 1.75);
+    QVERIFY(!A11yBridge::parseHyprOptionJson(QByteArray("not-json"), QStringLiteral("float")).isValid());
+    QVERIFY(!A11yBridge::parseHyprOptionJson(QByteArray()).isValid());
+
+    // parseEspeakLangDir
+    {
+        QTemporaryDir langDir;
+        QVERIFY(langDir.isValid());
+        QVERIFY(writeBytes(langDir.filePath(QStringLiteral("en")),
+                           "name English (Great Britain)\nlanguage en-gb 2\n"));
+        QVERIFY(writeBytes(langDir.filePath(QStringLiteral("en-us")),
+                           "name English (America)\nlanguage en-us 1\n"));
+        QVERIFY(writeBytes(langDir.filePath(QStringLiteral("en-gb")),
+                           "name English (UK)\nlanguage en-gb 3\n"));
+        QVERIFY(writeBytes(langDir.filePath(QStringLiteral("en-029")),
+                           "name English (Caribbean)\n"));
+        QVERIFY(writeBytes(langDir.filePath(QStringLiteral("de")),
+                           "name German\nlanguage de 1\n"));
+
+        const QStringList voices = A11yBridge::parseEspeakLangDir(langDir.path());
+        QCOMPARE(voices, QStringList({QStringLiteral("en-us"),
+                                      QStringLiteral("en-gb"),
+                                      QStringLiteral("en-029")}));
+        QVERIFY(A11yBridge::parseEspeakLangDir(langDir.filePath(QStringLiteral("nonexistent")))
+                    .isEmpty());
+    }
+
+    // shortcutStatus / setShortcutItems / setShortcutSpeak / saveSpeech round-trip
+    QTemporaryDir stateDir;
+    QVERIFY(stateDir.isValid());
+    ScopedEnvVar envState("XDG_STATE_HOME", stateDir.path().toUtf8());
+
+    A11yBridge bridge;
+    {
+        const QVariantMap initial = bridge.shortcutStatus();
+        QVERIFY(initial.value(QStringLiteral("items")).toStringList().size() >= 10);
+        QCOMPARE(initial.value(QStringLiteral("speak")).toBool(), false);
+
+        QVERIFY(bridge.setShortcutItems({QStringLiteral("zoom"), QStringLiteral("invert")}));
+        QVERIFY(bridge.setShortcutSpeak(true));
+        const QVariantMap updated = bridge.shortcutStatus();
+        QCOMPARE(updated.value(QStringLiteral("items")).toStringList(),
+                 QStringList({QStringLiteral("zoom"), QStringLiteral("invert")}));
+        QCOMPARE(updated.value(QStringLiteral("speak")).toBool(), true);
+
+        // Empty items=[] must persist as "items=" and NOT revert to defaults!
+        QVERIFY(bridge.setShortcutItems({}));
+        const QString shortcutFile =
+            stateDir.filePath(QStringLiteral("lerp/a11y-shortcuts.env"));
+        const QString rawFile = readTextFile(shortcutFile);
+        QVERIFY(rawFile.contains(QStringLiteral("items=\n")));
+        const QVariantMap cleared = bridge.shortcutStatus();
+        QVERIFY(cleared.value(QStringLiteral("items")).toStringList().isEmpty());
+        QCOMPARE(cleared.value(QStringLiteral("speak")).toBool(), true);
+
+        // Reject comma/newline in shortcut item
+        QVERIFY(!bridge.setShortcutItems({QStringLiteral("zoom,bad")}));
+
+        // saveSpeech round-trip
+        QVERIFY(bridge.saveSpeech(QStringLiteral("speak_selection"), QStringLiteral("1")));
+        QVERIFY(bridge.saveSpeech(QStringLiteral("rate"), QStringLiteral("220")));
+        QVERIFY(bridge.saveSpeech(QStringLiteral("voice"), QStringLiteral("en-us")));
+        QVERIFY(!bridge.saveSpeech(QStringLiteral("unknown_key"), QStringLiteral("1")));
+        QVERIFY(!bridge.saveSpeech(QStringLiteral("voice"), QStringLiteral("bad\nval")));
+
+        const QHash<QString, QString> speechEnv =
+            A11yBridge::parseEnvFile(stateDir.filePath(QStringLiteral("lerp/a11y-speech.env")));
+        QCOMPARE(speechEnv.value(QStringLiteral("speak_selection")), QStringLiteral("1"));
+        QCOMPARE(speechEnv.value(QStringLiteral("rate")), QStringLiteral("220"));
+        QCOMPARE(speechEnv.value(QStringLiteral("voice")), QStringLiteral("en-us"));
+
+        const QVariantMap speech = bridge.speechStatus();
+        QCOMPARE(speech.value(QStringLiteral("speakSelection")).toBool(), true);
+        QCOMPARE(speech.value(QStringLiteral("rate")).toInt(), 220);
+        QCOMPARE(speech.value(QStringLiteral("voice")).toString(), QStringLiteral("en-us"));
+    }
+
+    // Mock Unix socket (QLocalServer + LERP_HYPR_SOCKET)
+    QTemporaryDir sockDir;
+    QVERIFY(sockDir.isValid());
+    const QString sockPath = sockDir.filePath(QStringLiteral("a11y-hypr.sock"));
+
+    MockA11yHyprServer server;
+    server.path = sockPath;
+    server.replies.insert(QStringLiteral("j/getoption cursor:zoom_factor"),
+                          QByteArrayLiteral(R"({"float": 2.25})"));
+    server.replies.insert(QStringLiteral("j/getoption cursor:zoom_rigid"),
+                          QByteArrayLiteral(R"({"int": 1})"));
+    server.replies.insert(QStringLiteral("j/getoption decoration:screen_shader"),
+                          QByteArrayLiteral(R"({"str": "/opt/lerp/a11y-invert-smart.glsl"})"));
+    server.replies.insert(QStringLiteral("j/getoption general:border_size"),
+                          QByteArrayLiteral(R"({"int": 2})"));
+    server.start();
+    auto stopServer = qScopeGuard([&]() {
+        server.quit();
+        server.wait(3000);
+    });
+
+    {
+        QMutexLocker lock(&server.readyMutex);
+        while (!server.initialized)
+            server.readyCond.wait(&server.readyMutex, 3000);
+    }
+    QVERIFY(server.ready);
+
+    ScopedEnvVar envSock("LERP_HYPR_SOCKET", sockPath.toUtf8());
+
+    const QVariantMap hypr = bridge.hyprStatus();
+    QCOMPARE(hypr.value(QStringLiteral("hypr")).toBool(), true);
+    QCOMPARE(hypr.value(QStringLiteral("zoom")).toDouble(), 2.25);
+    QCOMPARE(hypr.value(QStringLiteral("zoomRigid")).toBool(), true);
+    QCOMPARE(hypr.value(QStringLiteral("shader")).toString(),
+             QStringLiteral("/opt/lerp/a11y-invert-smart.glsl"));
+    QCOMPARE(hypr.value(QStringLiteral("invert")).toBool(), true);
+    QCOMPARE(hypr.value(QStringLiteral("invertMode")).toString(), QStringLiteral("smart"));
+    QCOMPARE(hypr.value(QStringLiteral("borderSize")).toInt(), 2);
+    QCOMPARE(hypr.value(QStringLiteral("showBorders")).toBool(), true);
+
+    {
+        QMutexLocker lock(&server.mutex);
+        server.receivedCommands.clear();
+    }
+
+    QVERIFY(bridge.setZoom(3.5));
+    QVERIFY(!bridge.setZoom(std::numeric_limits<double>::quiet_NaN()));
+    QVERIFY(bridge.setZoomRigid(true));
+    QVERIFY(bridge.setShader(QStringLiteral("smart")));
+    QVERIFY(!bridge.setShader(QStringLiteral("invalid-mode")));
+    QVERIFY(bridge.setBorders(true));
+
+    QStringList cmds;
+    {
+        QMutexLocker lock(&server.mutex);
+        cmds = server.receivedCommands;
+    }
+
+    QVERIFY(cmds.contains(QStringLiteral("eval hl.config({ cursor = { zoom_factor = 3.50 } })")));
+    QVERIFY(cmds.contains(QStringLiteral("eval hl.config({ cursor = { zoom_rigid = true } })")));
+    QVERIFY(std::any_of(cmds.cbegin(), cmds.cend(), [](const QString &c) {
+        return c.startsWith(QStringLiteral("eval hl.config({ decoration = { screen_shader = \""))
+            && c.contains(QStringLiteral("a11y-invert-smart.glsl"));
+    }));
+    QVERIFY(std::any_of(cmds.cbegin(), cmds.cend(), [](const QString &c) {
+        return c.startsWith(QStringLiteral("eval hl.config({ general = { border_size = 2,"));
+    }));
+
+    const QHash<QString, QString> a11yEnv =
+        A11yBridge::parseEnvFile(stateDir.filePath(QStringLiteral("lerp/a11y.env")));
+    QCOMPARE(a11yEnv.value(QStringLiteral("zoom_rigid")), QStringLiteral("1"));
+    QCOMPARE(a11yEnv.value(QStringLiteral("invert")), QStringLiteral("1"));
+    QCOMPARE(a11yEnv.value(QStringLiteral("invert_mode")), QStringLiteral("smart"));
+    QCOMPARE(a11yEnv.value(QStringLiteral("show_borders")), QStringLiteral("1"));
+}
+
+void TestSystem::a11yBridgeSsipSpeech()
+{
+    // mapWpmToSsipRate
+    QCOMPARE(A11yBridge::mapWpmToSsipRate(80), -65);
+    QCOMPARE(A11yBridge::mapWpmToSsipRate(175), 0);
+    QCOMPARE(A11yBridge::mapWpmToSsipRate(320), 100);
+    QCOMPARE(A11yBridge::mapWpmToSsipRate(0), -100);
+    QCOMPARE(A11yBridge::mapWpmToSsipRate(-500), -100);
+    QCOMPARE(A11yBridge::mapWpmToSsipRate(999), 100);
+
+    // dotStuffSsipText
+    QCOMPARE(A11yBridge::dotStuffSsipText(QStringLiteral(".")), QByteArrayLiteral(".."));
+    QCOMPARE(A11yBridge::dotStuffSsipText(QStringLiteral("first\n.\n.lead\nmid.dot")),
+             QByteArrayLiteral("first\r\n..\r\n..lead\r\nmid.dot"));
+    QCOMPARE(A11yBridge::dotStuffSsipText(QStringLiteral("a\r\n.b\rc")),
+             QByteArrayLiteral("a\r\n..b\r\nc"));
+    QCOMPARE(A11yBridge::dotStuffSsipText(QString::fromLatin1("hi\0there\n.end", 13)),
+             QByteArrayLiteral("hithere\r\n..end"));
+
+    // Mock QLocalServer SSIP server (LERP_SPEECHD_SOCKET)
+    QTemporaryDir sockDir;
+    QVERIFY(sockDir.isValid());
+    const QString sockPath = sockDir.filePath(QStringLiteral("speechd.sock"));
+
+    MockSsipServer server;
+    server.path = sockPath;
+    server.start();
+    auto stopServer = qScopeGuard([&]() {
+        server.quit();
+        server.wait(3000);
+    });
+
+    {
+        QMutexLocker lock(&server.readyMutex);
+        while (!server.initialized)
+            server.readyCond.wait(&server.readyMutex, 3000);
+    }
+    QVERIFY(server.ready);
+
+    QTemporaryDir stateDir;
+    QVERIFY(stateDir.isValid());
+    QTemporaryDir emptyBinDir;
+    QVERIFY(emptyBinDir.isValid());
+
+    ScopedEnvVar envState("XDG_STATE_HOME", stateDir.path().toUtf8());
+    ScopedEnvVar envPath("PATH", emptyBinDir.path().toUtf8());
+    ScopedEnvVar envSpdSock("LERP_SPEECHD_SOCKET", sockPath.toUtf8());
+
+    A11yBridge bridge;
+    QVERIFY(bridge.saveSpeech(QStringLiteral("rate"), QStringLiteral("220")));
+    QVERIFY(bridge.saveSpeech(QStringLiteral("voice"), QStringLiteral("en-gb")));
+
+    // speechStatus() queries SSIP directly with zero spd-say fork
+    const QVariantMap status = bridge.speechStatus();
+    QCOMPARE(status.value(QStringLiteral("hasSpd")).toBool(), true);
+    QCOMPARE(status.value(QStringLiteral("engine")).toString(),
+             QStringLiteral("speech-dispatcher"));
+    const QStringList voices = status.value(QStringLiteral("voices")).toStringList();
+    QVERIFY(voices.contains(QStringLiteral("en-us")));
+    QVERIFY(voices.contains(QStringLiteral("en-gb")));
+    QCOMPARE(voices, QStringList({QStringLiteral("en-us"), QStringLiteral("en-gb")}));
+
+    {
+        QMutexLocker lock(&server.mutex);
+        QCOMPARE(server.receivedCommands,
+                 QStringList({QStringLiteral("SET SELF CLIENT_NAME lerp:settings:a11y"),
+                              QStringLiteral("LIST SYNTHESIS_VOICES"),
+                              QStringLiteral("QUIT")}));
+        server.receivedCommands.clear();
+        server.receivedData.clear();
+    }
+
+    // speak("sample") sends exact SSIP commands and emits speakFinished(true, "") asynchronously
+    QSignalSpy speakSpy(&bridge, &A11yBridge::speakFinished);
+    bridge.speak(QStringLiteral("sample"));
+    QTRY_COMPARE_WITH_TIMEOUT(speakSpy.count(), 1, 2000);
+    QCOMPARE(speakSpy.at(0).at(0).toBool(), true);
+    QCOMPARE(speakSpy.at(0).at(1).toString(), QString());
+
+    QStringList speakCmds;
+    QList<QByteArray> speakData;
+    {
+        QMutexLocker lock(&server.mutex);
+        speakCmds = server.receivedCommands;
+        speakData = server.receivedData;
+    }
+
+    QCOMPARE(speakCmds,
+             QStringList({QStringLiteral("SET SELF CLIENT_NAME lerp:settings:a11y"),
+                          QStringLiteral("SET SELF RATE %1").arg(A11yBridge::mapWpmToSsipRate(220)),
+                          QStringLiteral("SET SELF SYNTHESIS_VOICE en-gb"),
+                          QStringLiteral("SPEAK"),
+                          QStringLiteral("QUIT")}));
+    QCOMPARE(speakData.size(), 1);
+    QCOMPARE(speakData.at(0), QByteArrayLiteral("Lerp Read and Speak voice preview."));
+}
+
+void TestSystem::evdevLayoutsKbdBacklightAndIpv4()
+{
+    // SystemInfo::parseEvdevLayouts (temp evdev.lst + missing file fallback)
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString lstPath = tmp.filePath(QStringLiteral("evdev.lst"));
+        QVERIFY(writeBytes(lstPath,
+                           "! model\n"
+                           "  pc105           Generic 105-key PC\n"
+                           "\n"
+                           "! layout\n"
+                           "  us              English (US)\n"
+                           "  de              German\n"
+                           "  jp              Japanese\n"
+                           "\n"
+                           "! variant\n"
+                           "  dvorak          us: English (Dvorak)\n"));
+
+        const QVariantList layouts = SystemInfo::parseEvdevLayouts(lstPath);
+        QCOMPARE(layouts.size(), 3);
+        QCOMPARE(layouts.at(0).toMap().value(QStringLiteral("code")).toString(),
+                 QStringLiteral("us"));
+        QCOMPARE(layouts.at(0).toMap().value(QStringLiteral("name")).toString(),
+                 QStringLiteral("English (US)"));
+        QCOMPARE(layouts.at(1).toMap().value(QStringLiteral("code")).toString(),
+                 QStringLiteral("de"));
+        QCOMPARE(layouts.at(1).toMap().value(QStringLiteral("name")).toString(),
+                 QStringLiteral("German"));
+        QCOMPARE(layouts.at(2).toMap().value(QStringLiteral("code")).toString(),
+                 QStringLiteral("jp"));
+        QCOMPARE(layouts.at(2).toMap().value(QStringLiteral("name")).toString(),
+                 QStringLiteral("Japanese"));
+
+        const QVariantList fallback =
+            SystemInfo::parseEvdevLayouts(tmp.filePath(QStringLiteral("missing.lst")));
+        QCOMPARE(fallback.size(), 8);
+        QCOMPARE(fallback.at(0).toMap().value(QStringLiteral("code")).toString(),
+                 QStringLiteral("us"));
+    }
+
+    // Brightness::kbdBacklightStatus + setKbdBacklight with temp LERP_LEDS_ROOT
+    {
+        QTemporaryDir backlightDir;
+        QTemporaryDir ledsDir;
+        QVERIFY(backlightDir.isValid());
+        QVERIFY(ledsDir.isValid());
+
+        ScopedEnvVar envBacklight("LERP_BACKLIGHT_ROOT", backlightDir.path().toUtf8());
+        ScopedEnvVar envLeds("LERP_LEDS_ROOT", ledsDir.path().toUtf8());
+        ScopedEnvVar envLogind("LERP_LOGIND_BUS", "session");
+
+        Brightness brightness;
+        const QVariantMap emptyStatus = brightness.kbdBacklightStatus();
+        QCOMPARE(emptyStatus.value(QStringLiteral("available")).toBool(), false);
+        QCOMPARE(emptyStatus.value(QStringLiteral("device")).toString(), QString());
+        QCOMPARE(emptyStatus.value(QStringLiteral("percent")).toInt(), 0);
+
+        // Non-keyboard LED should be ignored; keyboard backlight should be selected.
+        QVERIFY(makeDevice(ledsDir.path(), QStringLiteral("input0::capslock")));
+        QVERIFY(writeAttribute(ledsDir.path(), QStringLiteral("input0::capslock"),
+                               QStringLiteral("max_brightness"), "1\n"));
+        QVERIFY(writeAttribute(ledsDir.path(), QStringLiteral("input0::capslock"),
+                               QStringLiteral("brightness"), "1\n"));
+
+        QVERIFY(makeDevice(ledsDir.path(), QStringLiteral("tpacpi::kbd_backlight")));
+        QVERIFY(writeAttribute(ledsDir.path(), QStringLiteral("tpacpi::kbd_backlight"),
+                               QStringLiteral("max_brightness"), "2\n"));
+        QVERIFY(writeAttribute(ledsDir.path(), QStringLiteral("tpacpi::kbd_backlight"),
+                               QStringLiteral("brightness"), "1\n"));
+
+        const QVariantMap kbd = brightness.kbdBacklightStatus();
+        QCOMPARE(kbd.value(QStringLiteral("available")).toBool(), true);
+        QCOMPARE(kbd.value(QStringLiteral("device")).toString(),
+                 QStringLiteral("tpacpi::kbd_backlight"));
+        QCOMPARE(kbd.value(QStringLiteral("percent")).toInt(), 50);
+
+        // setKbdBacklight falls back to sysfs write when logind is not on the test session bus.
+        brightness.setKbdBacklight(100);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            brightness.kbdBacklightStatus().value(QStringLiteral("percent")).toInt(), 100, 2000);
+        QCOMPARE(readTextFile(ledsDir.filePath(QStringLiteral("tpacpi::kbd_backlight/brightness")))
+                     .trimmed(),
+                 QStringLiteral("2"));
+
+        brightness.setKbdBacklight(0);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            brightness.kbdBacklightStatus().value(QStringLiteral("percent")).toInt(), 0, 2000);
+        QCOMPARE(readTextFile(ledsDir.filePath(QStringLiteral("tpacpi::kbd_backlight/brightness")))
+                     .trimmed(),
+                 QStringLiteral("0"));
+    }
+
+    // NetworkHelpers::ipv4Addresses() returns a valid QVariantMap
+    {
+        NetworkHelpers net;
+        const QVariantMap addrs = net.ipv4Addresses();
+        QVERIFY(!addrs.contains(QStringLiteral("lo")));
+        for (auto it = addrs.cbegin(); it != addrs.cend(); ++it) {
+            QVERIFY(!it.key().isEmpty());
+            const QHostAddress ip(it.value().toString());
+            QCOMPARE(ip.protocol(), QAbstractSocket::IPv4Protocol);
+            QVERIFY(!ip.isNull());
+            QVERIFY(!ip.isLoopback());
+            QVERIFY(!ip.isLinkLocal());
+        }
+    }
+}
+
+void TestSystem::updatesBridgeHelpersAndNativeProbes()
+{
+    // parsePacmanConfRepos: comments, [options] skipped, repos extracted and deduped
+    const QString conf = QStringLiteral(
+        "# Global configuration\n"
+        "# [commented-out]\n"
+        "[options]\n"
+        "HoldPkg = pacman glibc\n"
+        "Architecture = auto\n"
+        "\n"
+        "[Options]\n"
+        "Color\n"
+        "\n"
+        "  [core]  \n"
+        "Include = /etc/pacman.d/mirrorlist\n"
+        "\n"
+        "[extra] # standard extra repo\n"
+        "Include = /etc/pacman.d/mirrorlist\n"
+        "\n"
+        "[cachyos]\n"
+        "Include = /etc/pacman.d/cachyos-mirrorlist\n"
+        "\n"
+        "# Duplicate and malformed entries\n"
+        "[extra]\n"
+        "[core] # duplicate\n"
+        "[]\n"
+        "[bad] trailing\n");
+
+    const QStringList repos = UpdatesBridge::parsePacmanConfRepos(conf);
+    QCOMPARE(repos, QStringList({QStringLiteral("core"),
+                                 QStringLiteral("extra"),
+                                 QStringLiteral("cachyos")}));
+    QVERIFY(UpdatesBridge::parsePacmanConfRepos(QString()).isEmpty());
+
+    UpdatesBridge bridge;
+
+    // osAndKernel() returns non-empty os and kernel
+    const QVariantMap osKernel = bridge.osAndKernel();
+    QVERIFY(osKernel.contains(QStringLiteral("os")));
+    QVERIFY(osKernel.contains(QStringLiteral("kernel")));
+    QVERIFY(!osKernel.value(QStringLiteral("os")).toString().trimmed().isEmpty());
+    QVERIFY(!osKernel.value(QStringLiteral("kernel")).toString().trimmed().isEmpty());
+
+    // systemdAutoTimer() returns valid map with bool systemdOk, string autoUnit, bool autoEnabled
+    const QVariantMap timer = bridge.systemdAutoTimer();
+    QVERIFY(timer.contains(QStringLiteral("systemdOk")));
+    QVERIFY(timer.contains(QStringLiteral("autoUnit")));
+    QVERIFY(timer.contains(QStringLiteral("autoEnabled")));
+    QCOMPARE(timer.value(QStringLiteral("systemdOk")).typeId(), QMetaType::Bool);
+    QCOMPARE(timer.value(QStringLiteral("autoUnit")).typeId(), QMetaType::QString);
+    QCOMPARE(timer.value(QStringLiteral("autoEnabled")).typeId(), QMetaType::Bool);
+    if (!timer.value(QStringLiteral("systemdOk")).toBool()) {
+        QCOMPARE(timer.value(QStringLiteral("autoEnabled")).toBool(), false);
+        QVERIFY(timer.value(QStringLiteral("autoUnit")).toString().isEmpty());
+    }
+}
+
+void TestSystem::shortcutsBridgePersistenceAndHyprSocket()
+{
+    QTemporaryDir cfgDir;
+    QVERIFY(cfgDir.isValid());
+    QTemporaryDir sockDir;
+    QVERIFY(sockDir.isValid());
+    const QString sockPath = sockDir.filePath(QStringLiteral("shortcuts-hypr.sock"));
+
+    MockA11yHyprServer server;
+    server.path = sockPath;
+    server.start();
+    auto stopServer = qScopeGuard([&]() {
+        server.quit();
+        server.wait(3000);
+    });
+
+    {
+        QMutexLocker lock(&server.readyMutex);
+        while (!server.initialized)
+            server.readyCond.wait(&server.readyMutex, 3000);
+    }
+    QVERIFY(server.ready);
+
+    ScopedEnvVar envCfg("XDG_CONFIG_HOME", cfgDir.path().toUtf8());
+    ScopedEnvVar envSock("LERP_HYPR_SOCKET", sockPath.toUtf8());
+
+    ShortcutsBridge bridge;
+    QSignalSpy changedSpy(&bridge, &ShortcutsBridge::shortcutsChanged);
+    QSignalSpy errorSpy(&bridge, &ShortcutsBridge::errorOccurred);
+
+    auto findById = [](const QVariantList &items, const QString &id) -> QVariantMap {
+        for (const QVariant &v : items) {
+            const QVariantMap m = v.toMap();
+            if (m.value(QStringLiteral("id")).toString() == id)
+                return m;
+        }
+        return {};
+    };
+
+    auto takeServerCmds = [&server]() -> QStringList {
+        QMutexLocker lock(&server.mutex);
+        QStringList out = server.receivedCommands;
+        server.receivedCommands.clear();
+        return out;
+    };
+
+    // Initial list returns 33 builtins
+    const QVariantList initial = bridge.list();
+    QCOMPARE(initial.size(), 33);
+    const QVariantMap initialWinClose = findById(initial, QStringLiteral("win.close"));
+    QVERIFY(!initialWinClose.isEmpty());
+    QCOMPARE(initialWinClose.value(QStringLiteral("chord")).toString(),
+             QStringLiteral("SUPER + W"));
+    QCOMPARE(initialWinClose.value(QStringLiteral("defaultChord")).toString(),
+             QStringLiteral("SUPER + W"));
+    QCOMPARE(initialWinClose.value(QStringLiteral("enabled")).toBool(), true);
+    QCOMPARE(initialWinClose.value(QStringLiteral("modified")).toBool(), false);
+    QCOMPARE(initialWinClose.value(QStringLiteral("custom")).toBool(), false);
+
+    // setShortcut("win.close", "SUPER + X", true)
+    const QVariantList afterSet =
+        bridge.setShortcut(QStringLiteral("win.close"), QStringLiteral("SUPER + X"), true);
+    QCOMPARE(changedSpy.count(), 1);
+    QCOMPARE(errorSpy.count(), 0);
+    QCOMPARE(afterSet.size(), 33);
+
+    const QVariantMap updatedWinClose = findById(afterSet, QStringLiteral("win.close"));
+    QCOMPARE(updatedWinClose.value(QStringLiteral("modified")).toBool(), true);
+    QCOMPARE(updatedWinClose.value(QStringLiteral("chord")).toString(),
+             QStringLiteral("SUPER + X"));
+    QCOMPARE(updatedWinClose.value(QStringLiteral("enabled")).toBool(), true);
+
+    // Verify persisted shortcuts.json (0600) and shortcuts.lua (0644)
+    const QString jsonPath = cfgDir.filePath(QStringLiteral("lerp/shortcuts.json"));
+    const QString luaPath = cfgDir.filePath(QStringLiteral("lerp/shortcuts.lua"));
+    QVERIFY(QFileInfo::exists(jsonPath));
+    QVERIFY(QFileInfo::exists(luaPath));
+
+    struct stat jsonSt{};
+    QCOMPARE(::stat(QFile::encodeName(jsonPath).constData(), &jsonSt), 0);
+    QCOMPARE(static_cast<unsigned int>(jsonSt.st_mode & 0777u), 0600u);
+
+    struct stat luaSt{};
+    QCOMPARE(::stat(QFile::encodeName(luaPath).constData(), &luaSt), 0);
+    QCOMPARE(static_cast<unsigned int>(luaSt.st_mode & 0777u), 0644u);
+
+    const QJsonDocument persistedDoc =
+        QJsonDocument::fromJson(readTextFile(jsonPath).toUtf8());
+    QVERIFY(persistedDoc.isObject());
+    QCOMPARE(persistedDoc.object()
+                 .value(QStringLiteral("overrides"))
+                 .toObject()
+                 .value(QStringLiteral("win.close"))
+                 .toObject()
+                 .value(QStringLiteral("chord"))
+                 .toString(),
+             QStringLiteral("SUPER + X"));
+
+    const QString luaText = readTextFile(luaPath);
+    QVERIFY(luaText.contains(QStringLiteral("pcall(hl.unbind, \"SUPER + W\")")));
+    QVERIFY(luaText.contains(QStringLiteral("hl.bind(\"SUPER + X\", hl.dsp.window.close())")));
+
+    // Verify Hyprland socket received eval rebind command
+    const QStringList setCmds = takeServerCmds();
+    QCOMPARE(setCmds.size(), 1);
+    QVERIFY(setCmds.at(0).startsWith(QStringLiteral("eval ")));
+    QVERIFY(setCmds.at(0).contains(QStringLiteral("pcall(hl.unbind, \"SUPER + W\")")));
+    QVERIFY(setCmds.at(0).contains(QStringLiteral("hl.bind(\"SUPER + X\", hl.dsp.window.close())")));
+
+    // addCustom("My App", "SUPER + K", "kitty")
+    const QVariantList afterAdd =
+        bridge.addCustom(QStringLiteral("My App"), QStringLiteral("SUPER + K"),
+                         QStringLiteral("kitty"));
+    QCOMPARE(changedSpy.count(), 2);
+    QCOMPARE(errorSpy.count(), 0);
+    QCOMPARE(afterAdd.size(), 34);
+
+    QVariantMap customItem;
+    for (const QVariant &v : afterAdd) {
+        const QVariantMap m = v.toMap();
+        if (m.value(QStringLiteral("custom")).toBool()
+            && m.value(QStringLiteral("title")).toString() == QLatin1String("My App")) {
+            customItem = m;
+            break;
+        }
+    }
+    QVERIFY(!customItem.isEmpty());
+    const QString customId = customItem.value(QStringLiteral("id")).toString();
+    QVERIFY(customId.startsWith(QStringLiteral("custom.")));
+    QCOMPARE(customItem.value(QStringLiteral("chord")).toString(), QStringLiteral("SUPER + K"));
+    QCOMPARE(customItem.value(QStringLiteral("command")).toString(), QStringLiteral("kitty"));
+    QCOMPARE(customItem.value(QStringLiteral("enabled")).toBool(), true);
+
+    const QStringList addCmds = takeServerCmds();
+    QCOMPARE(addCmds.size(), 1);
+    QVERIFY(addCmds.at(0).startsWith(QStringLiteral("eval ")));
+    QVERIFY(addCmds.at(0).contains(
+        QStringLiteral("hl.bind(\"SUPER + K\", hl.dsp.exec_cmd(\"kitty\"))")));
+    QVERIFY(readTextFile(luaPath).contains(
+        QStringLiteral("hl.bind(\"SUPER + K\", hl.dsp.exec_cmd(\"kitty\"))")));
+
+    // removeCustom(id) removes and unbinds it
+    const QVariantList afterRemove = bridge.removeCustom(customId);
+    QCOMPARE(changedSpy.count(), 3);
+    QCOMPARE(errorSpy.count(), 0);
+    QCOMPARE(afterRemove.size(), 33);
+    QVERIFY(findById(afterRemove, customId).isEmpty());
+
+    const QStringList removeCmds = takeServerCmds();
+    QCOMPARE(removeCmds.size(), 1);
+    QCOMPARE(removeCmds.at(0), QStringLiteral("eval pcall(hl.unbind, \"SUPER + K\")"));
+    QVERIFY(!readTextFile(luaPath).contains(QStringLiteral("hl.dsp.exec_cmd(\"kitty\")")));
+
+    // Add a custom shortcut that must survive restoreDefaults()
+    const QVariantList withKeptCustom =
+        bridge.addCustom(QStringLiteral("Kept App"), QStringLiteral("SUPER + M"),
+                         QStringLiteral("alacritty"));
+    QCOMPARE(withKeptCustom.size(), 34);
+    QCOMPARE(changedSpy.count(), 4);
+    QString keptCustomId;
+    for (const QVariant &v : withKeptCustom) {
+        const QVariantMap m = v.toMap();
+        if (m.value(QStringLiteral("custom")).toBool()) {
+            keptCustomId = m.value(QStringLiteral("id")).toString();
+            break;
+        }
+    }
+    QVERIFY(!keptCustomId.isEmpty());
+    takeServerCmds();
+
+    // restoreDefaults() clears builtin overrides, keeps remaining custom shortcuts, rebinds defaults
+    const QVariantList afterRestore = bridge.restoreDefaults();
+    QCOMPARE(changedSpy.count(), 5);
+    QCOMPARE(errorSpy.count(), 0);
+    QCOMPARE(afterRestore.size(), 34);
+
+    const QVariantMap restoredWinClose = findById(afterRestore, QStringLiteral("win.close"));
+    QCOMPARE(restoredWinClose.value(QStringLiteral("modified")).toBool(), false);
+    QCOMPARE(restoredWinClose.value(QStringLiteral("chord")).toString(),
+             QStringLiteral("SUPER + W"));
+    QCOMPARE(restoredWinClose.value(QStringLiteral("enabled")).toBool(), true);
+    QVERIFY(!findById(afterRestore, keptCustomId).isEmpty());
+
+    const QStringList restoreCmds = takeServerCmds();
+    QCOMPARE(restoreCmds.size(), 1);
+    QVERIFY(restoreCmds.at(0).startsWith(QStringLiteral("eval ")));
+    QVERIFY(restoreCmds.at(0).contains(QStringLiteral("pcall(hl.unbind, \"SUPER + X\")")));
+    QVERIFY(restoreCmds.at(0).contains(
+        QStringLiteral("hl.bind(\"SUPER + W\", hl.dsp.window.close())")));
+
+    const QJsonDocument restoredDoc =
+        QJsonDocument::fromJson(readTextFile(jsonPath).toUtf8());
+    QVERIFY(restoredDoc.object().value(QStringLiteral("overrides")).toObject().isEmpty());
+    QCOMPARE(restoredDoc.object().value(QStringLiteral("custom")).toArray().size(), 1);
+
+    // Control-char input is rejected with errorOccurred and does not emit shortcutsChanged
+    const int changesBeforeBad = changedSpy.count();
+    bridge.setShortcut(QStringLiteral("win.close"), QStringLiteral("SUPER + \nX"), true);
+    QCOMPARE(errorSpy.count(), 1);
+    QCOMPARE(changedSpy.count(), changesBeforeBad);
+
+    bridge.setShortcut(QStringLiteral("win.close\t"), QStringLiteral("SUPER + X"), true);
+    QCOMPARE(errorSpy.count(), 2);
+    QCOMPARE(changedSpy.count(), changesBeforeBad);
+
+    bridge.addCustom(QStringLiteral("Bad\nTitle"), QStringLiteral("SUPER + Z"),
+                     QStringLiteral("kitty"));
+    QCOMPARE(errorSpy.count(), 3);
+    QCOMPARE(changedSpy.count(), changesBeforeBad);
+
+    bridge.addCustom(QStringLiteral("Good Title"), QStringLiteral("SUPER + Z"),
+                     QStringLiteral("kitty\x01"));
+    QCOMPARE(errorSpy.count(), 4);
+    QCOMPARE(changedSpy.count(), changesBeforeBad);
+
+    bridge.removeCustom(QStringLiteral("custom.1\n"));
+    QCOMPARE(errorSpy.count(), 5);
+    QCOMPARE(changedSpy.count(), changesBeforeBad);
+    QVERIFY(takeServerCmds().isEmpty());
+}
+
+void TestSystem::recorderBridgeHelpersAndEncoderProbe()
+{
+    auto makeVfsCap = [](uint32_t magicEtc, uint32_t permitted0, qsizetype totalSize) {
+        QByteArray raw(totalSize, '\0');
+        auto writeLe32 = [&](qsizetype offset, uint32_t v) {
+            if (offset + 4 <= raw.size()) {
+                raw[offset + 0] = static_cast<char>(v & 0xFFu);
+                raw[offset + 1] = static_cast<char>((v >> 8) & 0xFFu);
+                raw[offset + 2] = static_cast<char>((v >> 16) & 0xFFu);
+                raw[offset + 3] = static_cast<char>((v >> 24) & 0xFFu);
+            }
+        };
+        writeLe32(0, magicEtc);
+        writeLe32(4, permitted0);
+        return raw;
+    };
+
+    constexpr uint32_t kSysAdminBit = 1u << static_cast<unsigned int>(CAP_SYS_ADMIN);
+    static_assert(CAP_SYS_ADMIN == 21, "CAP_SYS_ADMIN expected to be bit 21");
+
+    // parseVfsCapHasSysAdmin: v2 / v3 with bit 21 set vs clear, v1 / truncated / empty
+    QVERIFY(RecorderBridge::parseVfsCapHasSysAdmin(
+        makeVfsCap(VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE, kSysAdminBit, XATTR_CAPS_SZ_2)));
+    QVERIFY(!RecorderBridge::parseVfsCapHasSysAdmin(
+        makeVfsCap(VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE, 1u << 20, XATTR_CAPS_SZ_2)));
+    QVERIFY(!RecorderBridge::parseVfsCapHasSysAdmin(
+        makeVfsCap(VFS_CAP_REVISION_2, 0u, XATTR_CAPS_SZ_2)));
+
+    QVERIFY(RecorderBridge::parseVfsCapHasSysAdmin(
+        makeVfsCap(VFS_CAP_REVISION_3 | VFS_CAP_FLAGS_EFFECTIVE, kSysAdminBit, XATTR_CAPS_SZ_3)));
+    QVERIFY(!RecorderBridge::parseVfsCapHasSysAdmin(
+        makeVfsCap(VFS_CAP_REVISION_3 | VFS_CAP_FLAGS_EFFECTIVE, ~kSysAdminBit, XATTR_CAPS_SZ_3)));
+    QVERIFY(!RecorderBridge::parseVfsCapHasSysAdmin(
+        makeVfsCap(VFS_CAP_REVISION_3 | VFS_CAP_FLAGS_EFFECTIVE, kSysAdminBit, XATTR_CAPS_SZ_2)));
+
+    QVERIFY(!RecorderBridge::parseVfsCapHasSysAdmin(
+        makeVfsCap(VFS_CAP_REVISION_1 | VFS_CAP_FLAGS_EFFECTIVE, kSysAdminBit, XATTR_CAPS_SZ_1)));
+    QVERIFY(!RecorderBridge::parseVfsCapHasSysAdmin(
+        makeVfsCap(VFS_CAP_REVISION_1 | VFS_CAP_FLAGS_EFFECTIVE, kSysAdminBit, XATTR_CAPS_SZ_2)));
+    QVERIFY(!RecorderBridge::parseVfsCapHasSysAdmin(
+        makeVfsCap(VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE, kSysAdminBit,
+                   XATTR_CAPS_SZ_2 - 1)));
+    QVERIFY(!RecorderBridge::parseVfsCapHasSysAdmin(QByteArray()));
+
+    // isValidTargetPath
+    QVERIFY(RecorderBridge::isValidTargetPath(QStringLiteral("/tmp/out.mp4")));
+    QVERIFY(RecorderBridge::isValidTargetPath(QStringLiteral("/home/user/Videos/clip.mkv")));
+    QVERIFY(!RecorderBridge::isValidTargetPath(QStringLiteral("out.mp4")));
+    QVERIFY(!RecorderBridge::isValidTargetPath(QStringLiteral("relative/out.mp4")));
+    QVERIFY(!RecorderBridge::isValidTargetPath(QStringLiteral("/tmp/../etc/out.mp4")));
+    QVERIFY(!RecorderBridge::isValidTargetPath(QStringLiteral("/tmp/sub/../out.mp4")));
+    QVERIFY(!RecorderBridge::isValidTargetPath(QStringLiteral("/tmp/out\n.mp4")));
+    QVERIFY(!RecorderBridge::isValidTargetPath(QStringLiteral("/tmp/out\x01.mp4")));
+    QVERIFY(!RecorderBridge::isValidTargetPath(QString::fromLatin1("/tmp/a\0b.mp4", 12)));
+    QVERIFY(!RecorderBridge::isValidTargetPath(QStringLiteral("/")));
+    QVERIFY(!RecorderBridge::isValidTargetPath(QString()));
+
+    // isRecorderComm
+    QVERIFY(RecorderBridge::isRecorderComm(QStringLiteral("wf-recorder")));
+    QVERIFY(RecorderBridge::isRecorderComm(QStringLiteral("gpu-screen-reco")));
+    QVERIFY(RecorderBridge::isRecorderComm(QStringLiteral("gpu-screen-recorder")));
+    QVERIFY(!RecorderBridge::isRecorderComm(QStringLiteral("bash")));
+    QVERIFY(!RecorderBridge::isRecorderComm(QStringLiteral("ffmpeg")));
+    QVERIFY(!RecorderBridge::isRecorderComm(QString()));
+
+    // parseProcStatPpid
+    QCOMPARE(RecorderBridge::parseProcStatPpid(
+                 QByteArrayLiteral("1234 (gpu (screen) rec) S 1 1234 1234 0 -1 4194304")),
+             static_cast<pid_t>(1));
+    QCOMPARE(RecorderBridge::parseProcStatPpid(
+                 QByteArrayLiteral("42 (wf-recorder) S 9876 42 42 0 -1")),
+             static_cast<pid_t>(9876));
+    QCOMPARE(RecorderBridge::parseProcStatPpid(QByteArrayLiteral("1234 (no-close S 1")),
+             static_cast<pid_t>(-1));
+    QCOMPARE(RecorderBridge::parseProcStatPpid(QByteArrayLiteral("1234 (rec) S abc")),
+             static_cast<pid_t>(-1));
+    QCOMPARE(RecorderBridge::parseProcStatPpid(QByteArray()), static_cast<pid_t>(-1));
+
+    // probeBestEncoder(true) and initial running() state
+    RecorderBridge bridge;
+    QCOMPARE(bridge.running(), false);
+
+    const QVariantMap swProbe = bridge.probeBestEncoder(true);
+    const QString encoder = swProbe.value(QStringLiteral("encoder")).toString();
+    const QString codecName = swProbe.value(QStringLiteral("codecName")).toString();
+    const QString vaapiDevice = swProbe.value(QStringLiteral("vaapiDevice")).toString();
+
+    const QStringList swEncoders = {
+        QStringLiteral("sw"),
+        QStringLiteral("openh264"),
+        QStringLiteral("vp9"),
+        QStringLiteral("mpeg4"),
+    };
+    const QStringList swCodecs = {
+        QStringLiteral("libx264"),
+        QStringLiteral("libopenh264"),
+        QStringLiteral("libvpx-vp9"),
+        QStringLiteral("mpeg4"),
+    };
+    QVERIFY2(swEncoders.contains(encoder), qPrintable(QStringLiteral("Unexpected encoder: ") + encoder));
+    QVERIFY2(swCodecs.contains(codecName), qPrintable(QStringLiteral("Unexpected codecName: ") + codecName));
+    QVERIFY(vaapiDevice.isEmpty());
+    QCOMPARE(bridge.probeBestEncoder(true), swProbe);
+}
+
+void TestSystem::keyedListModelSurgicalDiff()
+{
+    KeyedListModel model(QStringLiteral("id"));
+    QCOMPARE(model.rowCount(), 0);
+    QCOMPARE(model.property("count").toInt(), 0);
+    QCOMPARE(model.roleNames().value(KeyedListModel::EntryRole), QByteArrayLiteral("modelData"));
+    QCOMPARE(model.roleNames().value(KeyedListModel::KeyRole), QByteArrayLiteral("itemKey"));
+
+    QSignalSpy insertedSpy(&model, &QAbstractItemModel::rowsInserted);
+    QSignalSpy removedSpy(&model, &QAbstractItemModel::rowsRemoved);
+    QSignalSpy movedSpy(&model, &QAbstractItemModel::rowsMoved);
+    QSignalSpy dataSpy(&model, &QAbstractItemModel::dataChanged);
+    QSignalSpy resetSpy(&model, &QAbstractItemModel::modelReset);
+    QSignalSpy countSpy(&model, &KeyedListModel::countChanged);
+
+    auto clearSpies = [&]() {
+        insertedSpy.clear();
+        removedSpy.clear();
+        movedSpy.clear();
+        dataSpy.clear();
+        resetSpy.clear();
+        countSpy.clear();
+    };
+
+    auto makeItem = [](const QString &id, const QString &label, int val) -> QVariantMap {
+        return QVariantMap{
+            {QStringLiteral("id"), id},
+            {QStringLiteral("label"), label},
+            {QStringLiteral("val"), val},
+        };
+    };
+
+    const QVariantMap itemA = makeItem(QStringLiteral("a"), QStringLiteral("Alpha"), 1);
+    const QVariantMap itemB = makeItem(QStringLiteral("b"), QStringLiteral("Beta"), 2);
+    const QVariantMap itemC = makeItem(QStringLiteral("c"), QStringLiteral("Gamma"), 3);
+
+    // 1. Initial populate [a, b, c]
+    model.update(QVariantList{itemA, itemB, itemC});
+    QCOMPARE(model.rowCount(), 3);
+    QCOMPARE(model.property("count").toInt(), 3);
+    QCOMPARE(insertedSpy.count(), 3);
+    QCOMPARE(insertedSpy.at(0).at(1).toInt(), 0);
+    QCOMPARE(insertedSpy.at(0).at(2).toInt(), 0);
+    QCOMPARE(insertedSpy.at(1).at(1).toInt(), 1);
+    QCOMPARE(insertedSpy.at(1).at(2).toInt(), 1);
+    QCOMPARE(insertedSpy.at(2).at(1).toInt(), 2);
+    QCOMPARE(insertedSpy.at(2).at(2).toInt(), 2);
+    QCOMPARE(removedSpy.count(), 0);
+    QCOMPARE(movedSpy.count(), 0);
+    QCOMPARE(dataSpy.count(), 0);
+    QCOMPARE(resetSpy.count(), 0);
+    QCOMPARE(countSpy.count(), 1);
+
+    QCOMPARE(model.get(0), itemA);
+    QCOMPARE(model.get(1), itemB);
+    QCOMPARE(model.get(2), itemC);
+    QCOMPARE(model.get(-1), QVariantMap());
+    QCOMPARE(model.get(3), QVariantMap());
+    QCOMPARE(model.data(model.index(0), KeyedListModel::EntryRole).toMap(), itemA);
+    QCOMPARE(model.data(model.index(1), Qt::DisplayRole).toMap(), itemB);
+    QCOMPARE(model.data(model.index(2), KeyedListModel::KeyRole).toString(), QStringLiteral("c"));
+    QVERIFY(!model.data(model.index(3), KeyedListModel::EntryRole).isValid());
+    QCOMPARE(model.toVariantList(), (QVariantList{itemA, itemB, itemC}));
+
+    // 2. In-place update on b only -> dataChanged ONLY for row 1
+    clearSpies();
+    const QVariantMap itemB2 = makeItem(QStringLiteral("b"), QStringLiteral("Beta-Updated"), 20);
+    model.update(QVariantList{itemA, itemB2, itemC});
+    QCOMPARE(dataSpy.count(), 1);
+    QCOMPARE(dataSpy.at(0).at(0).value<QModelIndex>().row(), 1);
+    QCOMPARE(dataSpy.at(0).at(1).value<QModelIndex>().row(), 1);
+    QCOMPARE(dataSpy.at(0).at(2).value<QList<int>>(), QList<int>{KeyedListModel::EntryRole});
+    QCOMPARE(insertedSpy.count(), 0);
+    QCOMPARE(removedSpy.count(), 0);
+    QCOMPARE(movedSpy.count(), 0);
+    QCOMPARE(resetSpy.count(), 0);
+    QCOMPARE(countSpy.count(), 0);
+    QCOMPARE(model.get(1), itemB2);
+
+    // 3. Reorder [c, a, b2] -> rowsMoved emitted, zero inserts/removes/resets
+    clearSpies();
+    model.update(QVariantList{itemC, itemA, itemB2});
+    QCOMPARE(movedSpy.count(), 1);
+    QCOMPARE(movedSpy.at(0).at(1).toInt(), 2);
+    QCOMPARE(movedSpy.at(0).at(2).toInt(), 2);
+    QCOMPARE(movedSpy.at(0).at(4).toInt(), 0);
+    QCOMPARE(insertedSpy.count(), 0);
+    QCOMPARE(removedSpy.count(), 0);
+    QCOMPARE(dataSpy.count(), 0);
+    QCOMPARE(resetSpy.count(), 0);
+    QCOMPARE(countSpy.count(), 0);
+    QCOMPARE(model.get(0), itemC);
+    QCOMPARE(model.get(1), itemA);
+    QCOMPARE(model.get(2), itemB2);
+
+    // 4. Mixed remove (a) + insert (d) + update (b2 -> b3): [c, d, b3]
+    clearSpies();
+    const QVariantMap itemD = makeItem(QStringLiteral("d"), QStringLiteral("Delta"), 4);
+    const QVariantMap itemB3 = makeItem(QStringLiteral("b"), QStringLiteral("Beta-Final"), 200);
+    model.update(QVariantList{itemC, itemD, itemB3});
+    QCOMPARE(model.rowCount(), 3);
+    QCOMPARE(removedSpy.count(), 1);
+    QCOMPARE(removedSpy.at(0).at(1).toInt(), 1);
+    QCOMPARE(removedSpy.at(0).at(2).toInt(), 1);
+    QCOMPARE(insertedSpy.count(), 1);
+    QCOMPARE(insertedSpy.at(0).at(1).toInt(), 1);
+    QCOMPARE(insertedSpy.at(0).at(2).toInt(), 1);
+    QCOMPARE(dataSpy.count(), 1);
+    QCOMPARE(dataSpy.at(0).at(0).value<QModelIndex>().row(), 2);
+    QCOMPARE(dataSpy.at(0).at(1).value<QModelIndex>().row(), 2);
+    QCOMPARE(movedSpy.count(), 0);
+    QCOMPARE(resetSpy.count(), 0);
+    QCOMPARE(countSpy.count(), 0);
+    QCOMPARE(model.get(0), itemC);
+    QCOMPARE(model.get(1), itemD);
+    QCOMPARE(model.get(2), itemB3);
+
+    // 5. No-op update with identical list -> zero signals emitted
+    clearSpies();
+    model.update(QVariantList{itemC, itemD, itemB3});
+    QCOMPARE(insertedSpy.count(), 0);
+    QCOMPARE(removedSpy.count(), 0);
+    QCOMPARE(movedSpy.count(), 0);
+    QCOMPARE(dataSpy.count(), 0);
+    QCOMPARE(resetSpy.count(), 0);
+    QCOMPARE(countSpy.count(), 0);
+
+    // 6. Clear to empty [] -> rowsRemoved (0..2), count == 0, modelReset == 0
+    clearSpies();
+    model.update(QVariantList{});
+    QCOMPARE(model.rowCount(), 0);
+    QCOMPARE(model.property("count").toInt(), 0);
+    QCOMPARE(removedSpy.count(), 3);
+    QCOMPARE(insertedSpy.count(), 0);
+    QCOMPARE(movedSpy.count(), 0);
+    QCOMPARE(dataSpy.count(), 0);
+    QCOMPARE(resetSpy.count(), 0);
+    QCOMPARE(countSpy.count(), 1);
+}
+
+void TestSystem::asyncRunnerGenerationCancellation()
+{
+    QThreadPool *pool = QThreadPool::globalInstance();
+    const int prevMaxThreads = pool->maxThreadCount();
+    if (prevMaxThreads < 4)
+        pool->setMaxThreadCount(4);
+    auto restoreThreads = qScopeGuard([&]() {
+        pool->waitForDone(5000);
+        if (prevMaxThreads < 4)
+            pool->setMaxThreadCount(prevMaxThreads);
+    });
+
+    struct Gate
+    {
+        QMutex mutex;
+        QWaitCondition startedCond;
+        QWaitCondition releaseCond;
+        QWaitCondition finishedCond;
+        bool started = false;
+        bool released = false;
+        bool finished = false;
+
+        void markStartedAndWait()
+        {
+            QMutexLocker lock(&mutex);
+            started = true;
+            startedCond.wakeAll();
+            while (!released) {
+                if (!releaseCond.wait(&mutex, 5000))
+                    break;
+            }
+        }
+
+        void markFinished()
+        {
+            QMutexLocker lock(&mutex);
+            finished = true;
+            finishedCond.wakeAll();
+        }
+
+        bool waitStarted(int timeoutMs = 3000)
+        {
+            QMutexLocker lock(&mutex);
+            while (!started) {
+                if (!startedCond.wait(&mutex, timeoutMs))
+                    return false;
+            }
+            return true;
+        }
+
+        void release()
+        {
+            QMutexLocker lock(&mutex);
+            released = true;
+            releaseCond.wakeAll();
+        }
+
+        bool waitFinished(int timeoutMs = 3000)
+        {
+            QMutexLocker lock(&mutex);
+            while (!finished) {
+                if (!finishedCond.wait(&mutex, timeoutMs))
+                    return false;
+            }
+            return true;
+        }
+    };
+
+    const QThread *guiThread = QThread::currentThread();
+
+    // 1. Single task runs off-thread and delivers callback on owner's thread
+    {
+        QObject owner;
+        LerpAsync::Runner runner(&owner);
+
+        bool done = false;
+        int value = 0;
+        const QThread *workThread = nullptr;
+        const QThread *doneThread = nullptr;
+
+        runner.run(
+            QStringLiteral("single"),
+            [&]() {
+                workThread = QThread::currentThread();
+                return 42;
+            },
+            [&](int result) {
+                doneThread = QThread::currentThread();
+                value = result;
+                done = true;
+            });
+
+        QTRY_COMPARE_WITH_TIMEOUT(done, true, 3000);
+        QCOMPARE(value, 42);
+        QCOMPARE(doneThread, guiThread);
+        QVERIFY(workThread != nullptr);
+        QVERIFY(workThread != guiThread);
+    }
+
+    // 2. Superseding task on same slot drops slow stale result
+    {
+        QObject owner;
+        LerpAsync::Runner runner(&owner);
+
+        auto slowGate = std::make_shared<Gate>();
+        QList<int> received;
+
+        runner.run(
+            QStringLiteral("slot"),
+            [slowGate]() {
+                slowGate->markStartedAndWait();
+                slowGate->markFinished();
+                return 100;
+            },
+            [&](int result) { received.append(result); });
+
+        QVERIFY(slowGate->waitStarted());
+
+        // Immediately supersede on the same slot with a fast task.
+        runner.run(
+            QStringLiteral("slot"),
+            []() { return 200; },
+            [&](int result) { received.append(result); });
+
+        QTRY_COMPARE_WITH_TIMEOUT(received.size(), 1, 3000);
+        QCOMPARE(received.at(0), 200);
+
+        slowGate->release();
+        QVERIFY(slowGate->waitFinished());
+        QCoreApplication::processEvents();
+        QTest::qWait(30);
+        QCOMPARE(received, QList<int>{200});
+    }
+
+    // 3. cancel("slot") and cancelAll() drop in-flight callbacks cleanly
+    {
+        QObject owner;
+        LerpAsync::Runner runner(&owner);
+
+        auto gateA = std::make_shared<Gate>();
+        int callbackA = 0;
+        runner.run(
+            QStringLiteral("slotA"),
+            [gateA]() {
+                gateA->markStartedAndWait();
+                gateA->markFinished();
+                return 1;
+            },
+            [&](int) { ++callbackA; });
+
+        QVERIFY(gateA->waitStarted());
+        runner.cancel(QStringLiteral("slotA"));
+        gateA->release();
+        QVERIFY(gateA->waitFinished());
+        QCoreApplication::processEvents();
+        QTest::qWait(30);
+        QCOMPARE(callbackA, 0);
+
+        auto gateB = std::make_shared<Gate>();
+        auto gateC = std::make_shared<Gate>();
+        int callbackB = 0;
+        int callbackC = 0;
+        runner.run(
+            QStringLiteral("slotB"),
+            [gateB]() {
+                gateB->markStartedAndWait();
+                gateB->markFinished();
+                return 2;
+            },
+            [&](int) { ++callbackB; });
+        runner.run(
+            QStringLiteral("slotC"),
+            [gateC]() {
+                gateC->markStartedAndWait();
+                gateC->markFinished();
+                return 3;
+            },
+            [&](int) { ++callbackC; });
+
+        QVERIFY(gateB->waitStarted());
+        QVERIFY(gateC->waitStarted());
+        runner.cancelAll();
+        gateB->release();
+        gateC->release();
+        QVERIFY(gateB->waitFinished());
+        QVERIFY(gateC->waitFinished());
+        QCoreApplication::processEvents();
+        QTest::qWait(30);
+        QCOMPARE(callbackB, 0);
+        QCOMPARE(callbackC, 0);
+    }
+
+    // 4. Destroying the owner QObject while a worker is still running drops callback safely
+    {
+        struct AsyncOwner : QObject
+        {
+            LerpAsync::Runner runner{this};
+        };
+
+        auto gateD = std::make_shared<Gate>();
+        auto callbackInvoked = std::make_shared<std::atomic<bool>>(false);
+
+        auto owner = std::make_unique<AsyncOwner>();
+        owner->runner.run(
+            QStringLiteral("destroy"),
+            [gateD]() {
+                gateD->markStartedAndWait();
+                gateD->markFinished();
+                return 999;
+            },
+            [callbackInvoked](int) { callbackInvoked->store(true, std::memory_order_relaxed); });
+
+        QVERIFY(gateD->waitStarted());
+        owner.reset();
+        gateD->release();
+        QVERIFY(gateD->waitFinished());
+        QCoreApplication::processEvents();
+        QTest::qWait(30);
+        QCOMPARE(callbackInvoked->load(std::memory_order_relaxed), false);
+    }
+}
+
+void TestSystem::sysHelperValidatorsAndPolkitAuth()
+{
+    // 1. SysHelper::isValidBatteryName
+    QVERIFY(SysHelper::isValidBatteryName(QStringLiteral("BAT0")));
+    QVERIFY(SysHelper::isValidBatteryName(QStringLiteral("BATT")));
+    QVERIFY(SysHelper::isValidBatteryName(QStringLiteral("BAT1")));
+    QVERIFY(SysHelper::isValidBatteryName(QStringLiteral("macsmc-battery")));
+    QVERIFY(SysHelper::isValidBatteryName(QStringLiteral("BAT_0.1")));
+    QVERIFY(SysHelper::isValidBatteryName(QString(255, QLatin1Char('A'))));
+
+    QVERIFY(!SysHelper::isValidBatteryName(QString()));
+    QVERIFY(!SysHelper::isValidBatteryName(QStringLiteral(".")));
+    QVERIFY(!SysHelper::isValidBatteryName(QStringLiteral("..")));
+    QVERIFY(!SysHelper::isValidBatteryName(QStringLiteral("../foo")));
+    QVERIFY(!SysHelper::isValidBatteryName(QStringLiteral("../etc/passwd")));
+    QVERIFY(!SysHelper::isValidBatteryName(QStringLiteral("BAT/0")));
+    QVERIFY(!SysHelper::isValidBatteryName(QStringLiteral("-BAT0")));
+    QVERIFY(!SysHelper::isValidBatteryName(QStringLiteral("BAT 0")));
+    QVERIFY(!SysHelper::isValidBatteryName(QStringLiteral("BAT0\n")));
+    QVERIFY(!SysHelper::isValidBatteryName(QStringLiteral("BAT0\x01")));
+    QVERIFY(!SysHelper::isValidBatteryName(QString(256, QLatin1Char('A'))));
+
+    // 2. SysHelper::rewriteUfwBeforeRules (idempotent toggle preserving comments & unrelated rules)
+    const QByteArray sampleRules = QByteArrayLiteral(
+        "# ok icmp codes for INPUT\n"
+        "-A ufw-before-input -p icmp --icmp-type destination-unreachable -j ACCEPT\n"
+        "# -A ufw-before-input -p icmp --icmp-type echo-request -j ACCEPT\n"
+        "-A ufw-before-input -p icmp --icmp-type echo-request -j ACCEPT\n"
+        "-A ufw-before-input -p icmp --icmp-type time-exceeded -j ACCEPT\r\n"
+        "COMMIT\n");
+    const QByteArray expectedStealth = QByteArrayLiteral(
+        "# ok icmp codes for INPUT\n"
+        "-A ufw-before-input -p icmp --icmp-type destination-unreachable -j ACCEPT\n"
+        "# -A ufw-before-input -p icmp --icmp-type echo-request -j ACCEPT\n"
+        "-A ufw-before-input -p icmp --icmp-type echo-request -j DROP\n"
+        "-A ufw-before-input -p icmp --icmp-type time-exceeded -j ACCEPT\r\n"
+        "COMMIT\n");
+
+    const QByteArray stealthOnce = SysHelper::rewriteUfwBeforeRules(sampleRules, true);
+    QCOMPARE(stealthOnce, expectedStealth);
+    QCOMPARE(SysHelper::rewriteUfwBeforeRules(stealthOnce, true), expectedStealth);
+
+    const QByteArray unstealthOnce = SysHelper::rewriteUfwBeforeRules(stealthOnce, false);
+    QCOMPARE(unstealthOnce, sampleRules);
+    QCOMPARE(SysHelper::rewriteUfwBeforeRules(unstealthOnce, false), sampleRules);
+
+    {
+        ScopedEnvVar envBus("LERP_SYSHELPER_BUS", "session");
+        QCOMPARE(SysHelper::defaultBus().name(), QDBusConnection::sessionBus().name());
+    }
+
+    if (!QDBusConnection::sessionBus().isConnected())
+        QSKIP("session D-Bus is unavailable");
+
+    qDBusRegisterMetaType<QMap<QString, QString>>();
+    qDBusRegisterMetaType<TestPolkitSubject>();
+    qDBusRegisterMetaType<TestPolkitAuthResult>();
+
+    // 3. Real SysHelper + mock org.freedesktop.PolicyKit1 on dedicated session-bus threads
+    {
+        struct MockPolkitThread : QThread
+        {
+            QString connName;
+            QMutex readyMutex;
+            QWaitCondition readyCond;
+            bool initialized = false;
+            bool ready = false;
+            MockPolkitAuthority *authority = nullptr;
+
+            void run() override
+            {
+                QDBusConnection bus =
+                    QDBusConnection::connectToBus(QDBusConnection::SessionBus, connName);
+                MockPolkitAuthority mock;
+                authority = &mock;
+
+                const QString svc = QStringLiteral("org.freedesktop.PolicyKit1");
+                const QString path = QStringLiteral("/org/freedesktop/PolicyKit1/Authority");
+
+                bool objReg = false;
+                bool svcReg = false;
+                auto cleanup = qScopeGuard([&]() {
+                    if (bus.isConnected()) {
+                        if (svcReg)
+                            bus.unregisterService(svc);
+                        if (objReg)
+                            bus.unregisterObject(path);
+                    }
+                    authority = nullptr;
+                    bus = QDBusConnection(QString());
+                    QDBusConnection::disconnectFromBus(connName);
+                });
+
+                const bool ok = bus.isConnected()
+                    && (objReg = bus.registerObject(path, &mock, QDBusConnection::ExportAllSlots))
+                    && (svcReg = bus.registerService(svc));
+
+                {
+                    QMutexLocker lock(&readyMutex);
+                    ready = ok;
+                    initialized = true;
+                    readyCond.wakeAll();
+                }
+
+                if (ok)
+                    exec();
+            }
+        };
+
+        struct RealSysHelperThread : QThread
+        {
+            QString connName;
+            QMutex readyMutex;
+            QWaitCondition readyCond;
+            bool initialized = false;
+            bool ready = false;
+
+            void run() override
+            {
+                QDBusConnection bus =
+                    QDBusConnection::connectToBus(QDBusConnection::SessionBus, connName);
+                SysHelper helper(bus);
+                helper.setIdleTimeoutMs(0);
+
+                const QString svc = QString::fromLatin1(SysHelper::kServiceName);
+                const QString path = QString::fromLatin1(SysHelper::kObjectPath);
+
+                bool objReg = false;
+                bool svcReg = false;
+                auto cleanup = qScopeGuard([&]() {
+                    if (bus.isConnected()) {
+                        if (svcReg)
+                            bus.unregisterService(svc);
+                        if (objReg)
+                            bus.unregisterObject(path);
+                    }
+                    bus = QDBusConnection(QString());
+                    QDBusConnection::disconnectFromBus(connName);
+                });
+
+                const bool ok = bus.isConnected()
+                    && (objReg = bus.registerObject(path, &helper,
+                                                    QDBusConnection::ExportScriptableSlots))
+                    && (svcReg = bus.registerService(svc));
+
+                {
+                    QMutexLocker lock(&readyMutex);
+                    ready = ok;
+                    initialized = true;
+                    readyCond.wakeAll();
+                }
+
+                if (ok)
+                    exec();
+            }
+        };
+
+        MockPolkitThread polkitThread;
+        polkitThread.connName =
+            QStringLiteral("lerp-mock-polkit-p%1").arg(QCoreApplication::applicationPid());
+        polkitThread.start();
+        auto stopPolkit = qScopeGuard([&]() {
+            polkitThread.quit();
+            polkitThread.wait(3000);
+        });
+        {
+            QMutexLocker lock(&polkitThread.readyMutex);
+            while (!polkitThread.initialized)
+                polkitThread.readyCond.wait(&polkitThread.readyMutex, 3000);
+        }
+        QVERIFY(polkitThread.ready);
+
+        RealSysHelperThread helperThread;
+        helperThread.connName =
+            QStringLiteral("lerp-real-syshelper-p%1").arg(QCoreApplication::applicationPid());
+        helperThread.start();
+        auto stopHelper = qScopeGuard([&]() {
+            helperThread.quit();
+            helperThread.wait(3000);
+        });
+        {
+            QMutexLocker lock(&helperThread.readyMutex);
+            while (!helperThread.initialized)
+                helperThread.readyCond.wait(&helperThread.readyMutex, 3000);
+        }
+        QVERIFY(helperThread.ready);
+
+        auto onPolkit = [&](auto fn) {
+            QMetaObject::invokeMethod(polkitThread.authority, std::move(fn),
+                                      Qt::BlockingQueuedConnection);
+        };
+
+        auto callHelper = [](const QString &method, const QVariantList &args) -> QDBusMessage {
+            QDBusMessage msg = QDBusMessage::createMethodCall(
+                QString::fromLatin1(SysHelper::kServiceName),
+                QString::fromLatin1(SysHelper::kObjectPath),
+                QString::fromLatin1(SysHelper::kInterfaceName),
+                method);
+            msg.setArguments(args);
+            return QDBusConnection::sessionBus().call(msg, QDBus::Block, 5000);
+        };
+
+        // Polkit denies -> AccessDenied for all privileged methods
+        onPolkit([&]() { polkitThread.authority->authorizeNext = false; });
+
+        const QDBusMessage deniedCharge =
+            callHelper(QStringLiteral("SetChargeThreshold"), {QStringLiteral("BAT0"), 80u});
+        QCOMPARE(deniedCharge.type(), QDBusMessage::ErrorMessage);
+        QCOMPARE(deniedCharge.errorName(), QStringLiteral("org.freedesktop.DBus.Error.AccessDenied"));
+
+        int polkitCalls = 0;
+        QString actionId;
+        QString subjectKind;
+        QString callerName;
+        quint32 flags = 0;
+        onPolkit([&]() {
+            polkitCalls = polkitThread.authority->callCount;
+            actionId = polkitThread.authority->lastActionId;
+            subjectKind = polkitThread.authority->lastSubjectKind;
+            callerName = polkitThread.authority->lastCallerName;
+            flags = polkitThread.authority->lastFlags;
+        });
+        QCOMPARE(polkitCalls, 1);
+        QCOMPARE(actionId, QString::fromLatin1(SysHelper::kActionChargeThreshold));
+        QCOMPARE(subjectKind, QStringLiteral("system-bus-name"));
+        QVERIFY(!callerName.isEmpty());
+        QCOMPARE(flags, 1u);
+
+        const QDBusMessage deniedUfw =
+            callHelper(QStringLiteral("SetUfwEnabled"), {true});
+        QCOMPARE(deniedUfw.type(), QDBusMessage::ErrorMessage);
+        QCOMPARE(deniedUfw.errorName(), QStringLiteral("org.freedesktop.DBus.Error.AccessDenied"));
+        onPolkit([&]() { actionId = polkitThread.authority->lastActionId; });
+        QCOMPARE(actionId, QString::fromLatin1(SysHelper::kActionFirewall));
+
+        const QDBusMessage deniedOpts =
+            callHelper(QStringLiteral("SetUfwOptions"), {true, true, true});
+        QCOMPARE(deniedOpts.type(), QDBusMessage::ErrorMessage);
+        QCOMPARE(deniedOpts.errorName(), QStringLiteral("org.freedesktop.DBus.Error.AccessDenied"));
+
+        // Polkit approves -> invalid battery name and invalid thresholds rejected cleanly
+        onPolkit([&]() { polkitThread.authority->authorizeNext = true; });
+
+        const QDBusMessage badBat = callHelper(
+            QStringLiteral("SetChargeThreshold"), {QStringLiteral("../etc/passwd"), 80u});
+        QCOMPARE(badBat.type(), QDBusMessage::ErrorMessage);
+        QCOMPARE(badBat.errorName(), QStringLiteral("org.freedesktop.DBus.Error.InvalidArgs"));
+
+        const QDBusMessage badSlashBat = callHelper(
+            QStringLiteral("SetChargeThreshold"), {QStringLiteral("BAT/0"), 80u});
+        QCOMPARE(badSlashBat.type(), QDBusMessage::ErrorMessage);
+        QCOMPARE(badSlashBat.errorName(), QStringLiteral("org.freedesktop.DBus.Error.InvalidArgs"));
+
+        const QDBusMessage tooHigh = callHelper(
+            QStringLiteral("SetChargeThreshold"), {QStringLiteral("BAT0"), 150u});
+        QCOMPARE(tooHigh.type(), QDBusMessage::ErrorMessage);
+        QCOMPARE(tooHigh.errorName(), QStringLiteral("org.freedesktop.DBus.Error.InvalidArgs"));
+
+        const QDBusMessage tooLow = callHelper(
+            QStringLiteral("SetChargeThreshold"), {QStringLiteral("BAT0"), 0u});
+        QCOMPARE(tooLow.type(), QDBusMessage::ErrorMessage);
+        QCOMPARE(tooLow.errorName(), QStringLiteral("org.freedesktop.DBus.Error.InvalidArgs"));
+
+        // Valid args pass Polkit and argument validation and reach sysfs open (never AccessDenied/InvalidArgs)
+        const QDBusMessage validCharge = callHelper(
+            QStringLiteral("SetChargeThreshold"), {QStringLiteral("BAT0"), 80u});
+        if (validCharge.type() == QDBusMessage::ErrorMessage) {
+            QVERIFY(validCharge.errorName()
+                    != QStringLiteral("org.freedesktop.DBus.Error.AccessDenied"));
+            QVERIFY(validCharge.errorName()
+                    != QStringLiteral("org.freedesktop.DBus.Error.InvalidArgs"));
+        }
+    }
+
+    // 4. Bridges calling mock org.lerp.SysHelper on session bus never spawn pkexec on AccessDenied or success
+    {
+        QTemporaryDir binDir;
+        QVERIFY(binDir.isValid());
+        const QString canaryPath = binDir.filePath(QStringLiteral("pkexec-invoked"));
+        const QString fakePkexec = binDir.filePath(QStringLiteral("pkexec"));
+        QVERIFY(writeBytes(
+            fakePkexec,
+            QByteArrayLiteral("#!/bin/sh\necho invoked > \"") + canaryPath.toUtf8()
+                + QByteArrayLiteral("\"\nexit 1\n")));
+        QCOMPARE(::chmod(QFile::encodeName(fakePkexec).constData(), 0755), 0);
+
+        struct MockSysHelperThread : QThread
+        {
+            QString connName;
+            QMutex readyMutex;
+            QWaitCondition readyCond;
+            bool initialized = false;
+            bool ready = false;
+            MockSysHelper *helper = nullptr;
+
+            void run() override
+            {
+                QDBusConnection bus =
+                    QDBusConnection::connectToBus(QDBusConnection::SessionBus, connName);
+                MockSysHelper mock;
+                helper = &mock;
+
+                const QString svc = QString::fromLatin1(SysHelper::kServiceName);
+                const QString path = QString::fromLatin1(SysHelper::kObjectPath);
+
+                bool objReg = false;
+                bool svcReg = false;
+                auto cleanup = qScopeGuard([&]() {
+                    if (bus.isConnected()) {
+                        if (svcReg)
+                            bus.unregisterService(svc);
+                        if (objReg)
+                            bus.unregisterObject(path);
+                    }
+                    helper = nullptr;
+                    bus = QDBusConnection(QString());
+                    QDBusConnection::disconnectFromBus(connName);
+                });
+
+                const bool ok = bus.isConnected()
+                    && (objReg = bus.registerObject(path, &mock,
+                                                    QDBusConnection::ExportScriptableSlots))
+                    && (svcReg = bus.registerService(svc));
+
+                {
+                    QMutexLocker lock(&readyMutex);
+                    ready = ok;
+                    initialized = true;
+                    readyCond.wakeAll();
+                }
+
+                if (ok)
+                    exec();
+            }
+        };
+
+        MockSysHelperThread server;
+        server.connName =
+            QStringLiteral("lerp-mock-syshelper-p%1").arg(QCoreApplication::applicationPid());
+        server.start();
+        auto stopServer = qScopeGuard([&]() {
+            server.quit();
+            server.wait(3000);
+        });
+        {
+            QMutexLocker lock(&server.readyMutex);
+            while (!server.initialized)
+                server.readyCond.wait(&server.readyMutex, 3000);
+        }
+        QVERIFY(server.ready);
+
+        auto onHelper = [&](auto fn) {
+            QMetaObject::invokeMethod(server.helper, std::move(fn), Qt::BlockingQueuedConnection);
+        };
+
+        ScopedEnvVar envPath("PATH", binDir.path().toUtf8());
+        ScopedEnvVar envSecBus("LERP_SECURITY_BUS", "session");
+        ScopedEnvVar envPowerBus("LERP_POWER_BUS", "session");
+
+        // SecurityBridge::setFirewallEnabled / setFirewallOptions -> AccessDenied does not fall back to pkexec
+        SecurityBridge secBridge;
+        QSignalSpy secOpSpy(&secBridge, &SecurityBridge::operationFinished);
+        QSignalSpy fwChangedSpy(&secBridge, &SecurityBridge::firewallChanged);
+
+        onHelper([&]() { server.helper->denyNext = true; });
+        secBridge.setFirewallEnabled(QStringLiteral("ufw"), true);
+        QTRY_COMPARE_WITH_TIMEOUT(secOpSpy.count(), 1, 2000);
+        QCOMPARE(secOpSpy.at(0).at(0).toString(), QStringLiteral("setFirewallEnabled"));
+        QCOMPARE(secOpSpy.at(0).at(1).toBool(), false);
+        QCOMPARE(secOpSpy.at(0).at(2).toString(), QStringLiteral("Authentication was cancelled."));
+        QCOMPARE(fwChangedSpy.count(), 0);
+        QVERIFY(!QFileInfo::exists(canaryPath));
+
+        int ufwEnabledCalls = 0;
+        bool lastUfwEnabled = false;
+        bool lastPolkit = false;
+        onHelper([&]() {
+            ufwEnabledCalls = server.helper->ufwEnabledCalls;
+            lastUfwEnabled = server.helper->lastUfwEnabled;
+            lastPolkit = server.helper->lastPolkit;
+        });
+        QCOMPARE(ufwEnabledCalls, 1);
+        QCOMPARE(lastUfwEnabled, true);
+        QCOMPARE(lastPolkit, true);
+
+        // SecurityBridge::setFirewallEnabled -> success emits operationFinished(true, "") without pkexec
+        secOpSpy.clear();
+        onHelper([&]() { server.helper->denyNext = false; });
+        secBridge.setFirewallEnabled(QStringLiteral("ufw"), false);
+        QTRY_COMPARE_WITH_TIMEOUT(secOpSpy.count(), 1, 2000);
+        QCOMPARE(secOpSpy.at(0).at(0).toString(), QStringLiteral("setFirewallEnabled"));
+        QCOMPARE(secOpSpy.at(0).at(1).toBool(), true);
+        QCOMPARE(secOpSpy.at(0).at(2).toString(), QString());
+        QCOMPARE(fwChangedSpy.count(), 1);
+        QVERIFY(!QFileInfo::exists(canaryPath));
+
+        // SecurityBridge::setFirewallOptions -> AccessDenied and success without pkexec
+        secOpSpy.clear();
+        onHelper([&]() { server.helper->denyNext = true; });
+        secBridge.setFirewallOptions(QStringLiteral("ufw"), true, true, false);
+        QTRY_COMPARE_WITH_TIMEOUT(secOpSpy.count(), 1, 2000);
+        QCOMPARE(secOpSpy.at(0).at(0).toString(), QStringLiteral("setFirewallOptions"));
+        QCOMPARE(secOpSpy.at(0).at(1).toBool(), false);
+        QCOMPARE(secOpSpy.at(0).at(2).toString(), QStringLiteral("Authentication was cancelled."));
+        QVERIFY(!QFileInfo::exists(canaryPath));
+
+        secOpSpy.clear();
+        onHelper([&]() { server.helper->denyNext = false; });
+        secBridge.setFirewallOptions(QStringLiteral("ufw"), true, false, true);
+        QTRY_COMPARE_WITH_TIMEOUT(secOpSpy.count(), 1, 2000);
+        QCOMPARE(secOpSpy.at(0).at(0).toString(), QStringLiteral("setFirewallOptions"));
+        QCOMPARE(secOpSpy.at(0).at(1).toBool(), true);
+        QCOMPARE(secOpSpy.at(0).at(2).toString(), QString());
+        QVERIFY(!QFileInfo::exists(canaryPath));
+
+        // PowerBridge::setChargeThreshold rejects env-overridden sysfs paths before SysHelper/pkexec
+        QTemporaryDir fakeSysfs;
+        QVERIFY(fakeSysfs.isValid());
+        QVERIFY(makeDevice(fakeSysfs.path(), QStringLiteral("BAT0")));
+        QVERIFY(writeAttribute(fakeSysfs.path(), QStringLiteral("BAT0"), QStringLiteral("type"), "Battery\n"));
+        QVERIFY(writeAttribute(fakeSysfs.path(), QStringLiteral("BAT0"), QStringLiteral("present"), "1\n"));
+        QVERIFY(writeAttribute(fakeSysfs.path(), QStringLiteral("BAT0"), QStringLiteral("capacity"), "70\n"));
+        QVERIFY(writeAttribute(fakeSysfs.path(), QStringLiteral("BAT0"),
+                               QStringLiteral("charge_control_end_threshold"), "80\n"));
+        ScopedEnvVar envPowerRoot("LERP_POWER_SUPPLY_ROOT", fakeSysfs.path().toUtf8());
+
+        PowerBridge powerBridge;
+        QSignalSpy powerOpSpy(&powerBridge, &PowerBridge::operationFinished);
+        powerBridge.setChargeThreshold(75);
+        QCOMPARE(powerOpSpy.count(), 1);
+        QCOMPARE(powerOpSpy.at(0).at(0).toString(), QStringLiteral("setChargeThreshold"));
+        QCOMPARE(powerOpSpy.at(0).at(1).toBool(), false);
+        int chargeCalls = 0;
+        onHelper([&]() { chargeCalls = server.helper->chargeThresholdCalls; });
+        QCOMPARE(chargeCalls, 0);
+        QVERIFY(!QFileInfo::exists(canaryPath));
+    }
+}
+
+void TestSystem::liveDbusSignalSubscriptions()
+{
+    if (!QDBusConnection::sessionBus().isConnected())
+        QSKIP("session D-Bus is unavailable");
+
+    qDBusRegisterMetaType<TestPermissionMap>();
+
+    struct LiveSignalServerThread : QThread
+    {
+        QString connName;
+        QMutex readyMutex;
+        QWaitCondition readyCond;
+        bool initialized = false;
+        bool ready = false;
+        MockSignalEmitter *emitter = nullptr;
+        QStringList registeredServices;
+
+        void run() override
+        {
+            QDBusConnection bus =
+                QDBusConnection::connectToBus(QDBusConnection::SessionBus, connName);
+            MockSignalEmitter localEmitter;
+            emitter = &localEmitter;
+
+            const QStringList services = {
+                QStringLiteral("org.freedesktop.UPower"),
+                QStringLiteral("org.freedesktop.impl.portal.PermissionStore"),
+                QStringLiteral("org.fedoraproject.FirewallD1"),
+            };
+
+            auto cleanup = qScopeGuard([&]() {
+                if (bus.isConnected()) {
+                    for (const QString &svc : registeredServices)
+                        bus.unregisterService(svc);
+                }
+                emitter = nullptr;
+                bus = QDBusConnection(QString());
+                QDBusConnection::disconnectFromBus(connName);
+            });
+
+            bool ok = bus.isConnected();
+            if (ok) {
+                for (const QString &svc : services) {
+                    if (!bus.registerService(svc)) {
+                        ok = false;
+                        break;
+                    }
+                    registeredServices.append(svc);
+                }
+            }
+
+            {
+                QMutexLocker lock(&readyMutex);
+                ready = ok;
+                initialized = true;
+                readyCond.wakeAll();
+            }
+
+            if (ok)
+                exec();
+        }
+    };
+
+    LiveSignalServerThread server;
+    server.connName =
+        QStringLiteral("lerp-live-signals-p%1").arg(QCoreApplication::applicationPid());
+    server.start();
+    auto stopServer = qScopeGuard([&]() {
+        server.quit();
+        server.wait(3000);
+    });
+
+    {
+        QMutexLocker lock(&server.readyMutex);
+        while (!server.initialized)
+            server.readyCond.wait(&server.readyMutex, 3000);
+    }
+    QVERIFY(server.ready);
+
+    auto sendFromServer = [&](const QDBusMessage &msg) {
+        QMetaObject::invokeMethod(
+            server.emitter,
+            [connName = server.connName, msg]() { QDBusConnection(connName).send(msg); },
+            Qt::BlockingQueuedConnection);
+    };
+
+    // 1. PowerBridge::subscribe() reacts to UPower DeviceAdded, DeviceRemoved, and Device PropertiesChanged
+    {
+        ScopedEnvVar envPowerBus("LERP_POWER_BUS", "session");
+
+        PowerBridge powerBridge;
+        powerBridge.subscribe();
+        powerBridge.subscribe();
+
+        QSignalSpy batterySpy(&powerBridge, &PowerBridge::batteryChanged);
+        const QDBusObjectPath devPath(QStringLiteral("/org/freedesktop/UPower/devices/battery_BAT0"));
+
+        QDBusMessage addedSig = QDBusMessage::createSignal(
+            QStringLiteral("/org/freedesktop/UPower"),
+            QStringLiteral("org.freedesktop.UPower"),
+            QStringLiteral("DeviceAdded"));
+        addedSig << QVariant::fromValue(devPath);
+        sendFromServer(addedSig);
+        QTRY_COMPARE_WITH_TIMEOUT(batterySpy.count(), 1, 2000);
+
+        QDBusMessage removedSig = QDBusMessage::createSignal(
+            QStringLiteral("/org/freedesktop/UPower"),
+            QStringLiteral("org.freedesktop.UPower"),
+            QStringLiteral("DeviceRemoved"));
+        removedSig << QVariant::fromValue(devPath);
+        sendFromServer(removedSig);
+        QTRY_COMPARE_WITH_TIMEOUT(batterySpy.count(), 2, 2000);
+
+        QDBusMessage propSig = QDBusMessage::createSignal(
+            devPath.path(),
+            QStringLiteral("org.freedesktop.DBus.Properties"),
+            QStringLiteral("PropertiesChanged"));
+        propSig << QStringLiteral("org.freedesktop.UPower.Device")
+                << QVariantMap{{QStringLiteral("Percentage"), 75.0}}
+                << QStringList{};
+        sendFromServer(propSig);
+        QTRY_COMPARE_WITH_TIMEOUT(batterySpy.count(), 3, 2000);
+
+        // Unrelated interface or empty change set should not trigger batteryChanged()
+        QDBusMessage ignoredPropSig = QDBusMessage::createSignal(
+            devPath.path(),
+            QStringLiteral("org.freedesktop.DBus.Properties"),
+            QStringLiteral("PropertiesChanged"));
+        ignoredPropSig << QStringLiteral("org.freedesktop.UPower")
+                       << QVariantMap{{QStringLiteral("OnBattery"), true}}
+                       << QStringList{};
+        sendFromServer(ignoredPropSig);
+        QTest::qWait(50);
+        QCOMPARE(batterySpy.count(), 3);
+    }
+
+    // 2. SecurityBridge::subscribe() reacts to PermissionStore Changed and FirewallD1 Reloaded / DefaultZoneChanged
+    {
+        ScopedEnvVar envSecBus("LERP_SECURITY_BUS", "session");
+
+        SecurityBridge secBridge;
+        secBridge.subscribe();
+        secBridge.subscribe();
+
+        QSignalSpy privacySpy(&secBridge, &SecurityBridge::privacyChanged);
+        QSignalSpy firewallSpy(&secBridge, &SecurityBridge::firewallChanged);
+
+        QDBusMessage permSig = QDBusMessage::createSignal(
+            QStringLiteral("/org/freedesktop/impl/portal/PermissionStore"),
+            QStringLiteral("org.freedesktop.impl.portal.PermissionStore"),
+            QStringLiteral("Changed"));
+        permSig << QStringLiteral("devices")
+                << QStringLiteral("camera")
+                << false
+                << QVariant::fromValue(QDBusVariant(QString()))
+                << QVariant::fromValue(TestPermissionMap{});
+        sendFromServer(permSig);
+        QTRY_COMPARE_WITH_TIMEOUT(privacySpy.count(), 1, 2000);
+        QCOMPARE(firewallSpy.count(), 0);
+
+        QDBusMessage reloadedSig = QDBusMessage::createSignal(
+            QStringLiteral("/org/fedoraproject/FirewallD1"),
+            QStringLiteral("org.fedoraproject.FirewallD1"),
+            QStringLiteral("Reloaded"));
+        sendFromServer(reloadedSig);
+        QTRY_COMPARE_WITH_TIMEOUT(firewallSpy.count(), 1, 2000);
+
+        QDBusMessage zoneSig = QDBusMessage::createSignal(
+            QStringLiteral("/org/fedoraproject/FirewallD1"),
+            QStringLiteral("org.fedoraproject.FirewallD1"),
+            QStringLiteral("DefaultZoneChanged"));
+        zoneSig << QStringLiteral("drop");
+        sendFromServer(zoneSig);
+        QTRY_COMPARE_WITH_TIMEOUT(firewallSpy.count(), 2, 2000);
+
+        // Empty table or empty zone signals are ignored cleanly
+        QDBusMessage emptyPermSig = QDBusMessage::createSignal(
+            QStringLiteral("/org/freedesktop/impl/portal/PermissionStore"),
+            QStringLiteral("org.freedesktop.impl.portal.PermissionStore"),
+            QStringLiteral("Changed"));
+        emptyPermSig << QString();
+        sendFromServer(emptyPermSig);
+
+        QDBusMessage emptyZoneSig = QDBusMessage::createSignal(
+            QStringLiteral("/org/fedoraproject/FirewallD1"),
+            QStringLiteral("org.fedoraproject.FirewallD1"),
+            QStringLiteral("DefaultZoneChanged"));
+        emptyZoneSig << QString();
+        sendFromServer(emptyZoneSig);
+
+        QTest::qWait(50);
+        QCOMPARE(privacySpy.count(), 1);
+        QCOMPARE(firewallSpy.count(), 2);
+    }
+}
+
+void TestSystem::asyncRefreshAndReactiveModels()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+
+    const QString efiDir = temp.filePath(QStringLiteral("efivars"));
+    const QString etcDir = temp.filePath(QStringLiteral("etc"));
+    const QString pamDir = temp.filePath(QStringLiteral("pam"));
+    const QString powerDir = temp.filePath(QStringLiteral("power_supply"));
+    const QString cfgDir = temp.filePath(QStringLiteral("config"));
+    const QString dataDir = temp.filePath(QStringLiteral("data"));
+    const QString stateDir = temp.filePath(QStringLiteral("state"));
+    const QString emptyBinDir = temp.filePath(QStringLiteral("empty-bin"));
+    QVERIFY(QDir().mkpath(efiDir));
+    QVERIFY(QDir().mkpath(etcDir));
+    QVERIFY(QDir().mkpath(pamDir));
+    QVERIFY(QDir().mkpath(powerDir));
+    QVERIFY(QDir().mkpath(cfgDir));
+    QVERIFY(QDir().mkpath(dataDir));
+    QVERIFY(QDir().mkpath(stateDir));
+    QVERIFY(QDir().mkpath(emptyBinDir));
+
+    writeFile(etcDir + QStringLiteral("/group"),
+              "wheel:x:10:alice\n");
+    writeFile(etcDir + QStringLiteral("/passwd"),
+              "alice:x:1001:1001:Alice User:/home/alice:/bin/bash\n"
+              "bob:x:1002:1002:Bob User:/home/bob:/bin/zsh\n");
+
+    ScopedEnvVar envCfg("XDG_CONFIG_HOME", cfgDir.toUtf8());
+    ScopedEnvVar envData("XDG_DATA_HOME", dataDir.toUtf8());
+    ScopedEnvVar envState("XDG_STATE_HOME", stateDir.toUtf8());
+    ScopedEnvVar envPath("PATH", emptyBinDir.toUtf8());
+    ScopedEnvVar envSkipGs("LERP_SKIP_GSETTINGS", "1");
+    ScopedEnvVar envHyprSock("LERP_HYPR_SOCKET", temp.filePath(QStringLiteral("missing-hypr.sock")).toUtf8());
+    ScopedEnvVar envSpdSock("LERP_SPEECHD_SOCKET", temp.filePath(QStringLiteral("missing-spd.sock")).toUtf8());
+    ScopedEnvVar envSecBus("LERP_SECURITY_BUS", "session");
+    ScopedEnvVar envEfi("LERP_EFIVARS_ROOT", efiDir.toUtf8());
+    ScopedEnvVar envEtc("LERP_ETC_ROOT", etcDir.toUtf8());
+    ScopedEnvVar envPam("LERP_PAM_DIR", pamDir.toUtf8());
+    ScopedEnvVar envPowerBus("LERP_POWER_BUS", "session");
+    ScopedEnvVar envPowerRoot("LERP_POWER_SUPPLY_ROOT", powerDir.toUtf8());
+    ScopedEnvVar envAccountsBus("LERP_ACCOUNTS_BUS", "session");
+    ScopedEnvVar envAccountsSvc("LERP_ACCOUNTS_SERVICE", "org.lerp.test.nonexistent.accounts");
+    ScopedEnvVar envSystemdBus("LERP_SYSTEMD_BUS", "session");
+    ScopedEnvVar envTimedateSvc("LERP_TIMEDATE_SERVICE", "org.lerp.test.nonexistent.timedate1");
+    ScopedEnvVar envHostnameSvc("LERP_HOSTNAME_SERVICE", "org.lerp.test.nonexistent.hostname1");
+    ScopedEnvVar envLocaleSvc("LERP_LOCALE_SERVICE", "org.lerp.test.nonexistent.locale1");
+    ScopedEnvVar envSystemdSvc("LERP_SYSTEMD_SERVICE", "org.lerp.test.nonexistent.systemd1");
+    ScopedEnvVar envUDisksBus("LERP_UDISKS_BUS", "session");
+    ScopedEnvVar envUDisksSvc("LERP_UDISKS_SERVICE", "org.lerp.test.nonexistent.udisks2");
+    ScopedEnvVar envNetBus("LERP_NETWORK_BUS", "session");
+    ScopedEnvVar envNmSvc("LERP_NM_SERVICE", "org.lerp.test.nonexistent.nm");
+    ScopedEnvVar envBluezSvc("LERP_BLUEZ_SERVICE", "org.lerp.test.nonexistent.bluez");
+
+    auto waitPool = qScopeGuard([&]() {
+        QThreadPool::globalInstance()->waitForDone(5000);
+        QCoreApplication::processEvents();
+    });
+
+    const QThread *guiThread = QThread::currentThread();
+
+    // 1. SecurityBridge async refreshes
+    {
+        SecurityBridge bridge;
+        const QThread *privThread = nullptr;
+        const QThread *fpThread = nullptr;
+        const QThread *fwThread = nullptr;
+        connect(&bridge, &SecurityBridge::privacyReady, this,
+                [&](const QVariantMap &) { privThread = QThread::currentThread(); });
+        connect(&bridge, &SecurityBridge::fingerprintReady, this,
+                [&](const QVariantMap &) { fpThread = QThread::currentThread(); });
+        connect(&bridge, &SecurityBridge::firewallReady, this,
+                [&](const QVariantMap &) { fwThread = QThread::currentThread(); });
+
+        QSignalSpy privSpy(&bridge, &SecurityBridge::privacyReady);
+        QSignalSpy fpSpy(&bridge, &SecurityBridge::fingerprintReady);
+        QSignalSpy fwSpy(&bridge, &SecurityBridge::firewallReady);
+
+        bridge.refreshPrivacy();
+        bridge.refreshFingerprint();
+        bridge.refreshFirewall();
+
+        QTRY_COMPARE_WITH_TIMEOUT(privSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(fpSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(fwSpy.count(), 1, 5000);
+        QCOMPARE(privThread, guiThread);
+        QCOMPARE(fpThread, guiThread);
+        QCOMPARE(fwThread, guiThread);
+        QVERIFY(privSpy.at(0).at(0).toMap().contains(QStringLiteral("sbState")));
+        QVERIFY(fpSpy.at(0).at(0).toMap().contains(QStringLiteral("pamEnabled")));
+        QVERIFY(fwSpy.at(0).at(0).toMap().contains(QStringLiteral("backend")));
+
+        bridge.cancelPending();
+    }
+
+    // 2. PowerBridge async refreshes
+    {
+        PowerBridge bridge;
+        const QThread *batThread = nullptr;
+        const QThread *profThread = nullptr;
+        connect(&bridge, &PowerBridge::batteryReady, this,
+                [&](const QVariantMap &) { batThread = QThread::currentThread(); });
+        connect(&bridge, &PowerBridge::powerProfileReady, this,
+                [&](const QVariantMap &) { profThread = QThread::currentThread(); });
+
+        QSignalSpy batSpy(&bridge, &PowerBridge::batteryReady);
+        QSignalSpy profSpy(&bridge, &PowerBridge::powerProfileReady);
+
+        bridge.refreshBattery();
+        bridge.refreshPowerProfile();
+
+        QTRY_COMPARE_WITH_TIMEOUT(batSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(profSpy.count(), 1, 5000);
+        QCOMPARE(batThread, guiThread);
+        QCOMPARE(profThread, guiThread);
+        QVERIFY(batSpy.at(0).at(0).toMap().contains(QStringLiteral("present")));
+        QVERIFY(profSpy.at(0).at(0).toMap().contains(QStringLiteral("available")));
+
+        bridge.cancelPending();
+    }
+
+    // 3. PrintersBridge async refresh + queuesModel
+    {
+        PrintersBridge bridge;
+        auto *queuesModel = qobject_cast<KeyedListModel *>(bridge.queuesModel());
+        QVERIFY(queuesModel != nullptr);
+
+        const QThread *statusThread = nullptr;
+        connect(&bridge, &PrintersBridge::statusReady, this,
+                [&](const QVariantMap &) { statusThread = QThread::currentThread(); });
+        QSignalSpy statusSpy(&bridge, &PrintersBridge::statusReady);
+
+        bridge.refreshStatus();
+        QTRY_COMPARE_WITH_TIMEOUT(statusSpy.count(), 1, 5000);
+        QCOMPARE(statusThread, guiThread);
+        const QVariantMap st = statusSpy.at(0).at(0).toMap();
+        QVERIFY(st.contains(QStringLiteral("queues")));
+        QCOMPARE(queuesModel->rowCount(), st.value(QStringLiteral("queues")).toList().size());
+
+        bridge.cancelPending();
+    }
+
+    // 4. AccountsBridge async refresh + usersModel
+    {
+        AccountsBridge bridge;
+        auto *usersModel = qobject_cast<KeyedListModel *>(bridge.usersModel());
+        QVERIFY(usersModel != nullptr);
+
+        const QThread *usersThread = nullptr;
+        connect(&bridge, &AccountsBridge::usersReady, this,
+                [&](const QVariantMap &) { usersThread = QThread::currentThread(); });
+        QSignalSpy usersSpy(&bridge, &AccountsBridge::usersReady);
+
+        bridge.refreshUsers();
+        QTRY_COMPARE_WITH_TIMEOUT(usersSpy.count(), 1, 5000);
+        QCOMPARE(usersThread, guiThread);
+        const QVariantMap info = usersSpy.at(0).at(0).toMap();
+        QVERIFY(info.contains(QStringLiteral("users")));
+        const QVariantList users = info.value(QStringLiteral("users")).toList();
+        QCOMPARE(users.size(), 2);
+        QCOMPARE(usersModel->rowCount(), users.size());
+        QCOMPARE(usersModel->toVariantList(), users);
+        QCOMPARE(usersModel->data(usersModel->index(0), KeyedListModel::KeyRole).toString(),
+                 users.at(0).toMap().value(QStringLiteral("uid")).toString());
+
+        bridge.cancelPending();
+    }
+
+    // 5. SystemdBridge async refreshes (including unitStatus & timezones)
+    {
+        SystemdBridge bridge;
+        const QThread *tdThread = nullptr;
+        const QThread *tzThread = nullptr;
+        const QThread *hnThread = nullptr;
+        const QThread *locThread = nullptr;
+        const QThread *shThread = nullptr;
+        const QThread *unitThread = nullptr;
+        connect(&bridge, &SystemdBridge::timedateReady, this,
+                [&](const QVariantMap &) { tdThread = QThread::currentThread(); });
+        connect(&bridge, &SystemdBridge::timezonesReady, this,
+                [&](const QStringList &) { tzThread = QThread::currentThread(); });
+        connect(&bridge, &SystemdBridge::hostnameReady, this,
+                [&](const QVariantMap &) { hnThread = QThread::currentThread(); });
+        connect(&bridge, &SystemdBridge::localeReady, this,
+                [&](const QVariantMap &) { locThread = QThread::currentThread(); });
+        connect(&bridge, &SystemdBridge::sharingReady, this,
+                [&](const QVariantMap &) { shThread = QThread::currentThread(); });
+        connect(&bridge, &SystemdBridge::unitStatusReady, this,
+                [&](const QString &, const QVariantMap &) { unitThread = QThread::currentThread(); });
+
+        QSignalSpy tdSpy(&bridge, &SystemdBridge::timedateReady);
+        QSignalSpy tzSpy(&bridge, &SystemdBridge::timezonesReady);
+        QSignalSpy hnSpy(&bridge, &SystemdBridge::hostnameReady);
+        QSignalSpy locSpy(&bridge, &SystemdBridge::localeReady);
+        QSignalSpy shSpy(&bridge, &SystemdBridge::sharingReady);
+        QSignalSpy unitSpy(&bridge, &SystemdBridge::unitStatusReady);
+
+        bridge.refreshTimedate();
+        bridge.refreshTimezones();
+        bridge.refreshHostname();
+        bridge.refreshLocale();
+        bridge.refreshSharing();
+        bridge.refreshUnitStatus(QStringLiteral("sshd.service"));
+
+        QTRY_COMPARE_WITH_TIMEOUT(tdSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(tzSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(hnSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(locSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(shSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(unitSpy.count(), 1, 5000);
+        QCOMPARE(tdThread, guiThread);
+        QCOMPARE(tzThread, guiThread);
+        QCOMPARE(hnThread, guiThread);
+        QCOMPARE(locThread, guiThread);
+        QCOMPARE(shThread, guiThread);
+        QCOMPARE(unitThread, guiThread);
+        QCOMPARE(unitSpy.at(0).at(0).toString(), QStringLiteral("sshd.service"));
+        QVERIFY(unitSpy.at(0).at(1).toMap().contains(QStringLiteral("exists")));
+
+        bridge.cancelPending();
+
+        // Immediate cancelPending() drops queued callbacks cleanly
+        SystemdBridge cancelBridge;
+        QSignalSpy cancelTzSpy(&cancelBridge, &SystemdBridge::timezonesReady);
+        QSignalSpy cancelUnitSpy(&cancelBridge, &SystemdBridge::unitStatusReady);
+        cancelBridge.refreshTimezones();
+        cancelBridge.refreshUnitStatus(QStringLiteral("sshd.service"));
+        cancelBridge.cancelPending();
+        QThreadPool::globalInstance()->waitForDone(3000);
+        QCoreApplication::processEvents();
+        QCOMPARE(cancelTzSpy.count(), 0);
+        QCOMPARE(cancelUnitSpy.count(), 0);
+    }
+
+    // 6. UDisks2Bridge async refreshes (volumes + diskSummary) + volumesModel
+    {
+        UDisks2Bridge bridge;
+        auto *volumesModel = qobject_cast<KeyedListModel *>(bridge.volumesModel());
+        QVERIFY(volumesModel != nullptr);
+
+        const QThread *volThread = nullptr;
+        const QThread *diskThread = nullptr;
+        connect(&bridge, &UDisks2Bridge::volumesReady, this,
+                [&](const QVariantList &) { volThread = QThread::currentThread(); });
+        connect(&bridge, &UDisks2Bridge::diskSummaryReady, this,
+                [&](const QVariantMap &) { diskThread = QThread::currentThread(); });
+        QSignalSpy volSpy(&bridge, &UDisks2Bridge::volumesReady);
+        QSignalSpy diskSpy(&bridge, &UDisks2Bridge::diskSummaryReady);
+
+        bridge.refreshVolumes();
+        bridge.refreshDiskSummary();
+        QTRY_COMPARE_WITH_TIMEOUT(volSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(diskSpy.count(), 1, 5000);
+        QCOMPARE(volThread, guiThread);
+        QCOMPARE(diskThread, guiThread);
+        QCOMPARE(volumesModel->rowCount(), volSpy.at(0).at(0).toList().size());
+        const QVariantMap disk = diskSpy.at(0).at(0).toMap();
+        QCOMPARE(disk.value(QStringLiteral("mount")).toString(), QStringLiteral("/"));
+        QVERIFY(disk.contains(QStringLiteral("total")));
+        QVERIFY(disk.contains(QStringLiteral("used")));
+
+        bridge.cancelPending();
+
+        UDisks2Bridge cancelBridge;
+        QSignalSpy cancelDiskSpy(&cancelBridge, &UDisks2Bridge::diskSummaryReady);
+        cancelBridge.refreshDiskSummary();
+        cancelBridge.cancelPending();
+        QThreadPool::globalInstance()->waitForDone(3000);
+        QCoreApplication::processEvents();
+        QCOMPARE(cancelDiskSpy.count(), 0);
+    }
+
+    // 7. NetworkBridge async refreshes + wifiModel / servicesModel / vpnModel
+    {
+        NetworkBridge bridge;
+        auto *wifiModel = qobject_cast<KeyedListModel *>(bridge.wifiModel());
+        auto *servicesModel = qobject_cast<KeyedListModel *>(bridge.servicesModel());
+        auto *vpnModel = qobject_cast<KeyedListModel *>(bridge.vpnModel());
+        QVERIFY(wifiModel != nullptr);
+        QVERIFY(servicesModel != nullptr);
+        QVERIFY(vpnModel != nullptr);
+
+        const QThread *wsThread = nullptr;
+        const QThread *advThread = nullptr;
+        const QThread *wdThread = nullptr;
+        const QThread *svcThread = nullptr;
+        const QThread *vpnThread = nullptr;
+        const QThread *vdThread = nullptr;
+        const QThread *apThread = nullptr;
+        const QThread *btThread = nullptr;
+        connect(&bridge, &NetworkBridge::wifiStateReady, this,
+                [&](const QVariantMap &) { wsThread = QThread::currentThread(); });
+        connect(&bridge, &NetworkBridge::wifiAdvancedReady, this,
+                [&](const QVariantMap &) { advThread = QThread::currentThread(); });
+        connect(&bridge, &NetworkBridge::wifiDetailsReady, this,
+                [&](const QString &, const QVariantMap &) { wdThread = QThread::currentThread(); });
+        connect(&bridge, &NetworkBridge::servicesReady, this,
+                [&](const QVariantList &) { svcThread = QThread::currentThread(); });
+        connect(&bridge, &NetworkBridge::vpnListReady, this,
+                [&](const QVariantList &) { vpnThread = QThread::currentThread(); });
+        connect(&bridge, &NetworkBridge::vpnDetailsReady, this,
+                [&](const QString &, const QVariantMap &) { vdThread = QThread::currentThread(); });
+        connect(&bridge, &NetworkBridge::wifiAccessPointsReady, this,
+                [&](const QVariantList &) { apThread = QThread::currentThread(); });
+        connect(&bridge, &NetworkBridge::btInfoReady, this,
+                [&](const QString &, const QVariantMap &) { btThread = QThread::currentThread(); });
+
+        QSignalSpy wsSpy(&bridge, &NetworkBridge::wifiStateReady);
+        QSignalSpy advSpy(&bridge, &NetworkBridge::wifiAdvancedReady);
+        QSignalSpy wdSpy(&bridge, &NetworkBridge::wifiDetailsReady);
+        QSignalSpy svcSpy(&bridge, &NetworkBridge::servicesReady);
+        QSignalSpy vpnSpy(&bridge, &NetworkBridge::vpnListReady);
+        QSignalSpy vdSpy(&bridge, &NetworkBridge::vpnDetailsReady);
+        QSignalSpy apSpy(&bridge, &NetworkBridge::wifiAccessPointsReady);
+        QSignalSpy btSpy(&bridge, &NetworkBridge::btInfoReady);
+
+        bridge.refreshWifiState();
+        bridge.refreshWifiAdvanced();
+        bridge.refreshWifiDetails(QStringLiteral("ActiveNet"));
+        bridge.refreshServices();
+        bridge.refreshVpnList();
+        bridge.refreshVpnDetails(QStringLiteral("CorpVPN"));
+        bridge.refreshWifiAccessPoints();
+        bridge.refreshBtInfo(QStringLiteral("AA:BB:CC:DD:EE:FF"));
+
+        QTRY_COMPARE_WITH_TIMEOUT(wsSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(advSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(wdSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(svcSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(vpnSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(vdSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(apSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(btSpy.count(), 1, 5000);
+
+        QCOMPARE(wsThread, guiThread);
+        QCOMPARE(advThread, guiThread);
+        QCOMPARE(wdThread, guiThread);
+        QCOMPARE(svcThread, guiThread);
+        QCOMPARE(vpnThread, guiThread);
+        QCOMPARE(vdThread, guiThread);
+        QCOMPARE(apThread, guiThread);
+        QCOMPARE(btThread, guiThread);
+
+        QCOMPARE(wdSpy.at(0).at(0).toString(), QStringLiteral("ActiveNet"));
+        QCOMPARE(vdSpy.at(0).at(0).toString(), QStringLiteral("CorpVPN"));
+        QCOMPARE(btSpy.at(0).at(0).toString(), QStringLiteral("AA:BB:CC:DD:EE:FF"));
+        QVERIFY(advSpy.at(0).at(0).toMap().contains(QStringLiteral("available")));
+        QCOMPARE(wifiModel->rowCount(), apSpy.at(0).at(0).toList().size());
+        QCOMPARE(servicesModel->rowCount(), svcSpy.at(0).at(0).toList().size());
+        QCOMPARE(vpnModel->rowCount(), vpnSpy.at(0).at(0).toList().size());
+
+        bridge.cancelPending();
+
+        NetworkBridge cancelBridge;
+        QSignalSpy cancelAdvSpy(&cancelBridge, &NetworkBridge::wifiAdvancedReady);
+        QSignalSpy cancelWdSpy(&cancelBridge, &NetworkBridge::wifiDetailsReady);
+        QSignalSpy cancelVdSpy(&cancelBridge, &NetworkBridge::vpnDetailsReady);
+        QSignalSpy cancelBtSpy(&cancelBridge, &NetworkBridge::btInfoReady);
+        cancelBridge.refreshWifiAdvanced();
+        cancelBridge.refreshWifiDetails(QStringLiteral("ActiveNet"));
+        cancelBridge.refreshVpnDetails(QStringLiteral("CorpVPN"));
+        cancelBridge.refreshBtInfo(QStringLiteral("AA:BB:CC:DD:EE:FF"));
+        cancelBridge.cancelPending();
+        QThreadPool::globalInstance()->waitForDone(3000);
+        QCoreApplication::processEvents();
+        QCOMPARE(cancelAdvSpy.count(), 0);
+        QCOMPARE(cancelWdSpy.count(), 0);
+        QCOMPARE(cancelVdSpy.count(), 0);
+        QCOMPARE(cancelBtSpy.count(), 0);
+    }
+
+    // 8. ClipboardBridge::entriesModel stays surgically in sync on load, remove, prune, and wipe
+    {
+        QTemporaryDir clipDir;
+        QVERIFY(clipDir.isValid());
+
+        const QJsonObject histRoot{
+            {QStringLiteral("version"), 1},
+            {QStringLiteral("nextId"), 3},
+            {QStringLiteral("entries"),
+             QJsonArray{
+                 QJsonObject{
+                     {QStringLiteral("id"), 3},
+                     {QStringLiteral("ts"), 1700000003},
+                     {QStringLiteral("kind"), QStringLiteral("text")},
+                     {QStringLiteral("text"), QStringLiteral("Third entry")},
+                 },
+                 QJsonObject{
+                     {QStringLiteral("id"), 2},
+                     {QStringLiteral("ts"), 1700000002},
+                     {QStringLiteral("kind"), QStringLiteral("text")},
+                     {QStringLiteral("text"), QStringLiteral("Second entry")},
+                 },
+                 QJsonObject{
+                     {QStringLiteral("id"), 1},
+                     {QStringLiteral("ts"), 1700000001},
+                     {QStringLiteral("kind"), QStringLiteral("text")},
+                     {QStringLiteral("text"), QStringLiteral("First entry")},
+                 },
+             }},
+        };
+        writeFile(clipDir.filePath(QStringLiteral("clip-history.json")),
+                  QJsonDocument(histRoot).toJson(QJsonDocument::Compact));
+
+        ClipboardBridge clip;
+        auto stopClip = qScopeGuard([&]() { clip.stop(); });
+        auto *model = qobject_cast<KeyedListModel *>(clip.entriesModel());
+        QVERIFY(model != nullptr);
+        QCOMPARE(model->rowCount(), 0);
+
+        QSignalSpy insertedSpy(model, &QAbstractItemModel::rowsInserted);
+        QSignalSpy removedSpy(model, &QAbstractItemModel::rowsRemoved);
+        QSignalSpy resetSpy(model, &QAbstractItemModel::modelReset);
+
+        auto verifyInSync = [&]() {
+            const QVariantList list = clip.entries();
+            QCOMPARE(model->rowCount(), list.size());
+            QCOMPARE(model->toVariantList(), list);
+            for (int i = 0; i < list.size(); ++i) {
+                const QVariantMap item = list.at(i).toMap();
+                QCOMPARE(model->get(i), item);
+                QCOMPARE(model->data(model->index(i), KeyedListModel::KeyRole).toString(),
+                         item.value(QStringLiteral("id")).toString());
+            }
+        };
+
+        clip.start(clipDir.path());
+        verifyInSync();
+        QCOMPARE(model->rowCount(), 3);
+        QCOMPARE(insertedSpy.count(), 3);
+        QCOMPARE(resetSpy.count(), 0);
+
+        // Remove middle item (id 2) -> surgical single-row removal
+        insertedSpy.clear();
+        removedSpy.clear();
+        QVERIFY(clip.removeEntry(2));
+        verifyInSync();
+        QCOMPARE(model->rowCount(), 2);
+        QCOMPARE(removedSpy.count(), 1);
+        QCOMPARE(removedSpy.at(0).at(1).toInt(), 1);
+        QCOMPARE(removedSpy.at(0).at(2).toInt(), 1);
+        QCOMPARE(insertedSpy.count(), 0);
+        QCOMPARE(resetSpy.count(), 0);
+
+        // Prune via setMaxEntries(1) -> surgical single-row removal of oldest entry
+        removedSpy.clear();
+        clip.setMaxEntries(1);
+        verifyInSync();
+        QCOMPARE(model->rowCount(), 1);
+        QCOMPARE(removedSpy.count(), 1);
+        QCOMPARE(resetSpy.count(), 0);
+
+        // Wipe -> surgical removal to empty
+        removedSpy.clear();
+        clip.wipe();
+        verifyInSync();
+        QCOMPARE(model->rowCount(), 0);
+        QCOMPARE(removedSpy.count(), 1);
+        QCOMPARE(resetSpy.count(), 0);
+    }
+
+    // 9. Mock D-Bus services: reactive usersModel / servicesModel / vpnModel + detail/unit/timezone async queries
+    if (QDBusConnection::sessionBus().isConnected()) {
+        qDBusRegisterMetaType<TestUDisksInterfaceMap>();
+        qDBusRegisterMetaType<TestUDisksManagedObjectsMap>();
+
+        const QString pidStr = QString::number(QCoreApplication::applicationPid());
+        const QString mockNmSvc = QStringLiteral("org.lerp.test.RichNm.p%1").arg(pidStr);
+        const QString mockBluezSvc = QStringLiteral("org.lerp.test.RichBluez.p%1").arg(pidStr);
+        const QString mockAccountsSvc = QStringLiteral("org.lerp.test.RichAccounts.p%1").arg(pidStr);
+        const QString mockSystemdSvc = QStringLiteral("org.lerp.test.RichSystemd.p%1").arg(pidStr);
+        const QString mockTimedateSvc = QStringLiteral("org.lerp.test.RichTimedate.p%1").arg(pidStr);
+
+        struct RichMockServerThread : QThread
+        {
+            QString connName;
+            QString nmSvc;
+            QString bluezSvc;
+            QString accountsSvc;
+            QString systemdSvc;
+            QString timedateSvc;
+
+            QMutex readyMutex;
+            QWaitCondition readyCond;
+            bool initialized = false;
+            bool ready = false;
+
+            MockRichAccounts *accounts = nullptr;
+            MockNmSettings *nmSettings = nullptr;
+            MockTimedate1 *timedate = nullptr;
+
+            void run() override
+            {
+                QDBusConnection bus =
+                    QDBusConnection::connectToBus(QDBusConnection::SessionBus, connName);
+
+                const QDBusObjectPath user1Path(QStringLiteral("/org/freedesktop/Accounts/User1001"));
+                const QDBusObjectPath user2Path(QStringLiteral("/org/freedesktop/Accounts/User1002"));
+                MockRichAccounts mockAccounts;
+                mockAccounts.cachedUsers = {user1Path, user2Path};
+
+                MockRichAccountsUser user1;
+                user1.propUserName = QStringLiteral("alice");
+                user1.propUid = 1001u;
+                user1.propAccountType = 1;
+                user1.propRealName = QStringLiteral("Alice Mock");
+                user1.propHomeDirectory = QStringLiteral("/home/alice");
+
+                MockRichAccountsUser user2;
+                user2.propUserName = QStringLiteral("bob");
+                user2.propUid = 1002u;
+                user2.propAccountType = 0;
+                user2.propRealName = QStringLiteral("Bob Mock");
+                user2.propHomeDirectory = QStringLiteral("/home/bob");
+
+                const QDBusObjectPath ethPath(QStringLiteral("/org/freedesktop/NetworkManager/Settings/1"));
+                const QDBusObjectPath wifiPath(QStringLiteral("/org/freedesktop/NetworkManager/Settings/2"));
+                const QDBusObjectPath vpnPath(QStringLiteral("/org/freedesktop/NetworkManager/Settings/3"));
+                const QDBusObjectPath wgPath(QStringLiteral("/org/freedesktop/NetworkManager/Settings/4"));
+
+                MockRichNmManager mockNmMgr;
+                MockNmSettings mockNmSettings;
+                mockNmSettings.connections = {ethPath, wifiPath, vpnPath, wgPath};
+
+                MockNmConnection conEth;
+                conEth.initialSettings = {
+                    {QStringLiteral("connection"),
+                     QVariantMap{
+                         {QStringLiteral("id"), QStringLiteral("Wired")},
+                         {QStringLiteral("uuid"), QStringLiteral("11111111-1111-1111-1111-111111111111")},
+                         {QStringLiteral("type"), QStringLiteral("802-3-ethernet")},
+                         {QStringLiteral("interface-name"), QStringLiteral("eth0")},
+                     }},
+                };
+
+                MockNmConnection conWifi;
+                conWifi.initialSettings = {
+                    {QStringLiteral("connection"),
+                     QVariantMap{
+                         {QStringLiteral("id"), QStringLiteral("ActiveNet")},
+                         {QStringLiteral("uuid"), QStringLiteral("22222222-2222-2222-2222-222222222222")},
+                         {QStringLiteral("type"), QStringLiteral("802-11-wireless")},
+                     }},
+                    {QStringLiteral("802-11-wireless"),
+                     QVariantMap{
+                         {QStringLiteral("ssid"), QByteArrayLiteral("ActiveNet")},
+                     }},
+                    {QStringLiteral("802-11-wireless-security"),
+                     QVariantMap{
+                         {QStringLiteral("key-mgmt"), QStringLiteral("wpa-psk")},
+                     }},
+                };
+
+                MockNmConnection conVpn;
+                conVpn.initialSettings = {
+                    {QStringLiteral("connection"),
+                     QVariantMap{
+                         {QStringLiteral("id"), QStringLiteral("CorpVPN")},
+                         {QStringLiteral("uuid"), QStringLiteral("33333333-3333-3333-3333-333333333333")},
+                         {QStringLiteral("type"), QStringLiteral("vpn")},
+                     }},
+                    {QStringLiteral("vpn"),
+                     QVariantMap{
+                         {QStringLiteral("service-type"),
+                          QStringLiteral("org.freedesktop.NetworkManager.openvpn")},
+                     }},
+                };
+
+                MockNmConnection conWg;
+                conWg.initialSettings = {
+                    {QStringLiteral("connection"),
+                     QVariantMap{
+                         {QStringLiteral("id"), QStringLiteral("HomeWG")},
+                         {QStringLiteral("uuid"), QStringLiteral("44444444-4444-4444-4444-444444444444")},
+                         {QStringLiteral("type"), QStringLiteral("wireguard")},
+                         {QStringLiteral("interface-name"), QStringLiteral("wg0")},
+                     }},
+                };
+
+                MockUDisksObjectManager mockBluez;
+                mockBluez.objects.insert(
+                    QDBusObjectPath(QStringLiteral("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")),
+                    TestUDisksInterfaceMap{
+                        {QStringLiteral("org.bluez.Device1"),
+                         QVariantMap{
+                             {QStringLiteral("Address"), QStringLiteral("AA:BB:CC:DD:EE:FF")},
+                             {QStringLiteral("Name"), QStringLiteral("MockHeadphones")},
+                             {QStringLiteral("Alias"), QStringLiteral("MockHeadphones")},
+                             {QStringLiteral("Paired"), true},
+                             {QStringLiteral("Trusted"), true},
+                             {QStringLiteral("Connected"), false},
+                             {QStringLiteral("Blocked"), false},
+                             {QStringLiteral("Adapter"),
+                              QVariant::fromValue(QDBusObjectPath(QStringLiteral("/org/bluez/hci0")))},
+                         }},
+                        {QStringLiteral("org.bluez.Battery1"),
+                         QVariantMap{
+                             {QStringLiteral("Percentage"), static_cast<uchar>(85)},
+                         }},
+                    });
+
+                MockRichSystemd mockSystemd;
+                MockRichSystemdUnit mockSshdUnit;
+                MockTimedate1 mockTimedate;
+
+                accounts = &mockAccounts;
+                nmSettings = &mockNmSettings;
+                timedate = &mockTimedate;
+
+                QStringList regObjects;
+                QStringList regServices;
+                auto cleanup = qScopeGuard([&]() {
+                    if (bus.isConnected()) {
+                        for (const QString &svc : regServices)
+                            bus.unregisterService(svc);
+                        for (const QString &path : regObjects)
+                            bus.unregisterObject(path);
+                    }
+                    accounts = nullptr;
+                    nmSettings = nullptr;
+                    timedate = nullptr;
+                    bus = QDBusConnection(QString());
+                    QDBusConnection::disconnectFromBus(connName);
+                });
+
+                auto regObj = [&](const QString &path, QObject *obj,
+                                  QDBusConnection::RegisterOptions opts) -> bool {
+                    if (!bus.registerObject(path, obj, opts))
+                        return false;
+                    regObjects.append(path);
+                    return true;
+                };
+                auto regSvc = [&](const QString &svc) -> bool {
+                    if (!bus.registerService(svc))
+                        return false;
+                    regServices.append(svc);
+                    return true;
+                };
+
+                const bool ok = bus.isConnected()
+                    && regObj(QStringLiteral("/org/freedesktop/Accounts"), &mockAccounts,
+                              QDBusConnection::ExportAllSlots)
+                    && regObj(user1Path.path(), &user1, QDBusConnection::ExportAllProperties)
+                    && regObj(user2Path.path(), &user2, QDBusConnection::ExportAllProperties)
+                    && regObj(QStringLiteral("/org/freedesktop/NetworkManager"), &mockNmMgr,
+                              QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllProperties)
+                    && regObj(QStringLiteral("/org/freedesktop/NetworkManager/Settings"), &mockNmSettings,
+                              QDBusConnection::ExportAllSlots)
+                    && regObj(ethPath.path(), &conEth, QDBusConnection::ExportAllSlots)
+                    && regObj(wifiPath.path(), &conWifi, QDBusConnection::ExportAllSlots)
+                    && regObj(vpnPath.path(), &conVpn, QDBusConnection::ExportAllSlots)
+                    && regObj(wgPath.path(), &conWg, QDBusConnection::ExportAllSlots)
+                    && regObj(QStringLiteral("/"), &mockBluez, QDBusConnection::ExportAllSlots)
+                    && regObj(QStringLiteral("/org/freedesktop/systemd1"), &mockSystemd,
+                              QDBusConnection::ExportAllSlots)
+                    && regObj(mockSystemd.unitPath.path(), &mockSshdUnit,
+                              QDBusConnection::ExportAllProperties)
+                    && regObj(QStringLiteral("/org/freedesktop/timedate1"), &mockTimedate,
+                              QDBusConnection::ExportAllSlots)
+                    && regSvc(accountsSvc)
+                    && regSvc(nmSvc)
+                    && regSvc(bluezSvc)
+                    && regSvc(systemdSvc)
+                    && regSvc(timedateSvc);
+
+                {
+                    QMutexLocker lock(&readyMutex);
+                    ready = ok;
+                    initialized = true;
+                    readyCond.wakeAll();
+                }
+
+                if (ok)
+                    exec();
+            }
+        };
+
+        RichMockServerThread server;
+        server.connName =
+            QStringLiteral("lerp-rich-async-p%1").arg(pidStr);
+        server.nmSvc = mockNmSvc;
+        server.bluezSvc = mockBluezSvc;
+        server.accountsSvc = mockAccountsSvc;
+        server.systemdSvc = mockSystemdSvc;
+        server.timedateSvc = mockTimedateSvc;
+        server.start();
+        auto stopServer = qScopeGuard([&]() {
+            server.quit();
+            server.wait(3000);
+        });
+
+        {
+            QMutexLocker lock(&server.readyMutex);
+            while (!server.initialized)
+                server.readyCond.wait(&server.readyMutex, 3000);
+        }
+        QVERIFY(server.ready);
+
+        ScopedEnvVar envMockAccounts("LERP_ACCOUNTS_SERVICE", mockAccountsSvc.toUtf8());
+        ScopedEnvVar envMockNm("LERP_NM_SERVICE", mockNmSvc.toUtf8());
+        ScopedEnvVar envMockBluez("LERP_BLUEZ_SERVICE", mockBluezSvc.toUtf8());
+        ScopedEnvVar envMockSystemd("LERP_SYSTEMD_SERVICE", mockSystemdSvc.toUtf8());
+        ScopedEnvVar envMockTimedate("LERP_TIMEDATE_SERVICE", mockTimedateSvc.toUtf8());
+        ScopedEnvVar envEmptyZone("LERP_ZONEINFO_DIR", QByteArray());
+
+        auto mutateServer = [&](auto fn) {
+            QMetaObject::invokeMethod(server.accounts, std::move(fn), Qt::BlockingQueuedConnection);
+        };
+
+        // AccountsBridge::usersModel() stays in sync with usersInfo()["users"] and refreshUsers()
+        {
+            AccountsBridge accountsBridge;
+            auto *usersModel = qobject_cast<KeyedListModel *>(accountsBridge.usersModel());
+            QVERIFY(usersModel != nullptr);
+
+            const QVariantMap syncInfo = accountsBridge.usersInfo();
+            QCOMPARE(syncInfo.value(QStringLiteral("accountsServiceAvailable")).toBool(), true);
+            const QVariantList syncUsers = syncInfo.value(QStringLiteral("users")).toList();
+            QCOMPARE(syncUsers.size(), 2);
+            QCOMPARE(usersModel->rowCount(), 2);
+            QCOMPARE(usersModel->toVariantList(), syncUsers);
+            QCOMPARE(usersModel->data(usersModel->index(0), KeyedListModel::KeyRole).toString(),
+                     syncUsers.at(0).toMap().value(QStringLiteral("uid")).toString());
+
+            mutateServer([&]() {
+                server.accounts->cachedUsers = {
+                    QDBusObjectPath(QStringLiteral("/org/freedesktop/Accounts/User1001")),
+                };
+            });
+
+            QSignalSpy usersReadySpy(&accountsBridge, &AccountsBridge::usersReady);
+            accountsBridge.refreshUsers();
+            QTRY_COMPARE_WITH_TIMEOUT(usersReadySpy.count(), 1, 5000);
+            const QVariantList updatedUsers =
+                usersReadySpy.at(0).at(0).toMap().value(QStringLiteral("users")).toList();
+            QCOMPARE(updatedUsers.size(), 1);
+            QCOMPARE(usersModel->rowCount(), 1);
+            QCOMPARE(usersModel->toVariantList(), updatedUsers);
+            QCOMPARE(usersModel->get(0).value(QStringLiteral("user")).toString(),
+                     QStringLiteral("alice"));
+        }
+
+        // NetworkBridge::servicesModel() & vpnModel() + wifiAdvanced / wifiDetails / vpnDetails / btInfo
+        {
+            NetworkBridge netBridge;
+            auto *servicesModel = qobject_cast<KeyedListModel *>(netBridge.servicesModel());
+            auto *vpnModel = qobject_cast<KeyedListModel *>(netBridge.vpnModel());
+            QVERIFY(servicesModel != nullptr);
+            QVERIFY(vpnModel != nullptr);
+
+            const QVariantList syncServices = netBridge.services();
+            QCOMPARE(syncServices.size(), 2);
+            QCOMPARE(servicesModel->rowCount(), 2);
+            QCOMPARE(servicesModel->toVariantList(), syncServices);
+            QCOMPARE(servicesModel->data(servicesModel->index(0), KeyedListModel::KeyRole).toString(),
+                     syncServices.at(0).toMap().value(QStringLiteral("uuid")).toString());
+
+            const QVariantList syncVpns = netBridge.vpnList();
+            QCOMPARE(syncVpns.size(), 2);
+            QCOMPARE(vpnModel->rowCount(), 2);
+            QCOMPARE(vpnModel->toVariantList(), syncVpns);
+            QCOMPARE(vpnModel->data(vpnModel->index(0), KeyedListModel::KeyRole).toString(),
+                     syncVpns.at(0).toMap().value(QStringLiteral("uuid")).toString());
+
+            mutateServer([&]() {
+                server.nmSettings->connections = {
+                    QDBusObjectPath(QStringLiteral("/org/freedesktop/NetworkManager/Settings/1")),
+                    QDBusObjectPath(QStringLiteral("/org/freedesktop/NetworkManager/Settings/3")),
+                };
+            });
+
+            QSignalSpy svcReadySpy(&netBridge, &NetworkBridge::servicesReady);
+            QSignalSpy vpnReadySpy(&netBridge, &NetworkBridge::vpnListReady);
+            QSignalSpy advReadySpy(&netBridge, &NetworkBridge::wifiAdvancedReady);
+            QSignalSpy wdReadySpy(&netBridge, &NetworkBridge::wifiDetailsReady);
+            QSignalSpy vdReadySpy(&netBridge, &NetworkBridge::vpnDetailsReady);
+            QSignalSpy btReadySpy(&netBridge, &NetworkBridge::btInfoReady);
+
+            netBridge.refreshServices();
+            netBridge.refreshVpnList();
+            netBridge.refreshWifiAdvanced();
+            netBridge.refreshWifiDetails(QStringLiteral("Wired"));
+            netBridge.refreshVpnDetails(QStringLiteral("CorpVPN"));
+            netBridge.refreshBtInfo(QStringLiteral("AA:BB:CC:DD:EE:FF"));
+
+            QTRY_COMPARE_WITH_TIMEOUT(svcReadySpy.count(), 1, 5000);
+            QTRY_COMPARE_WITH_TIMEOUT(vpnReadySpy.count(), 1, 5000);
+            QTRY_COMPARE_WITH_TIMEOUT(advReadySpy.count(), 1, 5000);
+            QTRY_COMPARE_WITH_TIMEOUT(wdReadySpy.count(), 1, 5000);
+            QTRY_COMPARE_WITH_TIMEOUT(vdReadySpy.count(), 1, 5000);
+            QTRY_COMPARE_WITH_TIMEOUT(btReadySpy.count(), 1, 5000);
+
+            QCOMPARE(servicesModel->rowCount(), 1);
+            QCOMPARE(servicesModel->toVariantList(), svcReadySpy.at(0).at(0).toList());
+            QCOMPARE(servicesModel->get(0).value(QStringLiteral("name")).toString(),
+                     QStringLiteral("Wired"));
+
+            QCOMPARE(vpnModel->rowCount(), 1);
+            QCOMPARE(vpnModel->toVariantList(), vpnReadySpy.at(0).at(0).toList());
+            QCOMPARE(vpnModel->get(0).value(QStringLiteral("name")).toString(),
+                     QStringLiteral("CorpVPN"));
+
+            QCOMPARE(advReadySpy.at(0).at(0).toMap().value(QStringLiteral("available")).toBool(), true);
+            QCOMPARE(wdReadySpy.at(0).at(1).toMap().value(QStringLiteral("available")).toBool(), true);
+            const QVariantMap vpnDet = vdReadySpy.at(0).at(1).toMap();
+            QCOMPARE(vpnDet.value(QStringLiteral("available")).toBool(), true);
+            QCOMPARE(vpnDet.value(QStringLiteral("found")).toBool(), true);
+            QCOMPARE(vpnDet.value(QStringLiteral("name")).toString(), QStringLiteral("CorpVPN"));
+            const QVariantMap btDet = btReadySpy.at(0).at(1).toMap();
+            QCOMPARE(btDet.value(QStringLiteral("available")).toBool(), true);
+            QCOMPARE(btDet.value(QStringLiteral("found")).toBool(), true);
+            QCOMPARE(btDet.value(QStringLiteral("name")).toString(), QStringLiteral("MockHeadphones"));
+            QCOMPARE(btDet.value(QStringLiteral("battery")).toInt(), 85);
+        }
+
+        // SystemdBridge::refreshUnitStatus() & refreshTimezones() against mock systemd1 / timedate1
+        {
+            SystemdBridge sysBridge;
+            QSignalSpy unitSpy(&sysBridge, &SystemdBridge::unitStatusReady);
+            QSignalSpy tzSpy(&sysBridge, &SystemdBridge::timezonesReady);
+
+            sysBridge.refreshUnitStatus(QStringLiteral("sshd.service"));
+            sysBridge.refreshTimezones();
+
+            QTRY_COMPARE_WITH_TIMEOUT(unitSpy.count(), 1, 5000);
+            QTRY_COMPARE_WITH_TIMEOUT(tzSpy.count(), 1, 5000);
+
+            QCOMPARE(unitSpy.at(0).at(0).toString(), QStringLiteral("sshd.service"));
+            const QVariantMap unitMap = unitSpy.at(0).at(1).toMap();
+            QCOMPARE(unitMap.value(QStringLiteral("exists")).toBool(), true);
+            QCOMPARE(unitMap.value(QStringLiteral("installed")).toBool(), true);
+            QCOMPARE(unitMap.value(QStringLiteral("enabled")).toBool(), true);
+            QCOMPARE(unitMap.value(QStringLiteral("active")).toBool(), true);
+            QCOMPARE(unitMap.value(QStringLiteral("activeState")).toString(),
+                     QStringLiteral("active"));
+
+            QStringList expectedZones;
+            mutateServer([&]() { expectedZones = server.timedate->timezones; });
+            QCOMPARE(tzSpy.at(0).at(0).toStringList(), expectedZones);
+        }
+    }
+
+    // 10. SystemInfo async refreshes + cancelPending()
+    {
+        SystemInfo info;
+        const QThread *aboutThread = nullptr;
+        const QThread *soundThread = nullptr;
+        const QThread *a11yThread = nullptr;
+        const QThread *xkbThread = nullptr;
+        connect(&info, &SystemInfo::aboutInfoReady, this,
+                [&](const QVariantMap &) { aboutThread = QThread::currentThread(); });
+        connect(&info, &SystemInfo::soundInfoReady, this,
+                [&](const QVariantMap &) { soundThread = QThread::currentThread(); });
+        connect(&info, &SystemInfo::audioA11yStatusReady, this,
+                [&](const QVariantMap &) { a11yThread = QThread::currentThread(); });
+        connect(&info, &SystemInfo::xkbLayoutsReady, this,
+                [&](const QVariantList &) { xkbThread = QThread::currentThread(); });
+
+        QSignalSpy aboutSpy(&info, &SystemInfo::aboutInfoReady);
+        QSignalSpy soundSpy(&info, &SystemInfo::soundInfoReady);
+        QSignalSpy a11ySpy(&info, &SystemInfo::audioA11yStatusReady);
+        QSignalSpy xkbSpy(&info, &SystemInfo::xkbLayoutsReady);
+
+        info.refreshAboutInfo();
+        info.refreshSoundInfo();
+        info.refreshAudioA11yStatus();
+        info.refreshXkbLayouts();
+
+        QTRY_COMPARE_WITH_TIMEOUT(aboutSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(soundSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(a11ySpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(xkbSpy.count(), 1, 5000);
+
+        QCOMPARE(aboutThread, guiThread);
+        QCOMPARE(soundThread, guiThread);
+        QCOMPARE(a11yThread, guiThread);
+        QCOMPARE(xkbThread, guiThread);
+        QVERIFY(aboutSpy.at(0).at(0).toMap().contains(QStringLiteral("osname")));
+        QVERIFY(soundSpy.at(0).at(0).toMap().contains(QStringLiteral("pulseAvailable")));
+        QVERIFY(a11ySpy.at(0).at(0).toMap().contains(QStringLiteral("audioAvailable")));
+        QVERIFY(!xkbSpy.at(0).at(0).toList().isEmpty());
+
+        info.cancelPending();
+
+        SystemInfo cancelInfo;
+        QSignalSpy cancelAbout(&cancelInfo, &SystemInfo::aboutInfoReady);
+        QSignalSpy cancelSound(&cancelInfo, &SystemInfo::soundInfoReady);
+        QSignalSpy cancelA11y(&cancelInfo, &SystemInfo::audioA11yStatusReady);
+        QSignalSpy cancelXkb(&cancelInfo, &SystemInfo::xkbLayoutsReady);
+        cancelInfo.refreshAboutInfo();
+        cancelInfo.refreshSoundInfo();
+        cancelInfo.refreshAudioA11yStatus();
+        cancelInfo.refreshXkbLayouts();
+        cancelInfo.cancelPending();
+        QThreadPool::globalInstance()->waitForDone(3000);
+        QCoreApplication::processEvents();
+        QCOMPARE(cancelAbout.count(), 0);
+        QCOMPARE(cancelSound.count(), 0);
+        QCOMPARE(cancelA11y.count(), 0);
+        QCOMPARE(cancelXkb.count(), 0);
+    }
+
+    // 11. A11yBridge async refreshes + cancelPending()
+    {
+        A11yBridge bridge;
+        const QThread *hyprThread = nullptr;
+        const QThread *speechThread = nullptr;
+        const QThread *shortcutThread = nullptr;
+        connect(&bridge, &A11yBridge::hyprStatusReady, this,
+                [&](const QVariantMap &) { hyprThread = QThread::currentThread(); });
+        connect(&bridge, &A11yBridge::speechStatusReady, this,
+                [&](const QVariantMap &) { speechThread = QThread::currentThread(); });
+        connect(&bridge, &A11yBridge::shortcutStatusReady, this,
+                [&](const QVariantMap &) { shortcutThread = QThread::currentThread(); });
+
+        QSignalSpy hyprSpy(&bridge, &A11yBridge::hyprStatusReady);
+        QSignalSpy speechSpy(&bridge, &A11yBridge::speechStatusReady);
+        QSignalSpy shortcutSpy(&bridge, &A11yBridge::shortcutStatusReady);
+
+        bridge.refreshHyprStatus();
+        bridge.refreshSpeechStatus();
+        bridge.refreshShortcutStatus();
+
+        QTRY_COMPARE_WITH_TIMEOUT(hyprSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(speechSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(shortcutSpy.count(), 1, 5000);
+
+        QCOMPARE(hyprThread, guiThread);
+        QCOMPARE(speechThread, guiThread);
+        QCOMPARE(shortcutThread, guiThread);
+        QVERIFY(hyprSpy.at(0).at(0).toMap().contains(QStringLiteral("zoom")));
+        QVERIFY(speechSpy.at(0).at(0).toMap().contains(QStringLiteral("voices")));
+        QVERIFY(shortcutSpy.at(0).at(0).toMap().contains(QStringLiteral("items")));
+
+        bridge.cancelPending();
+
+        A11yBridge cancelBridge;
+        QSignalSpy cancelHypr(&cancelBridge, &A11yBridge::hyprStatusReady);
+        QSignalSpy cancelSpeech(&cancelBridge, &A11yBridge::speechStatusReady);
+        QSignalSpy cancelShortcut(&cancelBridge, &A11yBridge::shortcutStatusReady);
+        cancelBridge.refreshHyprStatus();
+        cancelBridge.refreshSpeechStatus();
+        cancelBridge.refreshShortcutStatus();
+        cancelBridge.cancelPending();
+        QThreadPool::globalInstance()->waitForDone(3000);
+        QCoreApplication::processEvents();
+        QCOMPARE(cancelHypr.count(), 0);
+        QCOMPARE(cancelSpeech.count(), 0);
+        QCOMPARE(cancelShortcut.count(), 0);
+    }
+
+    // 12. ShortcutsBridge async refreshList + cancelPending()
+    {
+        ShortcutsBridge bridge;
+        const QThread *listThread = nullptr;
+        connect(&bridge, &ShortcutsBridge::listReady, this,
+                [&](const QVariantList &) { listThread = QThread::currentThread(); });
+        QSignalSpy listSpy(&bridge, &ShortcutsBridge::listReady);
+
+        bridge.refreshList();
+        QTRY_COMPARE_WITH_TIMEOUT(listSpy.count(), 1, 5000);
+        QCOMPARE(listThread, guiThread);
+        const QVariantList shortcuts = listSpy.at(0).at(0).toList();
+        QVERIFY(!shortcuts.isEmpty());
+        QCOMPARE(shortcuts, bridge.list());
+
+        bridge.cancelPending();
+
+        ShortcutsBridge cancelBridge;
+        QSignalSpy cancelList(&cancelBridge, &ShortcutsBridge::listReady);
+        cancelBridge.refreshList();
+        cancelBridge.cancelPending();
+        QThreadPool::globalInstance()->waitForDone(3000);
+        QCoreApplication::processEvents();
+        QCOMPARE(cancelList.count(), 0);
+    }
 }
 
 QTEST_MAIN(TestSystem)
