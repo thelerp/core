@@ -10,7 +10,10 @@ find_package(Qt6 QUIET COMPONENTS GuiPrivate)
 find_package(ZLIB REQUIRED)
 qt_standard_project_setup(REQUIRES 6.4)
 
+include(GNUInstallDirs)
+
 option(SETTINGSCORE_BUILD_TESTS "Build the SettingsCore QtTest suites" ON)
+option(SETTINGSCORE_INSTALL_SYSHELPER "Install lerp-syshelper D-Bus and Polkit files" OFF)
 
 set(SETTINGSCORE_SCHEMA_DIR
     "${CMAKE_CURRENT_SOURCE_DIR}/../qml/LerpCore/settings/schema"
@@ -31,6 +34,7 @@ configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/EmbeddedData.h.in"
     "${CMAKE_CURRENT_BINARY_DIR}/EmbeddedData.h"
     @ONLY)
+include(cmake/GenerateSchemaKeys.cmake)
 
 # Resolve each backing library beside its QML plugin so staged builds work via
 # QML_IMPORT_PATH without LD_LIBRARY_PATH.
@@ -155,6 +159,11 @@ if(PkgConfig_FOUND)
     pkg_check_modules(WAYLAND_CLIENT QUIET IMPORTED_TARGET wayland-client)
     pkg_check_modules(GIO QUIET IMPORTED_TARGET gio-2.0)
     pkg_check_modules(LIBPULSE QUIET IMPORTED_TARGET libpulse)
+    pkg_check_modules(CUPS QUIET IMPORTED_TARGET cups)
+    pkg_check_modules(SANE QUIET IMPORTED_TARGET sane-backends)
+    pkg_check_modules(ALPM QUIET IMPORTED_TARGET libalpm)
+    pkg_check_modules(FLATPAK QUIET IMPORTED_TARGET flatpak)
+    pkg_check_modules(AVCODEC QUIET IMPORTED_TARGET libavcodec libavutil)
 endif()
 find_program(WAYLAND_SCANNER wayland-scanner)
 
@@ -204,6 +213,8 @@ qt_add_qml_module(lerpsystem
     URI LerpSystem
     VERSION 1.0
     SOURCES
+        src/AsyncTask.h
+        src/KeyedListModel.h
         src/PortalSettings.cpp
         src/PortalSettings.h
         src/PortalDialogs.cpp
@@ -225,29 +236,27 @@ qt_add_qml_module(lerpsystem
         src/BackdropShape.cpp
         src/BackdropShape.h
         src/DBusHelpers.h
+        src/DlopenHelpers.h
+        src/HyprIpcHelpers.h
         src/PosixHelpers.h
         src/GSettingsBridge.cpp
         src/GSettingsBridge.h
         src/SystemInfo.cpp
         src/SystemInfo.h
-        src/SystemdBridge.cpp
-        src/SystemdBridge.h
-        src/AccountsBridge.cpp
-        src/AccountsBridge.h
-        src/NetworkBridge.cpp
-        src/NetworkBridge.h
         src/ClipboardBridge.cpp
         src/ClipboardBridge.h
         src/UDisks2Bridge.cpp
         src/UDisks2Bridge.h
         src/ImeBridge.cpp
         src/ImeBridge.h
+        src/RecorderBridge.cpp
+        src/RecorderBridge.h
         ${LERP_BLUR_PROTO_SOURCES}
         ${LERP_DATA_CONTROL_PROTO_SOURCES}
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/qml/LerpSystem"
 )
 target_include_directories(lerpsystem PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src" PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(lerpsystem PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::DBus Qt6::Network Qt6::Qml)
+target_link_libraries(lerpsystem PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::DBus Qt6::Network Qt6::Qml ${CMAKE_DL_LIBS})
 if(TARGET PkgConfig::WAYLAND_CLIENT)
     target_compile_definitions(lerpsystem PRIVATE LERP_HAVE_WAYLAND_CLIENT=1)
     target_link_libraries(lerpsystem PRIVATE PkgConfig::WAYLAND_CLIENT)
@@ -260,6 +269,10 @@ if(TARGET PkgConfig::LIBPULSE)
     target_compile_definitions(lerpsystem PRIVATE LERP_HAVE_PULSE=1)
     target_link_libraries(lerpsystem PRIVATE PkgConfig::LIBPULSE)
 endif()
+if(AVCODEC_FOUND)
+    target_compile_definitions(lerpsystem PRIVATE LERP_HAVE_AVCODEC=1)
+    target_include_directories(lerpsystem PRIVATE ${AVCODEC_INCLUDE_DIRS})
+endif()
 if(LERP_BLUR_PROTO_SOURCES)
     target_compile_definitions(lerpsystem PRIVATE LERP_HAVE_BLUR_PROTOCOL=1)
     target_link_libraries(lerpsystem PRIVATE Qt6::GuiPrivate)
@@ -269,10 +282,100 @@ if(LERP_DATA_CONTROL_PROTO_SOURCES)
 endif()
 lerp_stage_qml_backing(lerpsystem)
 
+qt_add_qml_module(lerpsettingsbackend
+    URI LerpSettingsBackend
+    VERSION 1.0
+    SOURCES
+        src/SystemdBridge.cpp
+        src/SystemdBridge.h
+        src/AccountsBridge.cpp
+        src/AccountsBridge.h
+        src/NetworkBridge.cpp
+        src/NetworkBridge.h
+        src/SecurityBridge.cpp
+        src/SecurityBridge.h
+        src/PowerBridge.cpp
+        src/PowerBridge.h
+        src/PrintersBridge.cpp
+        src/PrintersBridge.h
+        src/A11yBridge.cpp
+        src/A11yBridge.h
+        src/UpdatesBridge.cpp
+        src/UpdatesBridge.h
+        src/ShortcutsBridge.cpp
+        src/ShortcutsBridge.h
+    OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/qml/LerpSettingsBackend"
+)
+target_include_directories(lerpsettingsbackend PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src" PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(lerpsettingsbackend PUBLIC lerpsystem PRIVATE Qt6::Core Qt6::Gui Qt6::DBus Qt6::Network Qt6::Qml ${CMAKE_DL_LIBS})
+if(TARGET PkgConfig::GIO)
+    target_compile_definitions(lerpsettingsbackend PRIVATE LERP_HAVE_GIO=1)
+    target_link_libraries(lerpsettingsbackend PRIVATE PkgConfig::GIO)
+endif()
+if(CUPS_FOUND)
+    target_compile_definitions(lerpsettingsbackend PRIVATE LERP_HAVE_CUPS=1)
+    target_include_directories(lerpsettingsbackend PRIVATE ${CUPS_INCLUDE_DIRS})
+endif()
+if(SANE_FOUND)
+    target_compile_definitions(lerpsettingsbackend PRIVATE LERP_HAVE_SANE=1)
+    target_include_directories(lerpsettingsbackend PRIVATE ${SANE_INCLUDE_DIRS})
+endif()
+if(ALPM_FOUND)
+    target_compile_definitions(lerpsettingsbackend PRIVATE LERP_HAVE_ALPM=1)
+    target_include_directories(lerpsettingsbackend PRIVATE ${ALPM_INCLUDE_DIRS})
+endif()
+if(FLATPAK_FOUND)
+    target_compile_definitions(lerpsettingsbackend PRIVATE LERP_HAVE_FLATPAK=1)
+    target_include_directories(lerpsettingsbackend PRIVATE ${FLATPAK_INCLUDE_DIRS})
+endif()
+lerp_stage_qml_backing(lerpsettingsbackend)
+set_target_properties(lerpsettingsbackend lerpsettingsbackendplugin PROPERTIES
+    BUILD_RPATH "$ORIGIN:$ORIGIN/../LerpSystem"
+    INSTALL_RPATH "$ORIGIN:$ORIGIN/../LerpSystem"
+)
+
+add_executable(lerp-syshelper
+    syshelper/main.cpp
+    syshelper/SysHelper.cpp
+    syshelper/SysHelper.h
+)
+target_include_directories(lerp-syshelper PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/syshelper")
+target_link_libraries(lerp-syshelper PRIVATE Qt6::Core Qt6::DBus)
+set(LERP_SYSHELPER_EXEC "/usr/libexec/lerp-syshelper" CACHE STRING "Installed path for lerp-syshelper")
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/syshelper/org.lerp.SysHelper.service.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/org.lerp.SysHelper.service"
+    @ONLY)
+
+if(SETTINGSCORE_INSTALL_SYSHELPER)
+    install(TARGETS lerp-syshelper
+        RUNTIME DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}")
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/syshelper/org.lerp.SysHelper.conf"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/dbus-1/system.d"
+        PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/syshelper/org.lerp.syshelper.policy"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/polkit-1/actions"
+        PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
+
+    set(_lerp_syshelper_exec_saved "${LERP_SYSHELPER_EXEC}")
+    set(LERP_SYSHELPER_EXEC "${CMAKE_INSTALL_FULL_LIBEXECDIR}/lerp-syshelper")
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/syshelper/org.lerp.SysHelper.service.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/syshelper-install/org.lerp.SysHelper.service"
+        @ONLY)
+    set(LERP_SYSHELPER_EXEC "${_lerp_syshelper_exec_saved}")
+    unset(_lerp_syshelper_exec_saved)
+
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/syshelper-install/org.lerp.SysHelper.service"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/dbus-1/system-services"
+        PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
+endif()
+
 install(DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/qml/SettingsCore"
                   "${CMAKE_CURRENT_BINARY_DIR}/qml/LerpFiles"
                   "${CMAKE_CURRENT_BINARY_DIR}/qml/LerpPlugins"
                   "${CMAKE_CURRENT_BINARY_DIR}/qml/LerpSystem"
+                  "${CMAKE_CURRENT_BINARY_DIR}/qml/LerpSettingsBackend"
         DESTINATION "."
         COMPONENT Runtime
         FILES_MATCHING
@@ -369,11 +472,22 @@ if(SETTINGSCORE_BUILD_TESTS)
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
         TIMEOUT 30)
 
-    add_executable(tst_system tests/tst_system.cpp)
-    target_link_libraries(tst_system PRIVATE lerpsystem Qt6::Gui Qt6::Quick Qt6::DBus Qt6::Network Qt6::Qml Qt6::Test)
-    target_include_directories(tst_system PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_executable(tst_system
+        tests/tst_system.cpp
+        syshelper/SysHelper.cpp
+        syshelper/SysHelper.h
+    )
+    target_link_libraries(tst_system PRIVATE lerpsettingsbackend lerpsystem Qt6::Gui Qt6::Quick Qt6::DBus Qt6::Network Qt6::Qml Qt6::Test)
+    target_include_directories(tst_system PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/syshelper")
     add_test(NAME tst_system COMMAND tst_system)
     set_tests_properties(tst_system PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
         TIMEOUT 30)
+
+    add_test(
+        NAME tst_arch_contract
+        COMMAND /bin/sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/arch-contract.sh"
+            "${CMAKE_CURRENT_BINARY_DIR}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/.."
+    )
 endif()

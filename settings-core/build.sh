@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the SettingsCore, LerpFiles, LerpPlugins and LerpSystem QML modules and, optionally, stage them for the shell.
+# Build the SettingsCore, LerpFiles, LerpPlugins, LerpSystem, and LerpSettingsBackend QML modules and, optionally, stage them for the shell.
 #
 #   settings-core/build.sh                     # build with the QtTest suites
 #   settings-core/build.sh --clean             # remove build/ first
@@ -101,7 +101,7 @@ fi
 if [ -n "$prefix" ]; then
     mkdir -p "$prefix"
     # Atomically swap each built QML module into $prefix.
-    for module in SettingsCore LerpFiles LerpPlugins LerpSystem; do
+    for module in SettingsCore LerpFiles LerpPlugins LerpSystem LerpSettingsBackend; do
         tmp="$prefix/.$module.tmp.$$"
         old="$prefix/.$module.old.$$"
         rm -rf "$tmp" "$old"
