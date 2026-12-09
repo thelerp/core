@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.lerp.SysHelper
+Exec=@LERP_SYSHELPER_EXEC@
+User=root
