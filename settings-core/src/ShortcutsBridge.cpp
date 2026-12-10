@@ -75,13 +75,6 @@ QString luaStr(const QString &s)
     return QLatin1Char('"') + LerpHypr::luaEscape(sanitized) + QLatin1Char('"');
 }
 
-QString shSingleQuote(const QString &s)
-{
-    QString out = s;
-    out.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
-    return QLatin1Char('\'') + out + QLatin1Char('\'');
-}
-
 QString luaUnbind(const QString &chord)
 {
     return QStringLiteral("pcall(hl.unbind, %1)").arg(luaStr(chord));
@@ -106,29 +99,7 @@ QString cfgSh(const QString &rel, const QString &args = QString())
         .arg(kXdgCfg, rel, tail);
 }
 
-QString assetSh(const QString &name, const QString &args,
-                const QString &assetsDir, const QString &dataHome)
-{
-    static const QString kXdgData = QStringLiteral(
-        "(os.getenv(\"XDG_DATA_HOME\") or ((os.getenv(\"HOME\") or \"\") .. \"/.local/share\"))");
-    const QString tail = args.isEmpty() ? QString() : (QLatin1Char(' ') + args);
-
-    const QString installedAssets = dataHome + QStringLiteral("/lerp/qml/LerpCore/assets");
-    if (!assetsDir.isEmpty() && !LerpDBus::hasControlChars(assetsDir)
-        && QDir::isAbsolutePath(assetsDir) && !LerpPosix::hasParentTraversalSegment(assetsDir)) {
-        const QString cand = QDir::cleanPath(assetsDir) + QLatin1Char('/') + name;
-        if (QFileInfo(cand).isFile()) {
-            const QString canonHere = QFileInfo(assetsDir).canonicalFilePath();
-            const QString canonInst = QFileInfo(installedAssets).canonicalFilePath();
-            if (canonHere.isEmpty() || canonHere != canonInst)
-                return luaExecCmd(QStringLiteral("sh ") + shSingleQuote(cand) + tail);
-        }
-    }
-    return QStringLiteral("hl.dsp.exec_cmd(\"sh '\" .. %1 .. \"/lerp/qml/LerpCore/assets/%2'%3\")")
-        .arg(kXdgData, name, tail);
-}
-
-QList<BuiltinShortcut> buildBuiltins(const QString &assetsDir, const QString &dataHome)
+QList<BuiltinShortcut> buildBuiltins()
 {
     static const QString kXdgBin = QStringLiteral(
         "(os.getenv(\"XDG_BIN_HOME\") or ((os.getenv(\"HOME\") or \"\") .. \"/.local/bin\"))");
@@ -214,22 +185,15 @@ QList<BuiltinShortcut> buildBuiltins(const QString &assetsDir, const QString &da
         QStringLiteral("hl.dsp.global(\"lerp:emoji\")"));
 
     add("a11y.invert", "Accessibility", "Invert colours", "CTRL + ALT + SUPER + 8",
-        assetSh(QStringLiteral("a11y-hypr.sh"), QStringLiteral("invert-toggle"), assetsDir, dataHome), false);
+        LerpHypr::luaInvertToggle(), false);
     add("a11y.zoom_toggle", "Accessibility", "Turn zoom on or off", "ALT + SUPER + 8",
-        assetSh(QStringLiteral("a11y-hypr.sh"), QStringLiteral("zoom-toggle"), assetsDir, dataHome), false);
+        LerpHypr::luaZoomToggle(), false);
     add("a11y.zoom_in", "Accessibility", "Zoom in", "ALT + SUPER + equal",
-        assetSh(QStringLiteral("a11y-hypr.sh"), QStringLiteral("zoom-step 0.5"), assetsDir, dataHome), false);
+        LerpHypr::luaZoomStep(0.5), false);
     add("a11y.zoom_out", "Accessibility", "Zoom out", "ALT + SUPER + minus",
-        assetSh(QStringLiteral("a11y-hypr.sh"), QStringLiteral("zoom-step -0.5"), assetsDir, dataHome), false);
+        LerpHypr::luaZoomStep(-0.5), false);
 
     return list;
-}
-
-QList<BuiltinShortcut> buildBuiltins()
-{
-    return buildBuiltins(
-        qEnvironmentVariable("LERP_ASSETS_DIR"),
-        LerpPosix::xdgDir("XDG_DATA_HOME", QStringLiteral(".local/share")));
 }
 
 ShortcutState loadState(const QString &jsonPath)
@@ -428,22 +392,16 @@ QMap<QString, int> buildBuiltinIndex(const QList<BuiltinShortcut> &builtins)
 struct ShortcutsContext
 {
     QString jsonPath;
-    QString assetsDir;
-    QString dataHome;
 };
 
 ShortcutsContext captureShortcutsContext()
 {
-    return {
-        stateJsonPath(),
-        qEnvironmentVariable("LERP_ASSETS_DIR"),
-        LerpPosix::xdgDir("XDG_DATA_HOME", QStringLiteral(".local/share")),
-    };
+    return {stateJsonPath()};
 }
 
 QVariantList buildShortcutsList(const ShortcutsContext &ctx)
 {
-    const QList<BuiltinShortcut> builtins = buildBuiltins(ctx.assetsDir, ctx.dataHome);
+    const QList<BuiltinShortcut> builtins = buildBuiltins();
     const ShortcutState state = loadState(ctx.jsonPath);
     return buildList(state, builtins);
 }

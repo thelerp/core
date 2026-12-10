@@ -123,4 +123,31 @@ inline bool eval(const QString &luaExpr, int timeoutMs = kDefaultIpcTimeoutMs)
     return reply.has_value() && reply->trimmed() == "ok";
 }
 
+inline QString luaZoomStep(double delta)
+{
+    return QStringLiteral(
+               "function() local z = math.max(1.0, math.min(8.0, "
+               "(tonumber(hl.get_config(\"cursor.zoom_factor\")) or 1.0) + (%1))); "
+               "hl.config({ cursor = { zoom_factor = z } }) end")
+        .arg(QString::number(delta, 'g', 4));
+}
+
+inline QString luaZoomToggle()
+{
+    return QStringLiteral(
+        "function() local z = tonumber(hl.get_config(\"cursor.zoom_factor\")) or 1.0; "
+        "hl.config({ cursor = { zoom_factor = z > 1.05 and 1.0 or 2.0 } }) end");
+}
+
+inline QString luaInvertToggle()
+{
+    return QStringLiteral(
+        "function() local d = os.getenv(\"LERP_ASSETS_DIR\") or "
+        "((os.getenv(\"XDG_DATA_HOME\") or ((os.getenv(\"HOME\") or \"\") .. \"/.local/share\")) .. "
+        "\"/lerp/qml/LerpCore/assets\"); "
+        "local cur = tostring(hl.get_config(\"decoration.screen_shader\") or \"\"); "
+        "local on = (cur ~= \"\" and cur ~= \"[[EMPTY]]\"); "
+        "hl.config({ decoration = { screen_shader = on and \"\" or (d .. \"/a11y-invert-smart.glsl\") } }) end");
+}
+
 } // namespace LerpHypr

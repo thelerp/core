@@ -1516,6 +1516,7 @@ private slots:
     void sysHelperValidatorsAndPolkitAuth();
     void liveDbusSignalSubscriptions();
     void asyncRefreshAndReactiveModels();
+    void nativeOpenPathAndA11yLuaBinds();
 };
 
 void TestSystem::portalSchemeParsing()
@@ -9166,6 +9167,130 @@ void TestSystem::asyncRefreshAndReactiveModels()
         QCoreApplication::processEvents();
         QCOMPARE(cancelList.count(), 0);
     }
+}
+
+void TestSystem::nativeOpenPathAndA11yLuaBinds()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+
+    const QString termDesktop = temp.filePath(QStringLiteral("term.desktop"));
+    writeFile(termDesktop,
+              "[Desktop Entry]\n"
+              "Type=Application\n"
+              "Terminal=true\n"
+              "Categories=System;FileManager;\n"
+              "Exec=yazi\n");
+    QCOMPARE(PortalDialogs::isNonTerminalDesktopEntry(termDesktop, false), false);
+
+    const QString catTermDesktop = temp.filePath(QStringLiteral("catterm.desktop"));
+    writeFile(catTermDesktop,
+              "[Desktop Entry]\n"
+              "Type=Application\n"
+              "Categories=System;TerminalEmulator;FileManager;\n"
+              "Exec=footclient\n");
+    QCOMPARE(PortalDialogs::isNonTerminalDesktopEntry(catTermDesktop, false), false);
+
+    const QString blacklistedExecDesktop = temp.filePath(QStringLiteral("kittyfm.desktop"));
+    writeFile(blacklistedExecDesktop,
+              "[Desktop Entry]\n"
+              "Type=Application\n"
+              "Terminal=false\n"
+              "Categories=System;FileManager;\n"
+              "Exec=env LANG=C /usr/bin/kitty --single-instance\n");
+    QCOMPARE(PortalDialogs::isNonTerminalDesktopEntry(blacklistedExecDesktop, false), false);
+
+    const QString viewerDesktop = temp.filePath(QStringLiteral("viewer.desktop"));
+    writeFile(viewerDesktop,
+              "[Desktop Entry]\n"
+              "Type=Application\n"
+              "Categories=System;Utility;\n"
+              "Exec=nautilus --new-window %U\n");
+    QCOMPARE(PortalDialogs::isNonTerminalDesktopEntry(viewerDesktop, false), true);
+    QCOMPARE(PortalDialogs::isNonTerminalDesktopEntry(viewerDesktop, true), false);
+
+    const QString fmDesktop = temp.filePath(QStringLiteral("fm.desktop"));
+    writeFile(fmDesktop,
+              "[Desktop Entry]\n"
+              "Type=Application\n"
+              "Terminal=false\n"
+              "Categories=Qt;KDE;System;FileManager;\n"
+              "Exec=dolphin %u\n");
+    QCOMPARE(PortalDialogs::isNonTerminalDesktopEntry(fmDesktop, true), true);
+
+    const QString fmLinkDesktop = temp.filePath(QStringLiteral("fm-link.desktop"));
+    QVERIFY(QFile::link(fmDesktop, fmLinkDesktop));
+    QCOMPARE(PortalDialogs::isNonTerminalDesktopEntry(fmLinkDesktop, true), true);
+
+    QVERIFY(!PortalDialogs::isTrustedDesktopFile(QString()));
+    QVERIFY(!PortalDialogs::isTrustedDesktopFile(temp.filePath(QStringLiteral("missing.desktop"))));
+    QVERIFY(!PortalDialogs::isTrustedDesktopFile(fmDesktop));
+    QFile fmFile(fmDesktop);
+    QVERIFY(fmFile.setPermissions(fmFile.permissions() | QFileDevice::ExeOwner));
+    QVERIFY(PortalDialogs::isTrustedDesktopFile(fmDesktop));
+
+    PortalDialogs dialogs;
+    QVERIFY(!dialogs.openFolder(QString()));
+    QVERIFY(!dialogs.openFolder(fmDesktop));
+    QVERIFY(!dialogs.openPath(QString()));
+    QVERIFY(!dialogs.openPath(temp.filePath(QStringLiteral("does-not-exist"))));
+
+    // Verify A11yBridge::setZoomBinds and ShortcutsBridge emit native Lua callbacks.
+    const QString cfgHome = temp.filePath(QStringLiteral("cfg"));
+    const QString stateHome = temp.filePath(QStringLiteral("state"));
+    const QString sockPath = temp.filePath(QStringLiteral("hypr.sock"));
+    QVERIFY(QDir().mkpath(cfgHome + QStringLiteral("/lerp")));
+    QVERIFY(QDir().mkpath(stateHome + QStringLiteral("/lerp")));
+
+    MockA11yHyprServer server;
+    server.path = sockPath;
+    server.replies.insert(QStringLiteral("j/getoption cursor:zoom_factor"),
+                          QByteArrayLiteral(R"({"float": 1.0})"));
+    server.start();
+    auto stopServer = qScopeGuard([&]() {
+        server.quit();
+        server.wait(3000);
+    });
+    {
+        QMutexLocker lock(&server.readyMutex);
+        while (!server.initialized)
+            server.readyCond.wait(&server.readyMutex, 3000);
+    }
+    QVERIFY(server.ready);
+
+    ScopedEnvVar envCfg("XDG_CONFIG_HOME", cfgHome.toUtf8());
+    ScopedEnvVar envState("XDG_STATE_HOME", stateHome.toUtf8());
+    ScopedEnvVar envSock("LERP_HYPR_SOCKET", sockPath.toUtf8());
+
+    A11yBridge a11y;
+    QVERIFY(a11y.setZoomBinds(true, true, QStringLiteral("CTRL")));
+
+    QStringList a11yCmds;
+    {
+        QMutexLocker lock(&server.mutex);
+        a11yCmds = server.receivedCommands;
+    }
+    QVERIFY(std::any_of(a11yCmds.cbegin(), a11yCmds.cend(), [](const QString &c) {
+        return c.contains(QStringLiteral("hl.bind(\"ALT + SUPER + 8\""))
+            && c.contains(QStringLiteral("hl.get_config(\"cursor.zoom_factor\")"))
+            && !c.contains(QStringLiteral("a11y-hypr.sh"));
+    }));
+    QVERIFY(std::any_of(a11yCmds.cbegin(), a11yCmds.cend(), [](const QString &c) {
+        return c.contains(QStringLiteral("hl.bind(\"CTRL + mouse_up\""))
+            && c.contains(QStringLiteral("hl.get_config(\"cursor.zoom_factor\")"))
+            && !c.contains(QStringLiteral("a11y-hypr.sh"));
+    }));
+
+    ShortcutsBridge shortcuts;
+    const QVariantList updated =
+        shortcuts.setShortcut(QStringLiteral("a11y.zoom_toggle"), QStringLiteral("ALT + SUPER + 8"), true);
+    QVERIFY(!updated.isEmpty());
+
+    QFile luaOut(cfgHome + QStringLiteral("/lerp/shortcuts.lua"));
+    QVERIFY(luaOut.open(QIODevice::ReadOnly));
+    const QString luaText = QString::fromUtf8(luaOut.readAll());
+    QVERIFY(luaText.contains(QStringLiteral("hl.get_config(\"cursor.zoom_factor\")")));
+    QVERIFY(!luaText.contains(QStringLiteral("a11y-hypr.sh")));
 }
 
 QTEST_MAIN(TestSystem)

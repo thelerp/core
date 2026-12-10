@@ -43,17 +43,6 @@ constexpr int kWlPasteTimeoutMs = 1500;
 constexpr qint64 kMaxSelectionBytes = 256 * 1024;
 constexpr int kMaxVoices = 12;
 
-bool isValidHelperPath(const QString &path)
-{
-    if (path.isEmpty() || LerpDBus::hasControlChars(path)
-        || !QDir::isAbsolutePath(path)
-        || LerpPosix::hasParentTraversalSegment(path)) {
-        return false;
-    }
-    const QFileInfo fi(QDir::cleanPath(path));
-    return fi.fileName() == QLatin1String("a11y-hypr.sh") && fi.isFile();
-}
-
 bool isValidAssetsDir(const QString &path)
 {
     if (path.isEmpty() || LerpDBus::hasControlChars(path)
@@ -140,13 +129,6 @@ bool isHyprAvailable()
     return QJsonDocument::fromJson(*reply).isObject();
 }
 
-QString shellQuote(const QString &arg)
-{
-    QString escaped = arg;
-    escaped.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
-    return QLatin1Char('\'') + escaped + QLatin1Char('\'');
-}
-
 QString resolveDefaultAssetsDir()
 {
     const QString dataHome = LerpPosix::xdgDir("XDG_DATA_HOME", QStringLiteral(".local/share"));
@@ -160,11 +142,6 @@ QString resolveDefaultAssetsDir()
             return dir;
     }
     return candidates.first();
-}
-
-QString resolveDefaultHelperPath()
-{
-    return resolveDefaultAssetsDir() + QStringLiteral("/a11y-hypr.sh");
 }
 
 QStringList defaultShortcutItems()
@@ -1112,17 +1089,11 @@ bool A11yBridge::setZoomRigid(bool rigid)
 bool A11yBridge::setZoomBinds(bool kbd, bool scroll, const QString &mod,
                               const QString &helperPath)
 {
+    Q_UNUSED(helperPath)
     if (mod != QLatin1String("CTRL")
         && mod != QLatin1String("ALT")
         && mod != QLatin1String("SUPER")) {
         return false;
-    }
-
-    const QString resolvedHelper =
-        helperPath.isEmpty() ? resolveDefaultHelperPath() : helperPath;
-    if (!helperPath.isEmpty() || kbd || scroll) {
-        if (!isValidHelperPath(resolvedHelper))
-            return false;
     }
 
     const bool persisted = writeEnvValues(QStringLiteral("a11y.env"), {
@@ -1155,30 +1126,23 @@ bool A11yBridge::setZoomBinds(bool kbd, bool scroll, const QString &mod,
         allOk = LerpHypr::eval(QStringLiteral("hl.unbind(\"%1 + mouse_down\")").arg(m)) && allOk;
     }
 
-    const QString helperEsc = LerpHypr::luaEscape(shellQuote(QDir::cleanPath(resolvedHelper)));
-
     if (kbd) {
-        allOk = LerpHypr::eval(QStringLiteral(
-                                   "hl.bind(\"ALT + SUPER + 8\", hl.dsp.exec_cmd(\"sh %1 zoom-toggle\"))")
-                                   .arg(helperEsc))
+        allOk = LerpHypr::eval(
+                    QStringLiteral("hl.bind(\"ALT + SUPER + 8\", %1)").arg(LerpHypr::luaZoomToggle()))
             && allOk;
-        allOk = LerpHypr::eval(QStringLiteral(
-                                   "hl.bind(\"ALT + SUPER + equal\", hl.dsp.exec_cmd(\"sh %1 zoom-step 0.5\"))")
-                                   .arg(helperEsc))
+        allOk = LerpHypr::eval(
+                    QStringLiteral("hl.bind(\"ALT + SUPER + equal\", %1)").arg(LerpHypr::luaZoomStep(0.5)))
             && allOk;
-        allOk = LerpHypr::eval(QStringLiteral(
-                                   "hl.bind(\"ALT + SUPER + minus\", hl.dsp.exec_cmd(\"sh %1 zoom-step -0.5\"))")
-                                   .arg(helperEsc))
+        allOk = LerpHypr::eval(
+                    QStringLiteral("hl.bind(\"ALT + SUPER + minus\", %1)").arg(LerpHypr::luaZoomStep(-0.5)))
             && allOk;
     }
     if (scroll) {
-        allOk = LerpHypr::eval(QStringLiteral(
-                                   "hl.bind(\"%1 + mouse_up\", hl.dsp.exec_cmd(\"sh %2 zoom-step 0.25\"))")
-                                   .arg(mod, helperEsc))
+        allOk = LerpHypr::eval(
+                    QStringLiteral("hl.bind(\"%1 + mouse_up\", %2)").arg(mod, LerpHypr::luaZoomStep(0.25)))
             && allOk;
-        allOk = LerpHypr::eval(QStringLiteral(
-                                   "hl.bind(\"%1 + mouse_down\", hl.dsp.exec_cmd(\"sh %2 zoom-step -0.25\"))")
-                                   .arg(mod, helperEsc))
+        allOk = LerpHypr::eval(
+                    QStringLiteral("hl.bind(\"%1 + mouse_down\", %2)").arg(mod, LerpHypr::luaZoomStep(-0.25)))
             && allOk;
     }
     return allOk;
