@@ -265,4 +265,29 @@ inline void callAsyncInteractive(
                      });
 }
 
+// Asynchronous desktop notification over org.freedesktop.Notifications.Notify.
+inline void sendDesktopNotification(const QString &summary,
+                                    const QString &body,
+                                    int timeoutMs = 2000)
+{
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected())
+        return;
+
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.Notifications"),
+        QStringLiteral("/org/freedesktop/Notifications"),
+        QStringLiteral("org.freedesktop.Notifications"),
+        QStringLiteral("Notify"));
+    msg << QStringLiteral("Lerp")
+        << static_cast<quint32>(0U)
+        << QString()
+        << summary
+        << body
+        << QStringList()
+        << QVariantMap()
+        << static_cast<qint32>(-1);
+    bus.asyncCall(msg, timeoutMs);
+}
+
 } // namespace LerpDBus

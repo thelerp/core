@@ -23,8 +23,6 @@ Scope {
     property var recentHits: []
     property bool recentLoading: false
 
-    readonly property string openPathScript: Paths.asset("open-path.sh")
-
     property bool dnd: false
     property string nightError: ""
 
@@ -131,7 +129,7 @@ Scope {
     }
 
     function openPath(p) {
-        Quickshell.execDetached(["bash", root.openPathScript, String(p)]);
+        PortalDialogs.openPath(String(p));
     }
 
     function relTime(t) {

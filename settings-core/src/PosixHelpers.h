@@ -162,17 +162,19 @@ inline bool isOwnedSocketFile(const QString &path)
         && st.st_uid == ::geteuid();
 }
 
-// Read a regular file without following symlinks or blocking on FIFOs, capped at maxBytes.
-inline std::optional<QByteArray> readFileBoundedNoFollow(const QString &path,
-                                                         qsizetype maxBytes,
-                                                         bool requireEffectiveUid = false)
+// Read a regular file with bounded size without blocking on FIFOs.
+inline std::optional<QByteArray> readFileBounded(const QString &path,
+                                                 qsizetype maxBytes,
+                                                 bool followSymlinks = false,
+                                                 bool requireEffectiveUid = false)
 {
     if (path.isEmpty() || path.contains(QChar::Null) || maxBytes <= 0)
         return std::nullopt;
     const QByteArray native = QFile::encodeName(path);
+    const int flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (followSymlinks ? 0 : O_NOFOLLOW);
     int fd = -1;
     do {
-        fd = ::open(native.constData(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        fd = ::open(native.constData(), flags);
     } while (fd < 0 && errno == EINTR);
     if (fd < 0)
         return std::nullopt;
@@ -205,6 +207,14 @@ inline std::optional<QByteArray> readFileBoundedNoFollow(const QString &path,
     }
     ::close(fd);
     return out;
+}
+
+// Read a regular file without following symlinks or blocking on FIFOs, capped at maxBytes.
+inline std::optional<QByteArray> readFileBoundedNoFollow(const QString &path,
+                                                         qsizetype maxBytes,
+                                                         bool requireEffectiveUid = false)
+{
+    return readFileBounded(path, maxBytes, false, requireEffectiveUid);
 }
 
 // Atomically write a regular file inside a UID-owned directory without following symlinks.

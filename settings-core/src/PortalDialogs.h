@@ -21,9 +21,14 @@ public:
     ~PortalDialogs() override;
 
     Q_INVOKABLE int pickFolder(const QString &title, const QString &startDir = QString());
+    Q_INVOKABLE bool openPath(const QString &path);
+    Q_INVOKABLE bool openFolder(const QString &dir);
 
     static QString localPathFromPortalResults(uint response, const QVariantMap &results,
                                               bool *ok = nullptr);
+    static bool isNonTerminalDesktopEntry(const QString &desktopFilePath,
+                                          bool requireFileManager = false);
+    static bool isTrustedDesktopFile(const QString &desktopFilePath);
 
 signals:
     void folderPicked(int requestId, const QString &path, bool ok);

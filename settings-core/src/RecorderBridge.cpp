@@ -39,10 +39,6 @@ extern "C" {
 
 namespace {
 
-constexpr auto kNotificationsService = "org.freedesktop.Notifications";
-constexpr auto kNotificationsPath = "/org/freedesktop/Notifications";
-constexpr auto kNotificationsInterface = "org.freedesktop.Notifications";
-
 constexpr int kHelpProbeTimeoutMs = 2000;
 constexpr int kStaleStopWaitTotalMs = 600;
 constexpr int kStaleStopPollStepMs = 50;
@@ -701,24 +697,7 @@ bool RecorderBridge::stopRecording()
 
 void RecorderBridge::sendNotification(const QString &title, const QString &body) const
 {
-    QDBusConnection bus = QDBusConnection::sessionBus();
-    if (!bus.isConnected())
-        return;
-
-    QDBusMessage msg = QDBusMessage::createMethodCall(
-        QString::fromLatin1(kNotificationsService),
-        QString::fromLatin1(kNotificationsPath),
-        QString::fromLatin1(kNotificationsInterface),
-        QStringLiteral("Notify"));
-    msg << QStringLiteral("Lerp")
-        << static_cast<quint32>(0U)
-        << QString()
-        << title
-        << body
-        << QStringList()
-        << QVariantMap()
-        << static_cast<qint32>(-1);
-    bus.asyncCall(msg);
+    LerpDBus::sendDesktopNotification(title, body);
 }
 
 void RecorderBridge::ensureGsrFlags(const QString &gsrBin)
