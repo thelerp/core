@@ -4,7 +4,7 @@ Shared backend for the Lerp desktop, used by [`mac`](https://github.com/thelerp/
 
 | Path | Contents |
 | --- | --- |
-| `settings-core/` | C++17/Qt6 QML modules (`SettingsCore`, `LerpFiles`, `LerpPlugins`, `LerpSystem`) and `lerp-icon-cache` |
+| `settings-core/` | C++17/Qt6 QML modules (`SettingsCore`, `LerpFiles`, `LerpPlugins`, `LerpSystem`, `LerpSettingsBackend`) and `lerp-icon-cache` |
 | `qml/LerpCore/` | Shared QML services, plugin host and built-ins, settings schema, helper scripts, `lib/` |
 | `bin/` | Core CLI helpers (`lerp-appearance`, `lerp-keybinds`, `lerp-monitor`, `lerp-plugin`, `lerp-share`, `lerp-window`, `lerp-workspace`) |
 

@@ -6,6 +6,7 @@ C++ QML modules for the Lerp desktop backend:
 - `LerpFiles`: native MIME/icon/freedesktop thumbnail lookup (`PathInfo`), 768 px photo thumbnail cache (`Thumbnails`), watched desktop directory and file actions (`DesktopFiles`), user-dirs/username lookup (`XdgDirs`), freedesktop Trash (`Trash`), atomic file writes (`AtomicFile`), and themed icon PNG cache (`IconCache` + out-of-process `lerp-icon-cache`).
 - `LerpPlugins`: asynchronous plugin manifest scanner (`PluginScanner`).
 - `LerpSystem`: freedesktop color-scheme portal listener (`PortalSettings`), sysfs backlight watcher (`Brightness`), logind idle/sleep inhibitor (`SystemInhibitor`), and Hyprland IPC socket helper (`HyprlandRequest`).
+- `LerpSettingsBackend`: Settings app backend bridges for network, firewall, power, accounts, printers, accessibility, updates, shortcuts, and system info.
 
 Third-party notices live in [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md).
 
@@ -22,7 +23,7 @@ settings-core/build.sh --clean --test
 settings-core/build.sh --no-tests --prefix "${XDG_DATA_HOME:-$HOME/.local/share}/lerp/qml"
 ```
 
-`build.sh` discovers `qml/LerpCore/settings/schema` from the checkout or `${XDG_DATA_HOME:-$HOME/.local/share}/lerp/qml/LerpCore/settings/schema` (`--schema-dir DIR` overrides it). `--prefix DIR` stages `SettingsCore`, `LerpFiles`, `LerpPlugins`, and `LerpSystem` with each backing library beside its QML plugin. Consumers add that directory to `QML_IMPORT_PATH`.
+`build.sh` discovers `qml/LerpCore/settings/schema` from the checkout or `${XDG_DATA_HOME:-$HOME/.local/share}/lerp/qml/LerpCore/settings/schema` (`--schema-dir DIR` overrides it). `--prefix DIR` stages `SettingsCore`, `LerpFiles`, `LerpPlugins`, `LerpSystem`, and `LerpSettingsBackend` with each backing library beside its QML plugin. Consumers add that directory to `QML_IMPORT_PATH`.
 
 ## Runtime rules
 
