@@ -12,6 +12,10 @@ qt_standard_project_setup(REQUIRES 6.4)
 
 include(GNUInstallDirs)
 
+set(SETTINGSCORE_QML_INSTALL_DIR
+    "${CMAKE_INSTALL_LIBDIR}/lerp/qml"
+    CACHE STRING "Install directory for SettingsCore/Lerp* QML modules (relative to CMAKE_INSTALL_PREFIX or absolute)")
+
 option(SETTINGSCORE_BUILD_TESTS "Build the SettingsCore QtTest suites" ON)
 option(SETTINGSCORE_INSTALL_SYSHELPER "Install lerp-syshelper D-Bus and Polkit files" OFF)
 
@@ -42,6 +46,7 @@ function(lerp_stage_qml_backing target)
     set_target_properties(${target} ${target}plugin PROPERTIES
         BUILD_RPATH "$ORIGIN"
         INSTALL_RPATH "$ORIGIN"
+        BUILD_WITH_INSTALL_RPATH ON
     )
     add_custom_command(TARGET ${target}plugin POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -140,7 +145,7 @@ target_link_libraries(lerp-icon-cache PRIVATE lerpfiles_common lerp_clear_icon Q
 set_target_properties(lerp-icon-cache PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/qml/LerpFiles"
 )
-install(TARGETS lerp-icon-cache RUNTIME DESTINATION "qml/LerpFiles")
+install(TARGETS lerp-icon-cache RUNTIME DESTINATION "${SETTINGSCORE_QML_INSTALL_DIR}/LerpFiles" COMPONENT Runtime)
 
 qt_add_qml_module(lerpplugins
     URI LerpPlugins
@@ -381,7 +386,7 @@ install(DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/qml/SettingsCore"
                   "${CMAKE_CURRENT_BINARY_DIR}/qml/LerpPlugins"
                   "${CMAKE_CURRENT_BINARY_DIR}/qml/LerpSystem"
                   "${CMAKE_CURRENT_BINARY_DIR}/qml/LerpSettingsBackend"
-        DESTINATION "."
+        DESTINATION "${SETTINGSCORE_QML_INSTALL_DIR}"
         COMPONENT Runtime
         FILES_MATCHING
             PATTERN "qmldir"
