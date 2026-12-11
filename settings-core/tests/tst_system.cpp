@@ -3407,13 +3407,13 @@ void TestSystem::accountsBridgeHelpersAndReadOnlyQueries()
               QByteArray("root:x:0:0:root:/root:/bin/bash\n"
                          "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n"
                          "nobody:x:65534:65534:nobody:/:/usr/bin/nologin\n"
-                         "nologinuser:x:1005:1005:No Login:/home/nl:/usr/bin/nologin\n"
-                         "falseuser:x:1006:1006:False Shell:/home/fs:/bin/false\n"
-                         "charlie:x:1002:1002:Charlie User,Room 1:/home/charlie:/bin/zsh\n"
+                         "nologinuser:x:1005:1005:No Login:/home/user:/usr/bin/nologin\n"
+                         "falseuser:x:1006:1006:False Shell:/home/username:/bin/false\n"
+                         "charlie:x:1002:1002:Charlie User,Room 1:/home/example:/bin/zsh\n"
                          "bob:x:1001:1001:Bob Admin:")
                   + bobHome.toUtf8()
                   + QByteArray(":/bin/bash\n"
-                               "alice:x:1000:1000:Alice Dev:/home/alice:/bin/bash\n"));
+                               "alice:x:1000:1000:Alice Dev:/home/you:/bin/bash\n"));
 
     const QVariantList parsedUsers = AccountsBridge::parsePasswdUsers(
         passwdPath, {QStringLiteral("bob")}, 1002, QStringLiteral("charlie"), iconsDir);
@@ -7602,6 +7602,11 @@ void TestSystem::sysHelperValidatorsAndPolkitAuth()
     QCOMPARE(unstealthOnce, sampleRules);
     QCOMPARE(SysHelper::rewriteUfwBeforeRules(unstealthOnce, false), sampleRules);
 
+    QCOMPARE(SysHelper::ufwDefaultIncomingArgs(true),
+             (QStringList{QStringLiteral("default"), QStringLiteral("deny"), QStringLiteral("incoming")}));
+    QCOMPARE(SysHelper::ufwDefaultIncomingArgs(false),
+             (QStringList{QStringLiteral("default"), QStringLiteral("allow"), QStringLiteral("incoming")}));
+
     {
         ScopedEnvVar envBus("LERP_SYSHELPER_BUS", "session");
         QCOMPARE(SysHelper::defaultBus().name(), QDBusConnection::sessionBus().name());
@@ -7971,6 +7976,18 @@ void TestSystem::sysHelperValidatorsAndPolkitAuth()
         QCOMPARE(secOpSpy.at(0).at(2).toString(), QString());
         QVERIFY(!QFileInfo::exists(canaryPath));
 
+        secOpSpy.clear();
+        onHelper([&]() { server.helper->denyNext = false; });
+        secBridge.setFirewallOptions(QStringLiteral("ufw"), false, false, false);
+        QTRY_COMPARE_WITH_TIMEOUT(secOpSpy.count(), 1, 2000);
+        QCOMPARE(secOpSpy.at(0).at(0).toString(), QStringLiteral("setFirewallOptions"));
+        QCOMPARE(secOpSpy.at(0).at(1).toBool(), true);
+        QCOMPARE(secOpSpy.at(0).at(2).toString(), QString());
+        bool lastBlockAll = true;
+        onHelper([&]() { lastBlockAll = server.helper->lastBlockAll; });
+        QCOMPARE(lastBlockAll, false);
+        QVERIFY(!QFileInfo::exists(canaryPath));
+
         // PowerBridge::setChargeThreshold rejects env-overridden sysfs paths before SysHelper/pkexec
         QTemporaryDir fakeSysfs;
         QVERIFY(fakeSysfs.isValid());
@@ -8216,8 +8233,8 @@ void TestSystem::asyncRefreshAndReactiveModels()
     writeFile(etcDir + QStringLiteral("/group"),
               "wheel:x:10:alice\n");
     writeFile(etcDir + QStringLiteral("/passwd"),
-              "alice:x:1001:1001:Alice User:/home/alice:/bin/bash\n"
-              "bob:x:1002:1002:Bob User:/home/bob:/bin/zsh\n");
+              "alice:x:1001:1001:Alice User:/home/user:/bin/bash\n"
+              "bob:x:1002:1002:Bob User:/home/you:/bin/zsh\n");
 
     ScopedEnvVar envCfg("XDG_CONFIG_HOME", cfgDir.toUtf8());
     ScopedEnvVar envData("XDG_DATA_HOME", dataDir.toUtf8());
@@ -8697,14 +8714,14 @@ void TestSystem::asyncRefreshAndReactiveModels()
                 user1.propUid = 1001u;
                 user1.propAccountType = 1;
                 user1.propRealName = QStringLiteral("Alice Mock");
-                user1.propHomeDirectory = QStringLiteral("/home/alice");
+                user1.propHomeDirectory = QStringLiteral("/home/user");
 
                 MockRichAccountsUser user2;
                 user2.propUserName = QStringLiteral("bob");
                 user2.propUid = 1002u;
                 user2.propAccountType = 0;
                 user2.propRealName = QStringLiteral("Bob Mock");
-                user2.propHomeDirectory = QStringLiteral("/home/bob");
+                user2.propHomeDirectory = QStringLiteral("/home/you");
 
                 const QDBusObjectPath ethPath(QStringLiteral("/org/freedesktop/NetworkManager/Settings/1"));
                 const QDBusObjectPath wifiPath(QStringLiteral("/org/freedesktop/NetworkManager/Settings/2"));

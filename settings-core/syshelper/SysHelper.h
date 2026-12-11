@@ -5,6 +5,7 @@
 #include <QDBusContext>
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QTimer>
 
 class SysHelper : public QObject, protected QDBusContext
@@ -29,6 +30,7 @@ public:
     static QDBusConnection defaultBus();
     static bool isValidBatteryName(const QString &name);
     static QByteArray rewriteUfwBeforeRules(const QByteArray &content, bool stealth);
+    static QStringList ufwDefaultIncomingArgs(bool blockAll);
 
     void setIdleTimeoutMs(int timeoutMs);
     void resetIdleTimer();

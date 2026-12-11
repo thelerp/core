@@ -651,6 +651,15 @@ void SysHelper::SetUfwEnabled(bool enabled)
     }
 }
 
+QStringList SysHelper::ufwDefaultIncomingArgs(bool blockAll)
+{
+    return {
+        QStringLiteral("default"),
+        blockAll ? QStringLiteral("deny") : QStringLiteral("allow"),
+        QStringLiteral("incoming"),
+    };
+}
+
 void SysHelper::SetUfwOptions(bool blockAll, bool stealth, bool logging)
 {
     IdleTimerGuard guard(m_idleTimer, m_idleTimeoutMs);
@@ -665,11 +674,7 @@ void SysHelper::SetUfwOptions(bool blockAll, bool stealth, bool logging)
     }
 
     QString err;
-    const QStringList defaultArgs = {
-        QStringLiteral("default"),
-        blockAll ? QStringLiteral("deny") : QStringLiteral("allow"),
-        QStringLiteral("incoming"),
-    };
+    const QStringList defaultArgs = ufwDefaultIncomingArgs(blockAll);
     if (!runFixedCommand(ufwBin, defaultArgs, &err)) {
         sendErrorReply(QDBusError::Failed, err);
         return;
