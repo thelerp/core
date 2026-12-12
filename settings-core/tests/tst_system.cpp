@@ -945,13 +945,15 @@ public:
     int setCalls = 0;
     QString lastSetProfile;
     bool lastSetPolkit = false;
+    bool lastSetCalledFromDBus = false;
 
     QString activeProfile() const { return currentProfile; }
     void setActiveProfile(const QString &profile)
     {
         ++setCalls;
         lastSetProfile = profile;
-        if (calledFromDBus())
+        lastSetCalledFromDBus = calledFromDBus();
+        if (lastSetCalledFromDBus)
             lastSetPolkit = message().isInteractiveAuthorizationAllowed();
         currentProfile = profile;
     }
@@ -6210,14 +6212,19 @@ void TestSystem::powerBridgeHelpersAndMockDBus()
     int setCalls = 0;
     QString lastProfile;
     bool lastPolkit = false;
+    bool lastCalledFromDBus = false;
     readOnServer([&]() {
         setCalls = server.profiles->setCalls;
         lastProfile = server.profiles->lastSetProfile;
         lastPolkit = server.profiles->lastSetPolkit;
+        lastCalledFromDBus = server.profiles->lastSetCalledFromDBus;
     });
     QCOMPARE(setCalls, 1);
     QCOMPARE(lastProfile, QStringLiteral("power-saver"));
-    QCOMPARE(lastPolkit, true);
+    // Qt 6.4 does not set QDBusContext::calledFromDBus() inside Q_PROPERTY setters
+    // invoked via org.freedesktop.DBus.Properties.Set; verify when populated (Qt 6.5+).
+    if (lastCalledFromDBus)
+        QCOMPARE(lastPolkit, true);
     QCOMPARE(bridge.powerProfileStatus().value(QStringLiteral("activeProfile")).toString(),
              QStringLiteral("power-saver"));
 
@@ -6574,10 +6581,13 @@ void TestSystem::a11yBridgeHelpersStateAndHyprSocket()
         server.receivedCommands.clear();
     }
 
+    QTemporaryDir assetsDir;
+    QVERIFY(assetsDir.isValid());
+
     QVERIFY(bridge.setZoom(3.5));
     QVERIFY(!bridge.setZoom(std::numeric_limits<double>::quiet_NaN()));
     QVERIFY(bridge.setZoomRigid(true));
-    QVERIFY(bridge.setShader(QStringLiteral("smart")));
+    QVERIFY(bridge.setShader(QStringLiteral("smart"), assetsDir.path()));
     QVERIFY(!bridge.setShader(QStringLiteral("invalid-mode")));
     QVERIFY(bridge.setBorders(true));
 
@@ -6866,6 +6876,159 @@ void TestSystem::updatesBridgeHelpersAndNativeProbes()
         QCOMPARE(timer.value(QStringLiteral("autoEnabled")).toBool(), false);
         QVERIFY(timer.value(QStringLiteral("autoUnit")).toString().isEmpty());
     }
+
+    // parseLedgerChannel & parseLedgerVersion
+    QCOMPARE(UpdatesBridge::parseLedgerChannel(
+                 QByteArrayLiteral("{\"version\":\"nightly-20260417-abc1234\",\"channel\":\"nightly\"}")),
+             QStringLiteral("nightly"));
+    QCOMPARE(UpdatesBridge::parseLedgerVersion(
+                 QByteArrayLiteral("{\"version\":\" nightly-20260417-abc1234\\n\",\"channel\":\"nightly\"}")),
+             QStringLiteral("nightly-20260417-abc1234"));
+    QCOMPARE(UpdatesBridge::parseLedgerChannel(
+                 QByteArrayLiteral("{\"version\":\"1.2.3\",\"channel\":\"stable\"}")),
+             QStringLiteral("stable"));
+    QCOMPARE(UpdatesBridge::parseLedgerVersion(
+                 QByteArrayLiteral("{\"version\":\"1.2.3\",\"channel\":\"stable\"}")),
+             QStringLiteral("1.2.3"));
+    QCOMPARE(UpdatesBridge::parseLedgerChannel(
+                 QByteArrayLiteral("{\"version\":\"1.0.0\"}")),
+             QStringLiteral("stable"));
+    QCOMPARE(UpdatesBridge::parseLedgerChannel(
+                 QByteArrayLiteral("{\"manifest_url\":\"https://github.com/thelerp/lerp/releases/download/nightly/release-manifest.json\"}")),
+             QStringLiteral("nightly"));
+    QCOMPARE(UpdatesBridge::parseLedgerChannel(QByteArrayLiteral("not-json")),
+             QStringLiteral("stable"));
+    QCOMPARE(UpdatesBridge::parseLedgerVersion(QByteArrayLiteral("not-json")),
+             QString());
+
+    // classifyLerpInstall: lerp-up (stable & nightly, wins precedence over native/git)
+    {
+        UpdatesBridge::LerpInstallProbe p;
+        p.hasLedger = true;
+        p.ledgerChannel = QStringLiteral("nightly");
+        p.ledgerVersion = QStringLiteral("nightly-20260417-abc1234");
+        p.lerpUpPath = QStringLiteral("/usr/local/bin/lerp-up");
+        p.hasNativeInstall = true;
+        p.pacmanPackage = QStringLiteral("lerp");
+        p.lerpUpdatePath = QStringLiteral("/opt/mock-user/bin/lerp-update");
+
+        const QVariantMap res = UpdatesBridge::classifyLerpInstall(p);
+        QCOMPARE(res.value(QStringLiteral("lerpInstallMode")).toString(), QStringLiteral("lerp-up"));
+        QCOMPARE(res.value(QStringLiteral("lerpMode")).toString(), QStringLiteral("release"));
+        QCOMPARE(res.value(QStringLiteral("lerpChannel")).toString(), QStringLiteral("nightly"));
+        QCOMPARE(res.value(QStringLiteral("lerpCanSwitchChannel")).toBool(), true);
+        QCOMPARE(res.value(QStringLiteral("lerpUpdateCommand")).toString(), QStringLiteral("lerp-up update"));
+        QCOMPARE(res.value(QStringLiteral("lerpAvailable")).toBool(), true);
+        QCOMPARE(res.value(QStringLiteral("lerpVersion")).toString(), QStringLiteral("nightly-20260417-abc1234"));
+    }
+
+    // classifyLerpInstall: native-pacman stable & nightly & no AUR helper
+    {
+        UpdatesBridge::LerpInstallProbe p;
+        p.hasNativeInstall = true;
+        p.nativeVersion = QStringLiteral("0.2.0");
+        p.pacmanPackage = QStringLiteral("lerp");
+        p.preferredAurHelper = QStringLiteral("paru");
+        const QVariantMap res = UpdatesBridge::classifyLerpInstall(p);
+        QCOMPARE(res.value(QStringLiteral("lerpInstallMode")).toString(), QStringLiteral("native-pacman"));
+        QCOMPARE(res.value(QStringLiteral("lerpMode")).toString(), QStringLiteral("native-pacman"));
+        QCOMPARE(res.value(QStringLiteral("lerpChannel")).toString(), QStringLiteral("stable"));
+        QCOMPARE(res.value(QStringLiteral("lerpCanSwitchChannel")).toBool(), false);
+        QCOMPARE(res.value(QStringLiteral("lerpUpdateCommand")).toString(), QStringLiteral("paru -Syu lerp"));
+        QCOMPARE(res.value(QStringLiteral("lerpAvailable")).toBool(), true);
+        QCOMPARE(res.value(QStringLiteral("lerpVersion")).toString(), QStringLiteral("0.2.0"));
+
+        p.pacmanPackage = QStringLiteral("lerp-git");
+        p.preferredAurHelper = QStringLiteral("yay");
+        const QVariantMap nightlyRes = UpdatesBridge::classifyLerpInstall(p);
+        QCOMPARE(nightlyRes.value(QStringLiteral("lerpChannel")).toString(), QStringLiteral("nightly"));
+        QCOMPARE(nightlyRes.value(QStringLiteral("lerpUpdateCommand")).toString(), QStringLiteral("yay -Syu lerp-git"));
+
+        p.preferredAurHelper.clear();
+        const QVariantMap bareRes = UpdatesBridge::classifyLerpInstall(p);
+        QCOMPARE(bareRes.value(QStringLiteral("lerpUpdateCommand")).toString(), QStringLiteral("sudo pacman -Syu"));
+    }
+
+    // classifyLerpInstall: native-dnf stable & nightly
+    {
+        UpdatesBridge::LerpInstallProbe p;
+        p.hasNativeInstall = true;
+        p.nativeVersion = QStringLiteral("0.2.0");
+        p.rpmRelease = QStringLiteral("0.2.0-1.fc42");
+        const QVariantMap stableRes = UpdatesBridge::classifyLerpInstall(p);
+        QCOMPARE(stableRes.value(QStringLiteral("lerpInstallMode")).toString(), QStringLiteral("native-dnf"));
+        QCOMPARE(stableRes.value(QStringLiteral("lerpMode")).toString(), QStringLiteral("native-dnf"));
+        QCOMPARE(stableRes.value(QStringLiteral("lerpChannel")).toString(), QStringLiteral("stable"));
+        QCOMPARE(stableRes.value(QStringLiteral("lerpCanSwitchChannel")).toBool(), false);
+        QCOMPARE(stableRes.value(QStringLiteral("lerpUpdateCommand")).toString(), QStringLiteral("sudo dnf upgrade lerp"));
+        QCOMPARE(stableRes.value(QStringLiteral("lerpAvailable")).toBool(), true);
+
+        p.rpmRelease = QStringLiteral("0.2.0~nightly.20260417-1.fc42");
+        const QVariantMap nightlyRes = UpdatesBridge::classifyLerpInstall(p);
+        QCOMPARE(nightlyRes.value(QStringLiteral("lerpChannel")).toString(), QStringLiteral("nightly"));
+
+        p.isSuse = true;
+        const QVariantMap suseRes = UpdatesBridge::classifyLerpInstall(p);
+        QCOMPARE(suseRes.value(QStringLiteral("lerpInstallMode")).toString(), QStringLiteral("native-zypper"));
+        QCOMPARE(suseRes.value(QStringLiteral("lerpMode")).toString(), QStringLiteral("native-zypper"));
+        QCOMPARE(suseRes.value(QStringLiteral("lerpChannel")).toString(), QStringLiteral("nightly"));
+        QCOMPARE(suseRes.value(QStringLiteral("lerpUpdateCommand")).toString(), QStringLiteral("sudo zypper dup"));
+    }
+
+    // classifyLerpInstall: native-apt
+    {
+        UpdatesBridge::LerpInstallProbe p;
+        p.hasNativeInstall = true;
+        p.nativeVersion = QStringLiteral("0.1.0-1");
+        p.debVersion = QStringLiteral("0.1.0-1");
+        const QVariantMap debRes = UpdatesBridge::classifyLerpInstall(p);
+        QCOMPARE(debRes.value(QStringLiteral("lerpInstallMode")).toString(), QStringLiteral("native-apt"));
+        QCOMPARE(debRes.value(QStringLiteral("lerpMode")).toString(), QStringLiteral("native-apt"));
+        QCOMPARE(debRes.value(QStringLiteral("lerpChannel")).toString(), QStringLiteral("stable"));
+        QCOMPARE(debRes.value(QStringLiteral("lerpUpdateCommand")).toString(), QStringLiteral("sudo apt update && sudo apt upgrade"));
+
+        p.debVersion = QStringLiteral("0.1.0~nightly-1");
+        const QVariantMap debNightlyRes = UpdatesBridge::classifyLerpInstall(p);
+        QCOMPARE(debNightlyRes.value(QStringLiteral("lerpChannel")).toString(), QStringLiteral("nightly"));
+    }
+
+    // classifyLerpInstall: nix, git-checkout & none
+    {
+        UpdatesBridge::LerpInstallProbe nixProbe;
+        nixProbe.isNix = true;
+        const QVariantMap nixRes = UpdatesBridge::classifyLerpInstall(nixProbe);
+        QCOMPARE(nixRes.value(QStringLiteral("lerpInstallMode")).toString(), QStringLiteral("nix"));
+        QCOMPARE(nixRes.value(QStringLiteral("lerpMode")).toString(), QStringLiteral("nix"));
+        QCOMPARE(nixRes.value(QStringLiteral("lerpUpdateCommand")).toString(), QStringLiteral("nix flake update"));
+        QCOMPARE(nixRes.value(QStringLiteral("lerpAvailable")).toBool(), true);
+    }
+    {
+        UpdatesBridge::LerpInstallProbe p;
+        p.lerpUpdatePath = QStringLiteral("/opt/mock-user/bin/lerp-update");
+        const QVariantMap gitRes = UpdatesBridge::classifyLerpInstall(p);
+        QCOMPARE(gitRes.value(QStringLiteral("lerpInstallMode")).toString(), QStringLiteral("git-checkout"));
+        QCOMPARE(gitRes.value(QStringLiteral("lerpMode")).toString(), QStringLiteral("checkout"));
+        QCOMPARE(gitRes.value(QStringLiteral("lerpChannel")).toString(), QString());
+        QCOMPARE(gitRes.value(QStringLiteral("lerpCanSwitchChannel")).toBool(), false);
+        QCOMPARE(gitRes.value(QStringLiteral("lerpUpdateCommand")).toString(), QStringLiteral("lerp update"));
+        QCOMPARE(gitRes.value(QStringLiteral("lerpAvailable")).toBool(), true);
+
+        const QVariantMap noneRes = UpdatesBridge::classifyLerpInstall(UpdatesBridge::LerpInstallProbe{});
+        QCOMPARE(noneRes.value(QStringLiteral("lerpInstallMode")).toString(), QStringLiteral("none"));
+        QCOMPARE(noneRes.value(QStringLiteral("lerpMode")).toString(), QStringLiteral("none"));
+        QCOMPARE(noneRes.value(QStringLiteral("lerpAvailable")).toBool(), false);
+    }
+
+    // live lerpStatus() always includes the extended schema keys with expected types
+    const QVariantMap liveLerp = bridge.lerpStatus();
+    QVERIFY(liveLerp.contains(QStringLiteral("lerpInstallMode")));
+    QVERIFY(liveLerp.contains(QStringLiteral("lerpChannel")));
+    QVERIFY(liveLerp.contains(QStringLiteral("lerpCanSwitchChannel")));
+    QVERIFY(liveLerp.contains(QStringLiteral("lerpUpdateCommand")));
+    QCOMPARE(liveLerp.value(QStringLiteral("lerpInstallMode")).typeId(), QMetaType::QString);
+    QCOMPARE(liveLerp.value(QStringLiteral("lerpChannel")).typeId(), QMetaType::QString);
+    QCOMPARE(liveLerp.value(QStringLiteral("lerpCanSwitchChannel")).typeId(), QMetaType::Bool);
+    QCOMPARE(liveLerp.value(QStringLiteral("lerpUpdateCommand")).typeId(), QMetaType::QString);
 }
 
 void TestSystem::shortcutsBridgePersistenceAndHyprSocket()

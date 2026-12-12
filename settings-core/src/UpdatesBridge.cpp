@@ -11,6 +11,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLoggingCategory>
 #include <QMetaObject>
 #include <QProcess>
@@ -105,10 +107,13 @@ QString runProcessWithTimeout(const QString &program,
                               int timeoutMs,
                               bool mergeStderr,
                               bool *timedOutOut,
-                              std::atomic<bool> *cancelFlag = nullptr)
+                              std::atomic<bool> *cancelFlag = nullptr,
+                              int *exitCodeOut = nullptr)
 {
     if (timedOutOut)
         *timedOutOut = false;
+    if (exitCodeOut)
+        *exitCodeOut = -1;
 
     if (cancelFlag && cancelFlag->load(std::memory_order_relaxed))
         return {};
@@ -154,6 +159,11 @@ QString runProcessWithTimeout(const QString &program,
     }
 
     output.append(proc.readAllStandardOutput());
+    if (exitCodeOut) {
+        *exitCodeOut = (proc.exitStatus() == QProcess::NormalExit)
+            ? proc.exitCode()
+            : -1;
+    }
     return QString::fromUtf8(output);
 }
 
@@ -828,57 +838,211 @@ QVariantMap queryFlatpakFallback(std::atomic<bool> *cancelFlag)
     return makeFlatpakResult(true, count, items);
 }
 
+QString readFirstNonSpaceLine(const QString &path)
+{
+    if (path.isEmpty())
+        return {};
+    const auto raw = LerpPosix::readFileBoundedNoFollow(path, 1024);
+    if (!raw)
+        return {};
+    const QString text = QString::fromUtf8(*raw);
+    const qsizetype nl = text.indexOf(QLatin1Char('\n'));
+    const QString firstLine = nl >= 0 ? text.left(nl) : text;
+    QString out;
+    for (const QChar ch : firstLine) {
+        if (!ch.isSpace())
+            out.append(ch);
+    }
+    return out;
+}
+
+bool hasVersionedPacmanPrefix(const QString &entry, const QString &pkgName)
+{
+    const QString prefix = pkgName + QLatin1Char('-');
+    if (!entry.startsWith(prefix))
+        return false;
+    const qsizetype nextIdx = prefix.size();
+    return nextIdx < entry.size() && entry.at(nextIdx).isDigit();
+}
+
+QString detectInstalledPacmanLerpPkg()
+{
+    const QDir dbDir(QStringLiteral("/var/lib/pacman/local"));
+    if (!dbDir.exists())
+        return {};
+
+    const QStringList entries = dbDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    bool hasStable = false;
+    for (const QString &entry : entries) {
+        if (hasVersionedPacmanPrefix(entry, QStringLiteral("lerp-git"))
+            || hasVersionedPacmanPrefix(entry, QStringLiteral("lerp-shell-git"))
+            || hasVersionedPacmanPrefix(entry, QStringLiteral("hyprlerp-git"))) {
+            return QStringLiteral("lerp-git");
+        }
+        if (hasVersionedPacmanPrefix(entry, QStringLiteral("lerp"))
+            || hasVersionedPacmanPrefix(entry, QStringLiteral("lerp-shell"))
+            || hasVersionedPacmanPrefix(entry, QStringLiteral("hyprlerp"))) {
+            hasStable = true;
+        }
+    }
+    return hasStable ? QStringLiteral("lerp") : QString();
+}
+
+QString querySingleLineOutput(const QString &programName, const QStringList &args, std::atomic<bool> *cancelFlag)
+{
+    const QString bin = QStandardPaths::findExecutable(programName);
+    if (bin.isEmpty())
+        return {};
+
+    bool timedOut = false;
+    int exitCode = -1;
+    const QString out = runProcessWithTimeout(
+        bin,
+        args,
+        kPacmanQueryTimeoutMs,
+        false,
+        &timedOut,
+        cancelFlag,
+        &exitCode);
+    if (timedOut || exitCode != 0)
+        return {};
+
+    const qsizetype nl = out.indexOf(QLatin1Char('\n'));
+    return (nl >= 0 ? out.left(nl) : out).trimmed();
+}
+
+QString detectInstalledRpmLerpRelease(std::atomic<bool> *cancelFlag)
+{
+    return querySingleLineOutput(
+        QStringLiteral("rpm"),
+        {QStringLiteral("-q"), QStringLiteral("--qf"), QStringLiteral("%{VERSION}-%{RELEASE}\n"), QStringLiteral("lerp")},
+        cancelFlag);
+}
+
+QString detectInstalledDebLerpVersion(std::atomic<bool> *cancelFlag)
+{
+    return querySingleLineOutput(
+        QStringLiteral("dpkg-query"),
+        {QStringLiteral("-W"), QStringLiteral("-f=${Version}\\n"), QStringLiteral("lerp")},
+        cancelFlag);
+}
+
+QString detectPreferredAurHelper()
+{
+    if (!QStandardPaths::findExecutable(QStringLiteral("paru")).isEmpty())
+        return QStringLiteral("paru");
+    if (!QStandardPaths::findExecutable(QStringLiteral("yay")).isEmpty())
+        return QStringLiteral("yay");
+    return {};
+}
+
+bool detectIsSuse()
+{
+    return !QStandardPaths::findExecutable(QStringLiteral("zypper")).isEmpty()
+        && QStandardPaths::findExecutable(QStringLiteral("dnf")).isEmpty();
+}
+
+bool detectIsNix()
+{
+    const QString sessionBin = QStandardPaths::findExecutable(QStringLiteral("hyprlerp-session"));
+    if (sessionBin.isEmpty())
+        return false;
+    const QString canonical = QFileInfo(sessionBin).canonicalFilePath();
+    return canonical.startsWith(QLatin1String("/nix/store/"));
+}
+
+bool isNativeLerpPackageName(const QString &name)
+{
+    static const QStringList kNativePkgs = {
+        QStringLiteral("lerp"),
+        QStringLiteral("lerp-git"),
+        QStringLiteral("hyprlerp"),
+        QStringLiteral("hyprlerp-git"),
+        QStringLiteral("quicklerp"),
+        QStringLiteral("quicklerp-git"),
+        QStringLiteral("lerp-core"),
+        QStringLiteral("lerp-core-git"),
+        QStringLiteral("lerp-shell"),
+        QStringLiteral("lerp-shell-git"),
+        QStringLiteral("greetlerp"),
+        QStringLiteral("greetlerp-git"),
+    };
+    return kNativePkgs.contains(name);
+}
+
 QVariantMap queryLerpStatus(std::atomic<bool> *cancelFlag)
 {
     const QString configHome = LerpPosix::xdgDir("XDG_CONFIG_HOME", QStringLiteral(".config"));
     const QString stateHome = LerpPosix::xdgDir("XDG_STATE_HOME", QStringLiteral(".local/state"));
     const QString binHome = LerpPosix::xdgDir("XDG_BIN_HOME", QStringLiteral(".local/bin"));
 
-    QString lerpVersion;
-    if (!configHome.isEmpty()) {
-        if (const auto rawVer = LerpPosix::readFileBoundedNoFollow(
-                configHome + QStringLiteral("/quickshell/Lerp/VERSION"), 1024)) {
-            const QString verText = QString::fromUtf8(*rawVer);
-            const qsizetype nl = verText.indexOf(QLatin1Char('\n'));
-            QString firstLine = nl >= 0 ? verText.left(nl) : verText;
-            for (const QChar ch : firstLine) {
-                if (!ch.isSpace())
-                    lerpVersion.append(ch);
-            }
-        }
-    }
+    UpdatesBridge::LerpInstallProbe probe;
 
-    QString lerpUp;
-    if (!stateHome.isEmpty() && QFileInfo(stateHome + QStringLiteral("/lerp/ledger.json")).isFile()) {
-        lerpUp = QStandardPaths::findExecutable(QStringLiteral("lerp-up"));
-        if (lerpUp.isEmpty()) {
-            const QStringList candidates = {
-                binHome.isEmpty() ? QString() : binHome + QStringLiteral("/lerp-up"),
-                QStringLiteral("/usr/local/bin/lerp-up"),
-                QStringLiteral("/usr/bin/lerp-up"),
-                QStringLiteral("/opt/lerp/current/bin/lerp-up"),
-            };
-            for (const QString &cand : candidates) {
-                if (isExecutableFile(cand)) {
-                    lerpUp = cand;
-                    break;
+    if (!stateHome.isEmpty()) {
+        const QString ledgerPath = stateHome + QStringLiteral("/lerp/ledger.json");
+        if (QFileInfo(ledgerPath).isFile()) {
+            probe.hasLedger = true;
+            if (const auto ledgerRaw = LerpPosix::readFileBoundedNoFollow(ledgerPath, 1024 * 1024)) {
+                probe.ledgerChannel = UpdatesBridge::parseLedgerChannel(*ledgerRaw);
+                probe.ledgerVersion = UpdatesBridge::parseLedgerVersion(*ledgerRaw);
+            }
+            probe.lerpUpPath = QStandardPaths::findExecutable(QStringLiteral("lerp-up"));
+            if (probe.lerpUpPath.isEmpty()) {
+                const QStringList candidates = {
+                    binHome.isEmpty() ? QString() : binHome + QStringLiteral("/lerp-up"),
+                    QStringLiteral("/usr/local/bin/lerp-up"),
+                    QStringLiteral("/usr/bin/lerp-up"),
+                    QStringLiteral("/opt/lerp/current/bin/lerp-up"),
+                };
+                for (const QString &cand : candidates) {
+                    if (isExecutableFile(cand)) {
+                        probe.lerpUpPath = cand;
+                        break;
+                    }
                 }
             }
         }
     }
 
-    QString lerpUpdate;
-    if (lerpUp.isEmpty()) {
-        lerpUpdate = QStandardPaths::findExecutable(QStringLiteral("lerp-update"));
-        if (lerpUpdate.isEmpty() && !binHome.isEmpty()) {
-            const QString cand = binHome + QStringLiteral("/lerp-update");
-            if (isExecutableFile(cand))
-                lerpUpdate = cand;
+    const QString nativeVersionPath = QStringLiteral("/usr/share/lerp/.version");
+    probe.hasNativeInstall = QFileInfo(nativeVersionPath).isFile()
+        || isExecutableFile(QStringLiteral("/usr/lib/hyprlerp/bin/Hyprland"));
+    if (probe.hasNativeInstall) {
+        probe.nativeVersion = readFirstNonSpaceLine(nativeVersionPath);
+        probe.pacmanPackage = detectInstalledPacmanLerpPkg();
+        if (!probe.pacmanPackage.isEmpty()) {
+            probe.preferredAurHelper = detectPreferredAurHelper();
+        } else {
+            probe.rpmRelease = detectInstalledRpmLerpRelease(cancelFlag);
+            if (!probe.rpmRelease.isEmpty())
+                probe.isSuse = detectIsSuse();
+            else
+                probe.debVersion = detectInstalledDebLerpVersion(cancelFlag);
         }
     }
 
-    bool lerpAvailable = false;
-    QString lerpMode = QStringLiteral("none");
+    if (!probe.hasLedger && !probe.hasNativeInstall)
+        probe.isNix = detectIsNix();
+
+    if (!probe.hasLedger || probe.lerpUpPath.isEmpty()) {
+        probe.lerpUpdatePath = QStandardPaths::findExecutable(QStringLiteral("lerp-update"));
+        if (probe.lerpUpdatePath.isEmpty() && !binHome.isEmpty()) {
+            const QString cand = binHome + QStringLiteral("/lerp-update");
+            if (isExecutableFile(cand))
+                probe.lerpUpdatePath = cand;
+        }
+    }
+
+    const QVariantMap classified = UpdatesBridge::classifyLerpInstall(probe);
+    const QString installMode = classified.value(QStringLiteral("lerpInstallMode")).toString();
+    const QString channel = classified.value(QStringLiteral("lerpChannel")).toString();
+
+    QString lerpVersion = !configHome.isEmpty()
+        ? readFirstNonSpaceLine(configHome + QStringLiteral("/quickshell/Lerp/VERSION"))
+        : QString();
+    if (lerpVersion.isEmpty())
+        lerpVersion = classified.value(QStringLiteral("lerpVersion")).toString();
+
     QString lerpStatus = QStringLiteral("No Lerp updater found");
     bool lerpBehind = false;
 
@@ -892,12 +1056,10 @@ QVariantMap queryLerpStatus(std::atomic<bool> *cancelFlag)
         return QString();
     };
 
-    if (!lerpUp.isEmpty()) {
-        lerpAvailable = true;
-        lerpMode = QStringLiteral("release");
+    if (installMode == QLatin1String("lerp-up")) {
         bool timedOut = false;
-        QString out = runProcessWithTimeout(
-            lerpUp,
+        const QString out = runProcessWithTimeout(
+            probe.lerpUpPath,
             {QStringLiteral("update"), QStringLiteral("--dry-run")},
             kLerpTimeoutMs,
             true,
@@ -919,12 +1081,58 @@ QVariantMap queryLerpStatus(std::atomic<bool> *cancelFlag)
                     || lower.contains(QLatin1String("available"))
                     || lower.contains(QLatin1String("->")));
         }
-    } else if (!lerpUpdate.isEmpty()) {
-        lerpAvailable = true;
-        lerpMode = QStringLiteral("checkout");
+    } else if (installMode == QLatin1String("native-pacman")) {
+        lerpStatus = QStringLiteral("Managed by pacman (%1)").arg(probe.pacmanPackage);
+        const QVariantMap alpm = queryAlpmUpdates();
+        if (alpm.value(QStringLiteral("available")).toBool()) {
+            const QVariantList items = alpm.value(QStringLiteral("items")).toList();
+            for (const QVariant &entry : items) {
+                const QVariantMap item = entry.toMap();
+                const QString pkgName = item.value(QStringLiteral("name")).toString();
+                if (isNativeLerpPackageName(pkgName)) {
+                    lerpBehind = true;
+                    const QString detail = item.value(QStringLiteral("detail")).toString();
+                    lerpStatus = detail.isEmpty()
+                        ? QStringLiteral("Update available via pacman (%1)").arg(pkgName)
+                        : QStringLiteral("Update available via pacman (%1 %2)").arg(pkgName, detail);
+                    break;
+                }
+            }
+        }
+    } else if (installMode == QLatin1String("native-dnf")) {
+        lerpStatus = channel.isEmpty()
+            ? QStringLiteral("Managed by DNF")
+            : QStringLiteral("Managed by DNF (%1)").arg(channel);
+        const QString dnfBin = QStandardPaths::findExecutable(QStringLiteral("dnf"));
+        if (!dnfBin.isEmpty()) {
+            bool timedOut = false;
+            int exitCode = -1;
+            runProcessWithTimeout(
+                dnfBin,
+                {QStringLiteral("-q"), QStringLiteral("--cacheonly"), QStringLiteral("check-upgrade"), QStringLiteral("lerp")},
+                kPacmanQueryTimeoutMs,
+                false,
+                &timedOut,
+                cancelFlag,
+                &exitCode);
+            if (!timedOut && exitCode == 100) {
+                lerpBehind = true;
+                lerpStatus = QStringLiteral("Update available via DNF (lerp)");
+            }
+        }
+    } else if (installMode == QLatin1String("native-zypper") || installMode == QLatin1String("native-apt")) {
+        const QString mgr = installMode == QLatin1String("native-zypper")
+            ? QStringLiteral("zypper")
+            : QStringLiteral("apt");
+        lerpStatus = channel.isEmpty()
+            ? QStringLiteral("Managed by %1").arg(mgr)
+            : QStringLiteral("Managed by %1 (%2)").arg(mgr, channel);
+    } else if (installMode == QLatin1String("nix")) {
+        lerpStatus = QStringLiteral("Managed by Nix");
+    } else if (installMode == QLatin1String("git-checkout")) {
         bool timedOut = false;
-        QString out = runProcessWithTimeout(
-            lerpUpdate,
+        const QString out = runProcessWithTimeout(
+            probe.lerpUpdatePath,
             {QStringLiteral("--check")},
             kLerpTimeoutMs,
             true,
@@ -946,10 +1154,8 @@ QVariantMap queryLerpStatus(std::atomic<bool> *cancelFlag)
         }
     }
 
-    QVariantMap result;
+    QVariantMap result = classified;
     result.insert(QStringLiteral("lerpVersion"), lerpVersion);
-    result.insert(QStringLiteral("lerpAvailable"), lerpAvailable);
-    result.insert(QStringLiteral("lerpMode"), lerpMode);
     result.insert(QStringLiteral("lerpStatus"), lerpStatus);
     result.insert(QStringLiteral("lerpBehind"), lerpBehind);
     return result;
@@ -1012,6 +1218,125 @@ QStringList UpdatesBridge::parsePacmanConfRepos(const QString &content)
     }
 
     return repos;
+}
+
+QString UpdatesBridge::parseLedgerChannel(const QByteArray &jsonBytes)
+{
+    const QJsonDocument doc = QJsonDocument::fromJson(jsonBytes);
+    if (!doc.isObject())
+        return QStringLiteral("stable");
+
+    const QJsonObject obj = doc.object();
+    const QString ch = obj.value(QStringLiteral("channel")).toString().trimmed().toLower();
+    if (!ch.isEmpty()) {
+        return ch == QLatin1String("nightly")
+            ? QStringLiteral("nightly")
+            : QStringLiteral("stable");
+    }
+
+    const QString manifestUrl = obj.value(QStringLiteral("manifest_url")).toString();
+    if (manifestUrl.contains(QLatin1String("/releases/download/nightly/")))
+        return QStringLiteral("nightly");
+
+    return QStringLiteral("stable");
+}
+
+QString UpdatesBridge::parseLedgerVersion(const QByteArray &jsonBytes)
+{
+    const QJsonDocument doc = QJsonDocument::fromJson(jsonBytes);
+    if (!doc.isObject())
+        return {};
+    const QString raw = doc.object().value(QStringLiteral("version")).toString();
+    QString cleaned;
+    for (const QChar ch : raw) {
+        if (!ch.isSpace())
+            cleaned.append(ch);
+    }
+    return cleaned;
+}
+
+QVariantMap UpdatesBridge::classifyLerpInstall(const LerpInstallProbe &probe)
+{
+    QString installMode = QStringLiteral("none");
+    QString mode = QStringLiteral("none");
+    QString channel;
+    bool canSwitchChannel = false;
+    QString updateCommand;
+    bool available = false;
+    QString version;
+
+    if (probe.hasLedger && !probe.lerpUpPath.isEmpty()) {
+        installMode = QStringLiteral("lerp-up");
+        mode = QStringLiteral("release");
+        channel = probe.ledgerChannel.compare(QLatin1String("nightly"), Qt::CaseInsensitive) == 0
+            ? QStringLiteral("nightly")
+            : QStringLiteral("stable");
+        canSwitchChannel = true;
+        updateCommand = QStringLiteral("lerp-up update");
+        available = true;
+        version = probe.ledgerVersion;
+    } else if (probe.hasNativeInstall && !probe.pacmanPackage.isEmpty()) {
+        installMode = QStringLiteral("native-pacman");
+        mode = QStringLiteral("native-pacman");
+        channel = probe.pacmanPackage.endsWith(QLatin1String("-git"), Qt::CaseInsensitive)
+            ? QStringLiteral("nightly")
+            : QStringLiteral("stable");
+        if (probe.preferredAurHelper == QLatin1String("paru"))
+            updateCommand = QStringLiteral("paru -Syu ") + probe.pacmanPackage;
+        else if (probe.preferredAurHelper == QLatin1String("yay"))
+            updateCommand = QStringLiteral("yay -Syu ") + probe.pacmanPackage;
+        else
+            updateCommand = QStringLiteral("sudo pacman -Syu");
+        available = true;
+        version = probe.nativeVersion;
+    } else if (probe.hasNativeInstall && !probe.rpmRelease.isEmpty()) {
+        if (probe.isSuse) {
+            installMode = QStringLiteral("native-zypper");
+            mode = QStringLiteral("native-zypper");
+            updateCommand = QStringLiteral("sudo zypper dup");
+        } else {
+            installMode = QStringLiteral("native-dnf");
+            mode = QStringLiteral("native-dnf");
+            updateCommand = QStringLiteral("sudo dnf upgrade lerp");
+        }
+        channel = probe.rpmRelease.contains(QLatin1String("nightly"), Qt::CaseInsensitive)
+            ? QStringLiteral("nightly")
+            : QStringLiteral("stable");
+        available = true;
+        version = probe.nativeVersion;
+    } else if (probe.hasNativeInstall && !probe.debVersion.isEmpty()) {
+        installMode = QStringLiteral("native-apt");
+        mode = QStringLiteral("native-apt");
+        updateCommand = QStringLiteral("sudo apt update && sudo apt upgrade");
+        channel = probe.debVersion.contains(QLatin1String("nightly"), Qt::CaseInsensitive)
+            ? QStringLiteral("nightly")
+            : QStringLiteral("stable");
+        available = true;
+        version = probe.nativeVersion;
+    } else if (probe.isNix) {
+        installMode = QStringLiteral("nix");
+        mode = QStringLiteral("nix");
+        updateCommand = QStringLiteral("nix flake update");
+        available = true;
+    } else if (!probe.lerpUpdatePath.isEmpty()) {
+        installMode = QStringLiteral("git-checkout");
+        mode = QStringLiteral("checkout");
+        const QString gitCh = probe.gitChannel.trimmed().toLower();
+        if (gitCh == QLatin1String("nightly") || gitCh == QLatin1String("stable"))
+            channel = gitCh;
+        updateCommand = QStringLiteral("lerp update");
+        available = true;
+    }
+
+    QVariantMap out;
+    out.insert(QStringLiteral("lerpInstallMode"), installMode);
+    out.insert(QStringLiteral("lerpMode"), mode);
+    out.insert(QStringLiteral("lerpChannel"), channel);
+    out.insert(QStringLiteral("lerpCanSwitchChannel"), canSwitchChannel);
+    out.insert(QStringLiteral("lerpUpdateCommand"), updateCommand);
+    out.insert(QStringLiteral("lerpAvailable"), available);
+    out.insert(QStringLiteral("lerpVersion"), version);
+    return out;
 }
 
 QVariantMap UpdatesBridge::osAndKernel() const
@@ -1115,6 +1440,10 @@ void UpdatesBridge::checkAll(bool syncPacman)
         result.insert(QStringLiteral("lerpVersion"), lerp.value(QStringLiteral("lerpVersion")));
         result.insert(QStringLiteral("lerpAvailable"), lerp.value(QStringLiteral("lerpAvailable"), false));
         result.insert(QStringLiteral("lerpMode"), lerp.value(QStringLiteral("lerpMode"), QStringLiteral("none")));
+        result.insert(QStringLiteral("lerpInstallMode"), lerp.value(QStringLiteral("lerpInstallMode"), QStringLiteral("none")));
+        result.insert(QStringLiteral("lerpChannel"), lerp.value(QStringLiteral("lerpChannel")));
+        result.insert(QStringLiteral("lerpCanSwitchChannel"), lerp.value(QStringLiteral("lerpCanSwitchChannel"), false));
+        result.insert(QStringLiteral("lerpUpdateCommand"), lerp.value(QStringLiteral("lerpUpdateCommand")));
         result.insert(QStringLiteral("lerpStatus"), lerp.value(QStringLiteral("lerpStatus")));
         result.insert(QStringLiteral("lerpBehind"), lerp.value(QStringLiteral("lerpBehind"), false));
 

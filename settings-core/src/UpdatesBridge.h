@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QByteArray>
 #include <QList>
 #include <QObject>
 #include <QPointer>
@@ -21,6 +22,24 @@ class UpdatesBridge : public QObject
     QML_SINGLETON
 
 public:
+    // Pure snapshot of detected Lerp installation markers for testable mode/channel classification.
+    struct LerpInstallProbe {
+        bool hasLedger = false;
+        QString ledgerChannel;
+        QString ledgerVersion;
+        QString lerpUpPath;
+        bool hasNativeInstall = false;
+        QString nativeVersion;
+        QString pacmanPackage;
+        QString rpmRelease;
+        QString debVersion;
+        bool isSuse = false;
+        bool isNix = false;
+        QString preferredAurHelper;
+        QString lerpUpdatePath;
+        QString gitChannel;
+    };
+
     explicit UpdatesBridge(QObject *parent = nullptr);
     ~UpdatesBridge() override;
 
@@ -35,8 +54,11 @@ public:
     Q_INVOKABLE void checkAll(bool syncPacman = false);
     Q_INVOKABLE void checkDesktop();
 
-    // Pure parsing helper exposed for unit testing.
+    // Pure parsing helpers exposed for unit testing.
     static QStringList parsePacmanConfRepos(const QString &content);
+    static QString parseLedgerChannel(const QByteArray &jsonBytes);
+    static QString parseLedgerVersion(const QByteArray &jsonBytes);
+    static QVariantMap classifyLerpInstall(const LerpInstallProbe &probe);
 
 signals:
     void checkFinished(const QVariantMap &result);
